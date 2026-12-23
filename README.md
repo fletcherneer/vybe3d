@@ -50,7 +50,7 @@ Until then, you can build it from source (below).
 You need [Rust](https://rustup.rs) (stable) and a GPU driver with Vulkan, Metal or DirectX 12.
 
 ```sh
-git clone <this repository>
+git clone https://github.com/fletcherneer/vybe3d.git
 cd vybe3d
 cargo install --path crates/vybe-app   # installs the vybe3d command
 vybe3d
