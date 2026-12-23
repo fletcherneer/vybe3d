@@ -301,7 +301,7 @@ mod tests {
                 (1.0 - (x * x + y * y).sqrt() / 16.0).max(0.0)
             })
             .collect();
-        let m = import::terrain_mesh(&h, n, n);
+        let m = import::terrain_mesh(&h, n);
         let p = terrain_preview(&m);
         let s = import::TERRAIN_SCALE;
         let flat = s.y / s.x;

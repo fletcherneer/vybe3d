@@ -216,34 +216,138 @@ fn finish_model(
     Ok(Mesh::new(pos, nrm, col, idx))
 }
 
-const TERRAIN_RES: usize = 256;
+/// The grid a picture becomes when imported as a terrain: 128 × 128, the resolution Bryce gives
+/// a new terrain (docs/formats/terrain.md). Pictures of another size are resampled to it.
+pub const TERRAIN_GRID: usize = 128;
 
-/// How a terrain is sized when placed in the scene: 60 units across and 12 high.
-pub const TERRAIN_SCALE: Vec3 = Vec3::new(60.0, 12.0, 60.0);
+/// How a terrain is sized when placed in the scene. Its mesh spans [-1, 1]³, so this makes it
+/// 120 units across and 12 high: a tenth of its width, the median proportion of the terrains in
+/// Bryce's own Terrain Libraries (their object scales put height at 4–26% of width, mostly
+/// 7.5–12.6%). Taller terrains turn every slope into a cliff.
+pub const TERRAIN_SCALE: Vec3 = Vec3::new(60.0, 6.0, 60.0);
+
+/// How a height picture becomes a terrain surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerrainSurface {
+    /// Exactly as Bryce builds it: the picture averaged into a 128² grid, flat triangles.
+    /// Faithful, but coarse pictures of sharp shapes come out jagged.
+    Bryce,
+    /// vybe3d's default: the full picture, rebuilt at twice its resolution as a smooth
+    /// surface ([`smooth_grid`]). Sharp crests lose their pixel-to-pixel ripple.
+    Smooth,
+}
+
+/// The surface terrains get when they're loaded.
+pub const TERRAIN_SURFACE: TerrainSurface = TerrainSurface::Smooth;
+
+/// The densest grid a smoothed terrain gets, per side: 512² is about half a million triangles.
+pub const SMOOTH_GRID_MAX: usize = 512;
 
 fn load_terrain(path: &Path) -> Result<Arc<Mesh>> {
     let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let img = tiff::decode(&data).with_context(|| format!("decoding {}", path.display()))?;
-    let lum = img.luminance();
-    Ok(terrain_mesh(&lum, img.width as usize, img.height as usize))
+    let (w, h) = (img.width as usize, img.height as usize);
+    Ok(picture_terrain(&img.luminance(), w, h, TERRAIN_SURFACE))
 }
 
-/// A heightfield over [-1, 1]² with heights 0..1 mapped to y = -1..1 (black = low).
-pub fn terrain_mesh(h: &[f32], w: usize, ht: usize) -> Arc<Mesh> {
-    let n = w.max(ht).clamp(2, TERRAIN_RES);
-    let sample = |x: usize, z: usize| {
-        let (fx, fz) = (
-            x as f32 / (n - 1) as f32 * (w - 1) as f32,
-            z as f32 / (n - 1) as f32 * (ht - 1) as f32,
-        );
-        let (x0, z0) = (fx as usize, fz as usize);
-        let (x1, z1) = ((x0 + 1).min(w - 1), (z0 + 1).min(ht - 1));
-        let (tx, tz) = (fx - x0 as f32, fz - z0 as f32);
-        let g = |x: usize, z: usize| h[z * w + x];
-        let a = g(x0, z0) + (g(x1, z0) - g(x0, z0)) * tx;
-        let b = g(x0, z1) + (g(x1, z1) - g(x0, z1)) * tx;
-        a + (b - a) * tz
+/// A terrain mesh from a `w` × `h` height picture (row-major, 0..1, black = low).
+pub fn picture_terrain(map: &[f32], w: usize, h: usize, surface: TerrainSurface) -> Arc<Mesh> {
+    match surface {
+        TerrainSurface::Bryce => terrain_mesh(&fit_to_grid(map, w, h, TERRAIN_GRID), TERRAIN_GRID),
+        TerrainSurface::Smooth => {
+            let n = (2 * w.max(h)).clamp(2, SMOOTH_GRID_MAX);
+            terrain_mesh(&smooth_grid(map, w, h, n), n)
+        }
+    }
+}
+
+/// Evaluates a `w` × `h` height map as a uniform cubic B-spline surface on an `n` × `n` grid
+/// spanning it end to end. A B-spline doesn't pass through each sample but blends every point
+/// from its 4 × 4 neighbours with smooth weights, so detail finer than about two pixels (the
+/// ripple along a sharp crest drawn on a coarse grid) is filtered out while broad shapes stay.
+/// Edges are clamped. Missing values read as 0.
+pub fn smooth_grid(map: &[f32], w: usize, h: usize, n: usize) -> Vec<f32> {
+    let (w, h, n) = (w.max(1), h.max(1), n.max(2));
+    let px = |x: usize, z: usize| map.get(z * w + x).copied().unwrap_or(0.0);
+    // For grid point i along an axis of `len` samples: the four sample indices and weights.
+    let taps = |i: usize, len: usize| -> ([usize; 4], [f32; 4]) {
+        let u = i as f32 / (n - 1) as f32 * (len - 1) as f32;
+        let k = (u.floor() as usize).min(len.saturating_sub(2));
+        let t = (u - k as f32).clamp(0.0, 1.0);
+        let idx = [-1isize, 0, 1, 2].map(|d| (k as isize + d).clamp(0, len as isize - 1) as usize);
+        let (t2, t3) = (t * t, t * t * t);
+        let weights = [
+            (1.0 - t).powi(3) / 6.0,
+            (3.0 * t3 - 6.0 * t2 + 4.0) / 6.0,
+            (-3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0) / 6.0,
+            t3 / 6.0,
+        ];
+        (idx, weights)
     };
+    // Separable: across x for every picture row, then across z.
+    let xs: Vec<_> = (0..n).map(|x| taps(x, w)).collect();
+    let rows: Vec<f32> = (0..h)
+        .flat_map(|z| {
+            xs.iter()
+                .map(move |(i, wt)| (0..4).map(|k| wt[k] * px(i[k], z)).sum::<f32>())
+        })
+        .collect();
+    let mut out = vec![0.0; n * n];
+    for z in 0..n {
+        let (i, wt) = taps(z, h);
+        for x in 0..n {
+            out[z * n + x] = (0..4).map(|k| wt[k] * rows[i[k] * n + x]).sum();
+        }
+    }
+    out
+}
+
+/// Resamples a `w` × `h` height map (row-major) to an `n` × `n` grid the way Bryce applies a
+/// picture to a terrain (docs/formats/terrain.md): copied as is when the sizes match, averaged
+/// over blocks when shrinking (so a 256² picture in a 128² grid takes the mean of each 2 × 2),
+/// and interpolated bilinearly when enlarging. A map with missing values reads them as 0.
+pub fn fit_to_grid(map: &[f32], w: usize, h: usize, n: usize) -> Vec<f32> {
+    let (w, h, n) = (w.max(1), h.max(1), n.max(1));
+    let px = |x: usize, z: usize| map.get(z * w + x).copied().unwrap_or(0.0);
+    if w == n && h == n {
+        return (0..n * n).map(|i| px(i % n, i / n)).collect();
+    }
+    // Each grid point's span of the map along one axis: [start, end) for averaging.
+    let span = |i: usize, len: usize| (i * len / n, ((i + 1) * len / n).max(i * len / n + 1));
+    // Where a grid point falls on the map, ends to ends, for interpolation.
+    let at = |i: usize, len: usize| i as f32 / (n.max(2) - 1) as f32 * (len - 1) as f32;
+    let mut out = Vec::with_capacity(n * n);
+    for z in 0..n {
+        for x in 0..n {
+            let v = if w >= n && h >= n {
+                let ((x0, x1), (z0, z1)) = (span(x, w), span(z, h));
+                let sum: f32 = (z0..z1)
+                    .flat_map(|z| (x0..x1).map(move |x| (x, z)))
+                    .map(|(x, z)| px(x, z))
+                    .sum();
+                sum / ((x1 - x0) * (z1 - z0)) as f32
+            } else {
+                let (fx, fz) = (at(x, w), at(z, h));
+                let (x0, z0) = (fx as usize, fz as usize);
+                let (x1, z1) = ((x0 + 1).min(w - 1), (z0 + 1).min(h - 1));
+                let (tx, tz) = (fx - x0 as f32, fz - z0 as f32);
+                let a = px(x0, z0) + (px(x1, z0) - px(x0, z0)) * tx;
+                let b = px(x0, z1) + (px(x1, z1) - px(x0, z1)) * tx;
+                a + (b - a) * tz
+            };
+            out.push(v);
+        }
+    }
+    out
+}
+
+/// A terrain mesh from an `n` × `n` height grid (row-major, heights 0..1, black = low) over
+/// [-1, 1]², heights mapped to y = -1..1. Built the way Bryce renders terrains
+/// (docs/formats/terrain.md): two flat triangles per cell, always split along the same diagonal,
+/// with smooth shading normals taken from the height grid. Missing values read as 0.
+pub fn terrain_mesh(grid: &[f32], n: usize) -> Arc<Mesh> {
+    let n = n.max(2);
+    let sample = |x: usize, z: usize| grid.get(z * n + x).copied().unwrap_or(0.0);
     let (mut pos, mut col) = (Vec::with_capacity(n * n), Vec::with_capacity(n * n));
     for z in 0..n {
         for x in 0..n {
@@ -256,15 +360,43 @@ pub fn terrain_mesh(h: &[f32], w: usize, ht: usize) -> Arc<Mesh> {
             col.push(terrain_color(y));
         }
     }
-    let mut idx = Vec::with_capacity((n - 1) * (n - 1) * 6);
-    for z in 0..n - 1 {
+    let normals = grid_normals(&pos, n);
+    Mesh::new(pos, Some(normals), Some(col), grid_triangles(n))
+}
+
+/// Triangles for an `n` × `n` grid of vertices (row-major, x across, z down), two per cell.
+/// Like Bryce, every cell is split along the same diagonal, from (x+1, z) to (x, z+1).
+fn grid_triangles(n: usize) -> Vec<u32> {
+    let mut idx = Vec::with_capacity(n.saturating_sub(1).pow(2) * 6);
+    for z in 0..n.saturating_sub(1) {
         for x in 0..n - 1 {
-            let a = (z * n + x) as u32;
-            let b = a + n as u32;
+            // a ─ a+1
+            // │ ╱  │
+            // b ─ b+1
+            let (a, b) = ((z * n + x) as u32, ((z + 1) * n + x) as u32);
             idx.extend([a, b, a + 1, a + 1, b, b + 1]);
         }
     }
-    Mesh::new(pos, None, Some(col), idx)
+    idx
+}
+
+/// Bryce's terrain shading normals: at each vertex, the central difference of its neighbours'
+/// heights across x and across z, with indices clamped at the edges. They come from the height
+/// grid rather than the triangles, so shading stays smooth whichever way a cell is split.
+fn grid_normals(pos: &[Vec3], n: usize) -> Vec<Vec3> {
+    let at = |x: usize, z: usize| pos[z * n + x];
+    let mut normals = Vec::with_capacity(n * n);
+    for z in 0..n {
+        for x in 0..n {
+            let (l, r) = (at(x.saturating_sub(1), z), at((x + 1).min(n - 1), z));
+            let (u, d) = (at(x, z.saturating_sub(1)), at(x, (z + 1).min(n - 1)));
+            // The slope across each axis, over however far apart the two samples are.
+            let dx = (r.y - l.y) / (r.x - l.x);
+            let dz = (d.y - u.y) / (d.z - u.z);
+            normals.push(Vec3::new(-dx, 1.0, -dz).normalize());
+        }
+    }
+    normals
 }
 
 /// An earthy height ramp: sand → grass → rock → snow.
@@ -302,10 +434,229 @@ fn hsv(h: f32, s: f32, v: f32) -> [f32; 3] {
 mod tests {
     use super::*;
 
+    /// A tent-shaped ridge along `ridge(x, z) == 0`, peaking at 1.
+    fn ridge_map(n: usize, ridge: impl Fn(f32, f32) -> f32) -> Vec<f32> {
+        (0..n * n)
+            .map(|i| (1.0 - 0.3 * ridge((i % n) as f32, (i / n) as f32).abs()).max(0.0))
+            .collect()
+    }
+
+    #[test]
+    fn every_cell_is_split_along_bryces_fixed_diagonal() {
+        let n = 9;
+        // However the terrain runs, the split stays the same (docs/formats/terrain.md).
+        for map in [ridge_map(n, |x, z| x - z), ridge_map(n, |x, z| x + z - 8.0)] {
+            let mesh = terrain_mesh(&map, n);
+            for (cell, t) in mesh.indices.chunks(6).enumerate() {
+                let (x, z) = (cell % (n - 1), cell / (n - 1));
+                let a = (z * n + x) as u32;
+                let b = a + n as u32;
+                // Both triangles hold the (x+1, z) ─ (x, z+1) diagonal; neither reaches across.
+                for tri in [&t[..3], &t[3..]] {
+                    assert!(
+                        tri.contains(&(a + 1)) && tri.contains(&b),
+                        "cell ({x}, {z})"
+                    );
+                }
+                assert!(!(t[..3].contains(&(b + 1)) || t[3..].contains(&a)));
+            }
+        }
+    }
+
+    #[test]
+    fn shading_normals_are_central_differences_of_the_heights() {
+        // On a plane every normal, edges included, is the plane's own normal.
+        let n = 6;
+        let plane: Vec<f32> = (0..n * n)
+            .map(|i| 0.1 * (i % n) as f32 + 0.05 * (i / n) as f32)
+            .collect();
+        let mesh = terrain_mesh(&plane, n);
+        let (p0, px, pz) = (mesh.positions[0], mesh.positions[1], mesh.positions[n]);
+        let expected = (pz - p0).cross(px - p0).normalize();
+        for (i, nrm) in mesh.normals.iter().enumerate() {
+            assert!(
+                (*nrm - expected).length() < 1e-5,
+                "vertex {i}: {nrm} vs {expected}"
+            );
+        }
+        // On a curved slope they are exact: central differences have no error on a parabola,
+        // where averaging the triangles' normals would be off. Here y = u² + 0.6·v - 1 over
+        // u, v ∈ [0, 1], so the slope is u across x and 0.3 across z.
+        let n = 11;
+        let bowl: Vec<f32> = (0..n * n)
+            .map(|i| {
+                let (u, v) = (
+                    (i % n) as f32 / (n - 1) as f32,
+                    (i / n) as f32 / (n - 1) as f32,
+                );
+                0.5 * u * u + 0.3 * v
+            })
+            .collect();
+        let mesh = terrain_mesh(&bowl, n);
+        for z in 1..n - 1 {
+            for x in 1..n - 1 {
+                let u = x as f32 / (n - 1) as f32;
+                let expected = Vec3::new(-u, 1.0, -0.3).normalize();
+                let nrm = mesh.normals[z * n + x];
+                assert!(
+                    (nrm - expected).length() < 1e-5,
+                    "({x}, {z}): {nrm} vs {expected}"
+                );
+            }
+        }
+        // At sharp features they differ from the triangles' normals: beside a lone spike the
+        // neighbours across z are flat, so the normal leans only along x, and by exactly the
+        // central difference. (Triangles around that vertex are lopsided, being split one
+        // way only, so their averaged normal would lean along z too.)
+        let n = 9;
+        let c = n / 2;
+        let mut spike = vec![0.0; n * n];
+        spike[c * n + c] = 1.0;
+        let mesh = terrain_mesh(&spike, n);
+        let (left, peak) = (mesh.positions[c * n + c - 1], mesh.positions[c * n + c]);
+        let slope = (peak.y - (-1.0)) / (2.0 * (peak.x - left.x));
+        let expected = Vec3::new(-slope, 1.0, 0.0).normalize();
+        let nrm = mesh.normals[c * n + c - 1];
+        assert!(
+            (nrm - expected).length() < 1e-5,
+            "beside the spike: {nrm} vs {expected}"
+        );
+    }
+
+    #[test]
+    fn terrain_triangles_all_face_up_and_cover_every_square() {
+        // Rough terrain, so a winding mistake anywhere would show.
+        let n = 17;
+        let h: Vec<f32> = (0..n * n)
+            .map(|i| ((i * 7919 % 101) as f32 / 101.0) * 0.2)
+            .collect();
+        let mesh = terrain_mesh(&h, n);
+        assert_eq!(mesh.indices.len(), (n - 1) * (n - 1) * 6);
+        for t in mesh.indices.chunks(3) {
+            let [a, b, c] = [0, 1, 2].map(|k| mesh.positions[t[k] as usize]);
+            assert!((b - a).cross(c - a).y > 0.0, "triangle {t:?} faces down");
+        }
+    }
+
+    #[test]
+    fn a_picture_of_the_grids_size_is_copied_unchanged() {
+        let map: Vec<f32> = (0..16).map(|i| (i * 7 % 5) as f32 / 4.0).collect();
+        assert_eq!(fit_to_grid(&map, 4, 4, 4), map);
+    }
+
+    #[test]
+    fn a_larger_picture_is_averaged_over_blocks() {
+        // 4 × 4 into 2 × 2: each grid point is the mean of one 2 × 2 block.
+        #[rustfmt::skip]
+        let map = [
+            0.0, 0.2,   1.0, 1.0,
+            0.4, 0.6,   1.0, 0.0,
+
+            0.0, 0.0,   0.5, 0.5,
+            0.0, 0.8,   0.5, 0.5,
+        ];
+        let g = fit_to_grid(&map, 4, 4, 2);
+        for (got, want) in g.iter().zip([0.3, 0.75, 0.2, 0.5]) {
+            assert!((got - want).abs() < 1e-6, "{g:?}");
+        }
+        // 256 × 256 into Bryce's 128 grid: still exact 2 × 2 means, and a non-square picture
+        // still yields a square grid.
+        let big: Vec<f32> = (0..256 * 256).map(|i| (i % 256) as f32 / 255.0).collect();
+        let g = fit_to_grid(&big, 256, 256, TERRAIN_GRID);
+        assert_eq!(g.len(), TERRAIN_GRID * TERRAIN_GRID);
+        assert!((g[0] - 0.5 / 255.0).abs() < 1e-6);
+        assert_eq!(
+            fit_to_grid(&big[..319 * 200], 319, 200, 128).len(),
+            128 * 128
+        );
+    }
+
+    #[test]
+    fn a_smaller_picture_is_interpolated_end_to_end() {
+        let g = fit_to_grid(&[0.0, 1.0, 0.0, 1.0], 2, 2, 5);
+        assert_eq!(g[..5], [0.0, 0.25, 0.5, 0.75, 1.0]);
+    }
+
+    #[test]
+    fn short_or_empty_maps_do_not_panic() {
+        assert_eq!(fit_to_grid(&[], 0, 0, 3), vec![0.0; 9]);
+        assert_eq!(fit_to_grid(&[1.0], 4, 4, 2).len(), 4);
+        let m = terrain_mesh(&[], 0);
+        assert_eq!(m.positions.len(), 4);
+    }
+
+    #[test]
+    fn smoothing_keeps_broad_shapes() {
+        // Flat stays flat, and a straight slope stays straight away from the clamped edges.
+        assert!(
+            smooth_grid(&[0.4; 64], 8, 8, 16)
+                .iter()
+                .all(|v| (v - 0.4).abs() < 1e-6)
+        );
+        let ramp: Vec<f32> = (0..64).map(|i| (i % 8) as f32 / 7.0).collect();
+        let g = smooth_grid(&ramp, 8, 8, 15);
+        for z in 0..15 {
+            for x in 4..11 {
+                let want = x as f32 / 14.0;
+                assert!(
+                    (g[z * 15 + x] - want).abs() < 1e-5,
+                    "({x}, {z}) {}",
+                    g[z * 15 + x]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn smoothing_filters_pixel_to_pixel_ripple() {
+        // Columns alternating 0, 1, 0, 1 is the finest ripple a picture can hold, the kind a
+        // sharp crest leaves on a coarse grid. Smoothing keeps at most a third of it.
+        let n = 16;
+        let stripes: Vec<f32> = (0..n * n).map(|i| (i % 2) as f32).collect();
+        // (The outermost columns see themselves twice through the clamped edge, so they keep a
+        // little more; the check covers the rest.)
+        let m = 2 * n;
+        let g = smooth_grid(&stripes, n, n, m);
+        let inner = (0..m * m)
+            .filter(|i| (4..m - 4).contains(&(i % m)))
+            .map(|i| g[i]);
+        let (lo, hi) = inner.fold((f32::MAX, f32::MIN), |(a, b), v| (a.min(v), b.max(v)));
+        assert!(hi - lo <= 1.0 / 3.0 + 1e-5, "ripple {lo}..{hi}");
+    }
+
+    #[test]
+    fn terrains_are_smoothed_by_default_at_twice_the_pictures_resolution() {
+        assert_eq!(TERRAIN_SURFACE, TerrainSurface::Smooth);
+        let map = vec![0.5; 100 * 60];
+        let smooth = picture_terrain(&map, 100, 60, TerrainSurface::Smooth);
+        assert_eq!(smooth.positions.len(), 200 * 200);
+        let big = vec![0.5; 400 * 400];
+        let capped = picture_terrain(&big, 400, 400, TerrainSurface::Smooth);
+        assert_eq!(capped.positions.len(), SMOOTH_GRID_MAX * SMOOTH_GRID_MAX);
+        // Bryce's own build is still there: the picture in a 128² grid.
+        let bryce = picture_terrain(&big, 400, 400, TerrainSurface::Bryce);
+        assert_eq!(bryce.positions.len(), TERRAIN_GRID * TERRAIN_GRID);
+        // And nothing breaks on an empty picture.
+        assert_eq!(
+            picture_terrain(&[], 0, 0, TerrainSurface::Smooth)
+                .positions
+                .len(),
+            4
+        );
+        assert!(smooth_grid(&[], 0, 0, 3).iter().all(|v| *v == 0.0));
+    }
+
+    #[test]
+    fn terrains_are_placed_with_bryces_proportions() {
+        let height_over_width = TERRAIN_SCALE.y / TERRAIN_SCALE.x;
+        assert!((0.075..=0.126).contains(&height_over_width));
+        assert_eq!(TERRAIN_SCALE.x, TERRAIN_SCALE.z, "terrains are square");
+    }
+
     #[test]
     fn terrain_spans_unit_cube() {
         let h: Vec<f32> = (0..16).map(|i| i as f32 / 15.0).collect();
-        let m = terrain_mesh(&h, 4, 4);
+        let m = terrain_mesh(&h, 4);
         assert_eq!(m.positions.len(), 16);
         assert!((m.min - Vec3::new(-1.0, -1.0, -1.0)).length() < 1e-5);
         assert!((m.max - Vec3::ONE).length() < 1e-5);

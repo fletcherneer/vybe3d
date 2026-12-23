@@ -23,6 +23,8 @@ What works today:
   clouds and the sun
 - **Shapes and models:** built-in primitives, the CD's models and terrain maps, and your own
   OBJ, DXF and greyscale TIFF files
+- **Terrains:** height maps become smooth surfaces, rebuilt at twice the picture's
+  resolution so coarse maps don't come out jagged
 - **Layers:** show/hide, lock, reorder, rename, duplicate and delete
 - **Undo and redo:** for layers and sky edits; a drag or a typed name is one step
 - **Projects:** save and open `.vybe` files, with Open Recent, Save As and Revert
