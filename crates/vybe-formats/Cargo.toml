@@ -1,0 +1,17 @@
+[package]
+name = "vybe-formats"
+description = "Decoders for Bryce 3D resource payloads (skies, materials, objects, scenes)"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[features]
+serde = ["dep:serde"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"], optional = true }
+thiserror.workspace = true
+vybe-ccmf = { path = "../vybe-ccmf" }
+
+[lints]
+workspace = true

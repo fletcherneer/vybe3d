@@ -1,0 +1,12 @@
+[package]
+name = "vybe-ccmf"
+description = "Reader for MetaTools/Axiom CCmF 'Resource Composite File' containers (.br3, .mat, .obp, .bsk, .brt, .dat)"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+[lints]
+workspace = true

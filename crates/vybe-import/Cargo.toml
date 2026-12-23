@@ -1,0 +1,14 @@
+[package]
+name = "vybe-import"
+description = "Builds a vybe3d asset library from the user's own Bryce 3D CD (disc, mounted folder or image)"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+vybe-iso = { path = "../vybe-iso" }
+vybe-is3 = { path = "../vybe-is3" }
+
+[lints]
+workspace = true

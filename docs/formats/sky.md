@@ -1,0 +1,90 @@
+# Sky payloads: `C3dBaseSky`, `C3dSunLight`, `.bsk` libraries
+
+Decoder: `crates/vybe-formats/src/sky.rs`. It is verified on all 147 presets in the CD's sky libraries (`prog/Presets/Sky Presets.bsk` + `cd/Sky Libraries/*.bsk`) and the 54 skies inside the sample `.br3` scenes.
+
+## Common object header (all C3d payloads)
+| Offset | Type | Field |
+|---|---|---|
+| 0x000 | u32 | byte-order marker: little-endian `1` = Windows file. Anything else (Mac files write `0`) means every field is big-endian |
+| 0x004 | u32 | header version (1) |
+| 0x008 | char[256] | object name (e.g. `current sky`, `sunlight`) |
+
+Each field is swapped by its own width (u32/f32 by 4, f64 by 8), so a Mac file reads correctly if you read each field big-endian. The evidence is the `C3dBaseSky` read function @0x5957f0, which calls `ByteFlip_` per field when the marker ≠ 1. The writer is @0x52ce00.
+
+## `C3dBaseSky` (0x540 bytes; writer @0x596620, channel map @0x596fb0)
+The sky block starts at 0x108 with `u32 version = 2` and `u32 flags`. Offsets below are absolute in the payload. The names are the original animation channel names (string table @0x62a770, indices 0–42). The channel switch gives each channel's in-memory offset and type, and the writer's copy loop maps in-memory offsets to file offsets.
+
+| Off | Type | Channel | Meaning |
+|---|---|---|---|
+| 0x10c | u32 | – | flags (see below) |
+| 0x110 | f64 | Sky_eSkyLevel | cloud height |
+| 0x118 | rgb f32×3 | Sky_eCumulusC | cumulus colour |
+| 0x124 | rgb | Sky_eCirrusC | cirrus colour |
+| 0x130 / 0x138 | f64 | Sky_eCloudX / Z | cloud offset |
+| 0x140 | f64 | Sky_eCover | cloud cover |
+| 0x148 | f64 | Sky_eAmplitude | cloud amplitude (can be negative) |
+| 0x150 | f64 | Sky_eFrequency | cloud frequency |
+| 0x158–0x16f | 3×f64 | – | unknown (zero in every CD file) |
+| 0x170 | rgb | Sky_eBaseC | base sky colour |
+| 0x17c | rgb | Sky_eHorizontC | horizon colour |
+| 0x188 | rgb | Sky_eDomeC | dome colour |
+| 0x194 | rgb | Sky_eDefaultC | default colour |
+| 0x1a0 | f64 | Sky_eShadowInt | shadow intensity |
+| 0x1a8 | rgb | Sky_eAmbientC | ambient colour |
+| 0x1b4 | f64 | Sky_eAmbientInt | ambient intensity |
+| 0x1bc | rgb | Sky_eHazeC | haze colour |
+| 0x1c8 | f64 | Sky_eHazeAmount | haze amount (0–~4) |
+| 0x1d0 | rgb | Sky_eFogC | fog colour |
+| 0x1dc | f64 | Sky_eFogThick | fog height |
+| 0x1e4 | f64 | Sky_eFogAmount | fog amount (0–1) |
+| 0x1ec / 0x1f0 | u32 | – | class tags of the two cloud textures (`xtrb` = C3dTexture, 0 = none) |
+| 0x1f4 / 0x1f8 | u32 | – | resource ids of the two cloud `C3dTexture`s |
+| 0x1fc | u32×43 | – | per-channel animation track handles |
+| 0x2a8.. | f64 | Sky_eMoonPhAng, MoonPhES, MoonPhTA, MoonPhHard, BaseIllScl, MaxIllScl, LinkColBl, LinkValBl, RingInt, RingPriWid, RingSecWid, RBowDist, RBowVisi, RBowPriWid, RBowSecWid, RBowGndFad, RBowGndPos, RBowCldFad, RBowCldPos, VisiAirDen, WindDir, WindSpeed, WindTurb | consecutive f64s, 0x2a8–0x358 |
+| 0x360 / 0x368 | 2×f64 | – | unknown |
+
+**Flags (0x10c, in memory at sky+0x160).** Evidence comes from the sun/sky colour routine @0x58ef90, the cloud evaluator @0x5913c0, and Bryce's own preset thumbnails (`preview.md`).
+
+| Bits | Meaning | Evidence |
+|---|---|---|
+| 0x0f | sky mode: `0x0` Atmosphere Off, `0x3` Soft Sky, `0x5` Darker Sky, `0x9` Custom Sky | Only these four nibbles occur across all 147 presets (8/48/24/67). @0x58ef90 copies 0x170/0x17c into the working sky colours when 0x8 is set, and computes them from the sun otherwise. All haze-free Atmosphere Off presets render as a flat 0x194 colour, matching to the unit (`cd_skies.rs`). Soft/Darker presets keep the factory 0x170 = blue, 0x17c = white, i.e. unused |
+| 0x02 / 0x04 | Soft / Darker variants also tint the sun halo (working colour at sky+0x36c) | @0x58f4ff, @0x58f5b7 |
+| 0x10 | clouds on (evaluated only for rays going up) | @0x5913c0 |
+| 0x20 | cumulus layer (first cloud texture, 0x1f4) | ibid., reads texture slot sky+0x5a8 |
+| 0x40 | stratus layer (second cloud texture, 0x1f8) | ibid., sky+0x5ac |
+| 0x80, 0x400 | haze-based sun dimming (on when 0x80 is set and 0x400 is clear) | @0x58ef90 |
+| 0x100 | adds a sky-colour term to object lighting | @0x5e2680 (object lighting) |
+| 0x200 | sun linked to the camera view | @0x58ef90 |
+| 0x800, 0x2000, 0x8000, 0x10000, 0x20000, 0x40000, 0x400000, 0x2000000 | tested by the sky code (0x40000 involves the wind direction) but not identified yet | |
+| 17, 26, 28, 29 | occasionally set in CD files, never seen tested | |
+
+**Colour roles.** Here is what the UI controls map to (user guide ch. 6):
+- 0x170 is Custom mode's *Sky Color* and 0x17c its *Horizon Color*.
+- 0x188 is the *Sky Dome Color*. It is a colour wash over the whole scene that keeps the sky tinted after sunset, not the zenith colour.
+- 0x194 is the Atmosphere Off background. Haze still blends the haze colour into it, so it is exact only when haze = 0.
+
+**Soft/Darker sky colours** come from the sun's elevation e = clamp(sun.y, −1, 1) (@0x58ef90; constants at 0x62a830–0x62a9a8; HLS→RGB is @0x5cbd60, arguments H, L, S all 0–1):
+- sky colour: if e ≥ 0, HLS((200 − 55e)/255, (1 + e)·64/255, 240/255). If e < 0, HLS((200 + 55e)/255, (1 + 2e)·64/255, 240/255), or black once L ≤ 0.
+- horizon glow: (e + 1, 0, 0) for e < 0; (1, 2e, e) for e ≤ 0.5; (1, 1, (128 + 127(2e − 1))/255) above that.
+
+Haze, fog and the dome wash are applied on top of these later in the pipeline. That part still has to be reverse engineered; the preview shader approximates it.
+
+## `C3dSunLight` (0x380 bytes)
+This class inherits from the generic object (`Obj_e*` channels 0–6, writer @0x578b60, block 0x108–0x27f; layout TBD in `object.md`) and from the light (writer @0x55e200).
+
+| Off | Type | Field |
+|---|---|---|
+| 0x280 | u32 | light block version (1) |
+| 0x284 | rgb | Light_C, light colour |
+| 0x290 | f64 | Light_Int, intensity |
+| 0x298 | f64, f64 | unknown (1.0, 0.0 on the CD) |
+| 0x2a8 / 0x2ac | u32 | gel texture class tag / resource id |
+| 0x2b0 | u32×4 | channel handles 7–10 |
+| 0x340 | u32 | sun block version (1) |
+| 0x344 | rgb | SunL_eDiscClr, sun disc colour |
+| 0x350 | rgb | SunL_eHaloClr, halo colour |
+| 0x35c | f64×3 | SunL_eSunVctr, unit direction to the sun |
+| 0x374 | u32×3 | channel handles 11–13 |
+
+## Library grouping
+In a `.bsk`, each preset is several resources sharing one id: `C3dBaseSky`, `C3dSunLight`, `CPresetDescr` (preset name as a NUL-terminated string at offset 0, 321 bytes), and `skyprevcimage` (Bryce's 130×86 rendered thumbnail, `rle2`: `preview.md`). The cloud `C3dTexture`s are referenced by id from the sky.

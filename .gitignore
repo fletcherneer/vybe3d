@@ -1,0 +1,13 @@
+# Original CD content is copyrighted: never commit it or anything derived from it.
+*.iso
+*.cdr
+/re/extracted/
+/re/ghidra/projects/
+/assets-cache/
+/target/
+*.gpr
+*.rep/
+/re/ghidra/out/
+# Project files can carry sky settings and previews made from CD content; keep test projects
+# out of the repository.
+*.vybe

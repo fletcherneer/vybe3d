@@ -1,0 +1,16 @@
+[package]
+name = "vybe-tools"
+description = "Reverse-engineering and extraction tools for the Bryce 3D CD"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+vybe-iso = { path = "../vybe-iso" }
+vybe-import = { path = "../vybe-import" }
+vybe-ccmf = { path = "../vybe-ccmf" }
+
+[lints]
+workspace = true

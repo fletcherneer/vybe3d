@@ -1,0 +1,680 @@
+//! `.vybe` project files: a zip holding
+//!
+//! ```text
+//! manifest.json    format name + version, the app that wrote it
+//! scene.json       objects (layer order), sky, camera
+//! thumbnail.png    a small render of the viewport (optional)
+//! meshes/N.mesh    geometry the project embeds (files imported from outside the Bryce library)
+//! ```
+//!
+//! Primitives are stored by name, and Bryce library assets by their path in the user's own
+//! imported library. They're referenced rather than embedded, so a project never contains data
+//! from the Bryce CD and can be shared freely. The records here are the file's schema,
+//! deliberately separate from the in-memory types: internal refactors can't silently change the
+//! file format. Spec: docs/formats/vybe.md.
+
+use std::collections::HashMap;
+use std::io::{Read, Seek, Write};
+use std::path::Path;
+use std::sync::Arc;
+
+use anyhow::{Context, Result, bail, ensure};
+use glam::Vec3;
+use serde::{Deserialize, Serialize};
+use vybe_formats::sky::{Sky, SunLight};
+use zip::write::SimpleFileOptions;
+
+use crate::mesh::{Mesh, Primitive};
+use crate::scene::{Object, Source};
+
+pub const EXTENSION: &str = "vybe";
+const FORMAT: &str = "vybe3d project";
+const VERSION: u32 = 1;
+
+const MANIFEST: &str = "manifest.json";
+const SCENE: &str = "scene.json";
+const THUMBNAIL: &str = "thumbnail.png";
+
+// Caps on what we'll read from an entry, whatever its header claims (zip bombs, corrupt files).
+const MAX_JSON: u64 = 64 << 20;
+const MAX_MESH: u64 = 1 << 30;
+const MAX_THUMBNAIL: u64 = 8 << 20;
+
+// ------------------------------------------------------------------ schema
+
+#[derive(Serialize, Deserialize)]
+struct Manifest {
+    format: String,
+    version: u32,
+    #[serde(default)]
+    generator: String,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct SceneDoc {
+    /// Bottom layer first.
+    objects: Vec<ObjectDoc>,
+    sky: Option<SkyDoc>,
+    camera: Option<CameraDoc>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ObjectDoc {
+    id: u64,
+    name: String,
+    source: SourceDoc,
+    position: [f32; 3],
+    /// Degrees, applied Y, then X, then Z.
+    rotation: [f32; 3],
+    scale: [f32; 3],
+    color: [f32; 3],
+    #[serde(default = "yes")]
+    visible: bool,
+    #[serde(default)]
+    locked: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum SourceDoc {
+    Primitive {
+        name: String,
+    },
+    /// Path relative to the user's Bryce data directory, `/`-separated.
+    Library {
+        path: String,
+    },
+    /// Name of a mesh entry in this zip.
+    Embedded {
+        mesh: String,
+    },
+}
+
+/// The scene's sky: every setting, plus which preset it started from.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct SkyDoc {
+    pub preset: Option<PresetRef>,
+    pub sky: Sky,
+    pub sun: SunLight,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct PresetRef {
+    /// Library name, e.g. "Sky Presets" or "Sky 3".
+    pub library: String,
+    pub name: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct CameraDoc {
+    pub yaw: f32,
+    pub pitch: f32,
+    pub distance: f32,
+    pub target: [f32; 3],
+    pub fov_deg: f32,
+}
+
+/// An RGBA image, row-major.
+pub struct Thumbnail {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Everything a save writes.
+pub struct Project<'a> {
+    pub objects: &'a [Object],
+    pub sky: Option<SkyDoc>,
+    pub camera: Option<CameraDoc>,
+    pub thumbnail: Option<&'a Thumbnail>,
+}
+
+/// A project read back from disk.
+pub struct Loaded {
+    pub objects: Vec<Object>,
+    pub sky: Option<SkyDoc>,
+    pub camera: Option<CameraDoc>,
+    /// Library assets that couldn't be found (placeholders stand in for them).
+    pub missing: Vec<String>,
+}
+
+/// Supplies geometry for the objects a project refers to.
+pub trait Assets {
+    fn primitive(&mut self, p: Primitive) -> Arc<Mesh>;
+    /// `path` is relative to the Bryce data directory.
+    fn library(&mut self, path: &str) -> Result<Arc<Mesh>>;
+}
+
+// ------------------------------------------------------------------ save
+
+/// Writes a project atomically: to a temporary file beside `path`, then renamed over it, so a
+/// failed save never damages the previous version.
+pub fn save(path: &Path, project: &Project<'_>) -> Result<()> {
+    let tmp = path.with_extension(format!("{EXTENSION}.saving"));
+    let result = (|| -> Result<()> {
+        let file = std::fs::File::create(&tmp)
+            .with_context(|| format!("can't create {}", tmp.display()))?;
+        let file = write_zip(file, project)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    std::fs::rename(&tmp, path).with_context(|| format!("can't write {}", path.display()))?;
+    Ok(())
+}
+
+fn write_zip<W: Write + Seek>(w: W, project: &Project<'_>) -> Result<W> {
+    let mut zip = zip::ZipWriter::new(w);
+    let deflate = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    let stored = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+
+    let manifest = Manifest {
+        format: FORMAT.into(),
+        version: VERSION,
+        generator: format!("vybe3d {}", env!("CARGO_PKG_VERSION")),
+    };
+    zip.start_file(MANIFEST, deflate)?;
+    zip.write_all(&serde_json::to_vec_pretty(&manifest)?)?;
+
+    // Embedded meshes, written once even when several objects share one.
+    let mut embedded: Vec<(*const Mesh, String)> = Vec::new();
+    let mut objects = Vec::with_capacity(project.objects.len());
+    for o in project.objects {
+        let source = match &o.source {
+            Source::Primitive(p) => SourceDoc::Primitive {
+                name: p.name().into(),
+            },
+            Source::Library(path) => SourceDoc::Library { path: path.clone() },
+            Source::Embedded => {
+                let key = Arc::as_ptr(&o.mesh);
+                let name = match embedded.iter().find(|(k, _)| *k == key) {
+                    Some((_, n)) => n.clone(),
+                    None => {
+                        let n = format!("meshes/{}.mesh", embedded.len());
+                        zip.start_file(n.as_str(), deflate)?;
+                        zip.write_all(&encode_mesh(&o.mesh))?;
+                        embedded.push((key, n.clone()));
+                        n
+                    }
+                };
+                SourceDoc::Embedded { mesh: name }
+            }
+        };
+        objects.push(ObjectDoc {
+            id: o.id,
+            name: o.name.clone(),
+            source,
+            position: o.position.to_array(),
+            rotation: o.rotation.to_array(),
+            scale: o.scale.to_array(),
+            color: o.color,
+            visible: o.visible,
+            locked: o.locked,
+        });
+    }
+    let doc = SceneDoc {
+        objects,
+        sky: project.sky.clone(),
+        camera: project.camera,
+    };
+    zip.start_file(SCENE, deflate)?;
+    zip.write_all(&serde_json::to_vec_pretty(&doc)?)?;
+
+    if let Some(t) = project.thumbnail {
+        zip.start_file(THUMBNAIL, stored)?;
+        zip.write_all(&encode_png(t)?)?;
+    }
+    Ok(zip.finish()?)
+}
+
+// ------------------------------------------------------------------ load
+
+pub fn load(path: &Path, assets: &mut dyn Assets) -> Result<Loaded> {
+    let file =
+        std::fs::File::open(path).with_context(|| format!("can't open {}", path.display()))?;
+    read_zip(file, assets)
+}
+
+fn read_zip<R: Read + Seek>(r: R, assets: &mut dyn Assets) -> Result<Loaded> {
+    let mut zip = zip::ZipArchive::new(r).context("not a vybe3d project (not a zip archive)")?;
+    let manifest: Manifest = serde_json::from_slice(&read_entry(&mut zip, MANIFEST, MAX_JSON)?)
+        .context("damaged project manifest")?;
+    ensure!(manifest.format == FORMAT, "not a vybe3d project");
+    if manifest.version > VERSION {
+        bail!(
+            "this project was saved by a newer vybe3d ({}, format version {}); update vybe3d to open it",
+            manifest.generator,
+            manifest.version
+        );
+    }
+    let doc: SceneDoc = serde_json::from_slice(&read_entry(&mut zip, SCENE, MAX_JSON)?)
+        .context("damaged scene data")?;
+
+    let mut meshes: HashMap<String, Arc<Mesh>> = HashMap::new();
+    let mut library: HashMap<String, Option<Arc<Mesh>>> = HashMap::new();
+    let mut missing = Vec::new();
+    let mut objects = Vec::with_capacity(doc.objects.len());
+    for d in doc.objects {
+        let (source, mesh) = match d.source {
+            SourceDoc::Primitive { name } => {
+                let p = Primitive::from_name(&name)
+                    .with_context(|| format!("unknown shape \"{name}\""))?;
+                (Source::Primitive(p), assets.primitive(p))
+            }
+            SourceDoc::Library { path } => {
+                let found = library
+                    .entry(path.clone())
+                    .or_insert_with(|| assets.library(&path).ok())
+                    .clone();
+                let mesh = match found {
+                    Some(m) => m,
+                    None => {
+                        if !missing.contains(&path) {
+                            missing.push(path.clone());
+                        }
+                        // Keep the reference so saving again doesn't lose it.
+                        assets.primitive(Primitive::Cube)
+                    }
+                };
+                (Source::Library(path), mesh)
+            }
+            SourceDoc::Embedded { mesh } => {
+                let m = match meshes.get(&mesh) {
+                    Some(m) => m.clone(),
+                    None => {
+                        let bytes = read_entry(&mut zip, &mesh, MAX_MESH)?;
+                        let m = decode_mesh(&bytes).with_context(|| format!("damaged {mesh}"))?;
+                        meshes.insert(mesh, m.clone());
+                        m
+                    }
+                };
+                (Source::Embedded, m)
+            }
+        };
+        let finite = |v: [f32; 3]| v.iter().all(|x| x.is_finite());
+        ensure!(
+            finite(d.position) && finite(d.rotation) && finite(d.scale),
+            "object \"{}\" has an invalid transform",
+            d.name
+        );
+        let mut o = Object::new(d.name, mesh, 1.0);
+        o.id = d.id;
+        o.source = source;
+        o.position = Vec3::from_array(d.position);
+        o.rotation = Vec3::from_array(d.rotation);
+        o.scale = Vec3::from_array(d.scale);
+        o.color = d.color.map(|c| {
+            if c.is_finite() {
+                c.clamp(0.0, 1.0)
+            } else {
+                1.0
+            }
+        });
+        o.visible = d.visible;
+        o.locked = d.locked;
+        objects.push(o);
+    }
+    Ok(Loaded {
+        objects,
+        sky: doc.sky,
+        camera: doc.camera,
+        missing,
+    })
+}
+
+/// The preview image stored in a project, if it has one (for Open Recent).
+pub fn read_thumbnail(path: &Path) -> Option<Thumbnail> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut zip = zip::ZipArchive::new(file).ok()?;
+    decode_png(&read_entry(&mut zip, THUMBNAIL, MAX_THUMBNAIL).ok()?).ok()
+}
+
+fn read_entry<R: Read + Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    name: &str,
+    max: u64,
+) -> Result<Vec<u8>> {
+    let entry = zip
+        .by_name(name)
+        .with_context(|| format!("project is missing {name}"))?;
+    ensure!(entry.size() <= max, "{name} is too large");
+    let mut out = Vec::with_capacity(entry.size() as usize);
+    // `take` enforces the cap even if the header lies about the size.
+    entry.take(max + 1).read_to_end(&mut out)?;
+    ensure!(out.len() as u64 <= max, "{name} is too large");
+    Ok(out)
+}
+
+// ------------------------------------------------------------------ meshes
+
+const MESH_MAGIC: &[u8; 8] = b"VYMESH\x00\x01";
+
+/// `magic, u32 vertex count, u32 index count, positions, normals, colours (f32×3 each),
+/// indices (u32)`, all little-endian.
+fn encode_mesh(m: &Mesh) -> Vec<u8> {
+    let n = m.positions.len();
+    let mut out = Vec::with_capacity(16 + n * 36 + m.indices.len() * 4);
+    out.extend_from_slice(MESH_MAGIC);
+    out.extend_from_slice(&(n as u32).to_le_bytes());
+    out.extend_from_slice(&(m.indices.len() as u32).to_le_bytes());
+    for v in m.positions.iter().chain(&m.normals) {
+        for c in v.to_array() {
+            out.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    for c in m.colors.iter().flatten() {
+        out.extend_from_slice(&c.to_le_bytes());
+    }
+    for i in &m.indices {
+        out.extend_from_slice(&i.to_le_bytes());
+    }
+    out
+}
+
+fn decode_mesh(b: &[u8]) -> Result<Arc<Mesh>> {
+    ensure!(b.len() >= 16 && &b[..8] == MESH_MAGIC, "not a vybe3d mesh");
+    let u32_at = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+    let (n, m) = (u32_at(8) as usize, u32_at(12) as usize);
+    let need = n
+        .checked_mul(36)
+        .and_then(|v| v.checked_add(m.checked_mul(4)?))
+        .and_then(|v| v.checked_add(16));
+    ensure!(need == Some(b.len()), "mesh size doesn't match its header");
+    ensure!(m % 3 == 0, "index count isn't a multiple of 3");
+    let floats: Vec<f32> = b[16..16 + n * 36]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect();
+    ensure!(
+        floats.iter().all(|f| f.is_finite()),
+        "mesh has invalid numbers"
+    );
+    let vec3s = |s: &[f32]| -> Vec<Vec3> {
+        s.as_chunks::<3>()
+            .0
+            .iter()
+            .map(|c| Vec3::from_array(*c))
+            .collect()
+    };
+    let positions = vec3s(&floats[..n * 3]);
+    let normals = vec3s(&floats[n * 3..n * 6]);
+    let colors: Vec<[f32; 3]> = floats[n * 6..].as_chunks::<3>().0.to_vec();
+    let indices: Vec<u32> = b[16 + n * 36..]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
+        .collect();
+    ensure!(
+        indices.iter().all(|&i| (i as usize) < n),
+        "mesh index out of range"
+    );
+    Ok(Mesh::new(positions, Some(normals), Some(colors), indices))
+}
+
+// ------------------------------------------------------------------ thumbnails
+
+fn encode_png(t: &Thumbnail) -> Result<Vec<u8>> {
+    ensure!(
+        t.rgba.len() == t.width as usize * t.height as usize * 4,
+        "thumbnail size mismatch"
+    );
+    let mut out = Vec::new();
+    let mut enc = png::Encoder::new(&mut out, t.width, t.height);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.write_header()?.write_image_data(&t.rgba)?;
+    Ok(out)
+}
+
+fn decode_png(b: &[u8]) -> Result<Thumbnail> {
+    let mut dec = png::Decoder::new(std::io::Cursor::new(b));
+    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = dec.read_info()?;
+    let (w, h) = (reader.info().width, reader.info().height);
+    ensure!(
+        w > 0 && h > 0 && w <= 2048 && h <= 2048,
+        "thumbnail too large"
+    );
+    let mut buf = vec![0; reader.output_buffer_size().context("thumbnail too large")?];
+    let info = reader.next_frame(&mut buf)?;
+    let px = &buf[..info.buffer_size()];
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => px.to_vec(),
+        png::ColorType::Rgb => px
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|c| [c[0], c[1], c[2], 255])
+            .collect(),
+        png::ColorType::GrayscaleAlpha => px
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|c| [c[0], c[0], c[0], c[1]])
+            .collect(),
+        png::ColorType::Grayscale => px.iter().flat_map(|&g| [g, g, g, 255]).collect(),
+        png::ColorType::Indexed => bail!("unexpected palette thumbnail"),
+    };
+    Ok(Thumbnail {
+        width: w,
+        height: h,
+        rgba,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    struct TestAssets {
+        known: Vec<&'static str>,
+    }
+
+    impl Assets for TestAssets {
+        fn primitive(&mut self, p: Primitive) -> Arc<Mesh> {
+            p.mesh()
+        }
+        fn library(&mut self, path: &str) -> Result<Arc<Mesh>> {
+            ensure!(self.known.contains(&path), "not found");
+            Ok(Primitive::Cone.mesh())
+        }
+    }
+
+    fn sample() -> Vec<Object> {
+        let tri = Mesh::new(
+            vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+            None,
+            Some(vec![[1.0, 0.0, 0.0]; 3]),
+            vec![0, 1, 2],
+        );
+        let mut a = Object::new("Ball", Primitive::Sphere.mesh(), 5.0);
+        a.id = 7;
+        a.source = Source::Primitive(Primitive::Sphere);
+        a.position = Vec3::new(1.0, 2.0, 3.0);
+        a.rotation = Vec3::new(0.0, 45.0, 0.0);
+        a.color = [0.2, 0.4, 0.6];
+        a.locked = true;
+        let mut b = Object::new("Tree", Primitive::Cone.mesh(), 10.0);
+        b.id = 8;
+        b.source = Source::Library("cd/OBJ Models/oldtree.obj".into());
+        b.visible = false;
+        let mut c = Object::new("Mine", tri.clone(), 2.0);
+        c.id = 9;
+        let mut d = Object::new("Mine copy", tri, 2.0);
+        d.id = 10;
+        vec![a, b, c, d]
+    }
+
+    fn sky() -> SkyDoc {
+        let mut sky = Sky {
+            name: "current sky".into(),
+            haze_amount: 1.5,
+            channels: vec![0; 43],
+            ..Default::default()
+        };
+        sky.set_mode(vybe_formats::sky::SkyMode::Custom);
+        SkyDoc {
+            preset: Some(PresetRef {
+                library: "Sky 3".into(),
+                name: "Arctic Horizon".into(),
+            }),
+            sky,
+            sun: SunLight {
+                direction: [0.0, 1.0, 0.0],
+                ..Default::default()
+            },
+        }
+    }
+
+    fn write(objects: &[Object], thumb: Option<&Thumbnail>) -> Vec<u8> {
+        let p = Project {
+            objects,
+            sky: Some(sky()),
+            camera: Some(CameraDoc {
+                yaw: 0.5,
+                pitch: 0.1,
+                distance: 80.0,
+                target: [1.0, 2.0, 3.0],
+                fov_deg: 50.0,
+            }),
+            thumbnail: thumb,
+        };
+        write_zip(Cursor::new(Vec::new()), &p).unwrap().into_inner()
+    }
+
+    #[test]
+    fn round_trip() {
+        let objects = sample();
+        let thumb = Thumbnail {
+            width: 2,
+            height: 1,
+            rgba: vec![255, 0, 0, 255, 0, 0, 255, 255],
+        };
+        let bytes = write(&objects, Some(&thumb));
+        let mut assets = TestAssets {
+            known: vec!["cd/OBJ Models/oldtree.obj"],
+        };
+        let l = read_zip(Cursor::new(&bytes), &mut assets).unwrap();
+        assert!(l.missing.is_empty());
+        assert_eq!(l.objects.len(), 4);
+        for (a, b) in objects.iter().zip(&l.objects) {
+            assert_eq!((a.id, &a.name, &a.source), (b.id, &b.name, &b.source));
+            assert_eq!(
+                (a.position, a.rotation, a.scale),
+                (b.position, b.rotation, b.scale)
+            );
+            assert_eq!(
+                (a.color, a.visible, a.locked),
+                (b.color, b.visible, b.locked)
+            );
+        }
+        // Embedded geometry survives exactly, and one stored mesh serves both users.
+        assert_eq!(l.objects[2].mesh.positions, objects[2].mesh.positions);
+        assert_eq!(l.objects[2].mesh.indices, [0, 1, 2]);
+        assert_eq!(l.objects[2].mesh.colors[0], [1.0, 0.0, 0.0]);
+        assert!(Arc::ptr_eq(&l.objects[2].mesh, &l.objects[3].mesh));
+        assert_eq!(l.sky, Some(sky()));
+        assert_eq!(l.camera.unwrap().distance, 80.0);
+
+        let mut zip = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
+        let names: Vec<String> = zip.file_names().flatten().map(|n| n.into_owned()).collect();
+        assert_eq!(names.iter().filter(|n| n.ends_with(".mesh")).count(), 1);
+        let png = read_entry(&mut zip, THUMBNAIL, MAX_THUMBNAIL).unwrap();
+        assert_eq!(decode_png(&png).unwrap().rgba, thumb.rgba);
+    }
+
+    #[test]
+    fn missing_library_assets_keep_their_reference() {
+        let bytes = write(&sample(), None);
+        let l = read_zip(Cursor::new(&bytes), &mut TestAssets { known: vec![] }).unwrap();
+        assert_eq!(l.missing, ["cd/OBJ Models/oldtree.obj"]);
+        assert_eq!(
+            l.objects[1].source,
+            Source::Library("cd/OBJ Models/oldtree.obj".into())
+        );
+    }
+
+    #[test]
+    fn rejects_bad_files() {
+        let mut assets = TestAssets { known: vec![] };
+        let err = |b: &[u8]| {
+            read_zip(Cursor::new(b), &mut TestAssets { known: vec![] })
+                .err()
+                .unwrap()
+                .to_string()
+        };
+        assert!(err(b"hello").contains("not a zip"));
+
+        // A newer format version is refused with a clear message.
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut buf);
+            z.start_file(MANIFEST, SimpleFileOptions::default())
+                .unwrap();
+            z.write_all(br#"{"format":"vybe3d project","version":99,"generator":"vybe3d 9"}"#)
+                .unwrap();
+            z.finish().unwrap();
+        }
+        assert!(err(buf.get_ref()).contains("newer vybe3d"));
+
+        // Truncated archive.
+        let good = write(&sample(), None);
+        assert!(read_zip(Cursor::new(&good[..good.len() / 2]), &mut assets).is_err());
+
+        // Mesh data that lies about its size or indexes past its vertices.
+        let tri = Mesh::new(
+            vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+            None,
+            None,
+            vec![0, 1, 2],
+        );
+        let enc = encode_mesh(&tri);
+        assert!(decode_mesh(&enc).is_ok());
+        assert!(decode_mesh(&enc[..enc.len() - 1]).is_err());
+        let mut bad = enc.clone();
+        let last = bad.len() - 4;
+        bad[last..].copy_from_slice(&3u32.to_le_bytes());
+        assert!(decode_mesh(&bad).is_err());
+        let mut huge = enc.clone();
+        huge[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_mesh(&huge).is_err());
+    }
+
+    #[test]
+    fn save_is_atomic_and_overwrites() {
+        let dir = std::env::temp_dir().join(format!("vybe-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scene.vybe");
+        let objects = sample();
+        let p = Project {
+            objects: &objects,
+            sky: None,
+            camera: None,
+            thumbnail: None,
+        };
+        save(&path, &p).unwrap();
+        save(&path, &p).unwrap();
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(names, ["scene.vybe"], "no temporary file left behind");
+        let l = load(&path, &mut TestAssets { known: vec![] }).unwrap();
+        assert_eq!(l.objects.len(), 4);
+        assert!(l.sky.is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

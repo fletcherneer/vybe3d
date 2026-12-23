@@ -1,0 +1,645 @@
+//! Live viewport renderer. Each frame, inside egui-wgpu's `prepare`, it renders the scene
+//! offscreen (shadow map → sky/ground → meshes, 4× MSAA, reverse-Z depth) and `paint` blits the
+//! result into the panel. GPU state lives in egui-wgpu's callback resources.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use eframe::egui;
+use egui_wgpu::wgpu;
+use glam::Mat4;
+use wgpu::util::DeviceExt;
+
+use crate::mesh::Mesh;
+
+const SAMPLES: u32 = 4;
+const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+const SHADOW_SIZE: u32 = 2048;
+const OBJECT_STRIDE: u64 = 256;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct Globals {
+    pub view_proj: [[f32; 4]; 4],
+    pub light_vp: [[f32; 4]; 4],
+    pub cam_pos: [f32; 4],
+    pub cam_fwd: [f32; 4],
+    pub cam_right: [f32; 4],
+    pub cam_up: [f32; 4],
+    pub sun_dir: [f32; 4],
+    pub sun_color: [f32; 4],
+    pub halo_color: [f32; 4],
+    pub horizon: [f32; 4],
+    pub dome: [f32; 4],
+    pub ambient: [f32; 4],
+    pub haze: [f32; 4],
+    pub fog: [f32; 4],
+    pub clouds: [f32; 4],
+    pub cumulus: [f32; 4],
+    pub extra: [f32; 4],
+    pub light: [f32; 4],
+    /// Stratus colour; w = cloud layer bits (1 cumulus, 2 stratus).
+    pub stratus: [f32; 4],
+    /// Sky Dome colour wash; w = 1 in Atmosphere Off mode.
+    pub wash: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct ObjectUniform {
+    model: [[f32; 4]; 4],
+    normal: [[f32; 4]; 4],
+    color: [f32; 4],
+}
+
+pub struct Draw {
+    pub mesh: Arc<Mesh>,
+    pub model: Mat4,
+    pub color: [f32; 3],
+    pub selected: bool,
+}
+
+/// Everything needed to render one frame.
+pub struct Frame {
+    pub globals: Globals,
+    pub draws: Vec<Draw>,
+    /// Physical pixel size of the viewport.
+    pub size: [u32; 2],
+}
+
+struct GpuMesh {
+    vertices: wgpu::Buffer,
+    indices: wgpu::Buffer,
+    count: u32,
+}
+
+struct Targets {
+    size: [u32; 2],
+    color: wgpu::TextureView,
+    resolve: wgpu::TextureView,
+    depth: wgpu::TextureView,
+    blit: wgpu::BindGroup,
+}
+
+struct Gpu {
+    format: wgpu::TextureFormat,
+    sky: wgpu::RenderPipeline,
+    mesh: wgpu::RenderPipeline,
+    shadow: wgpu::RenderPipeline,
+    blit: wgpu::RenderPipeline,
+    globals: wgpu::Buffer,
+    scene_bg: wgpu::BindGroup,
+    shadow_globals_bg: wgpu::BindGroup,
+    shadow_view: wgpu::TextureView,
+    object_bgl: wgpu::BindGroupLayout,
+    objects: wgpu::Buffer,
+    objects_bg: wgpu::BindGroup,
+    object_capacity: u64,
+    blit_bgl: wgpu::BindGroupLayout,
+    linear: wgpu::Sampler,
+    meshes: HashMap<u64, GpuMesh>,
+    targets: Option<Targets>,
+}
+
+fn uniform_entry(binding: u32, dynamic: bool, size: u64) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: dynamic,
+            min_binding_size: wgpu::BufferSize::new(size),
+        },
+        count: None,
+    }
+}
+
+fn objects_buffer(
+    device: &wgpu::Device,
+    bgl: &wgpu::BindGroupLayout,
+    capacity: u64,
+) -> (wgpu::Buffer, wgpu::BindGroup) {
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("objects"),
+        size: capacity * OBJECT_STRIDE,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("objects"),
+        layout: bgl,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: &buf,
+                offset: 0,
+                size: wgpu::BufferSize::new(size_of::<ObjectUniform>() as u64),
+            }),
+        }],
+    });
+    (buf, bg)
+}
+
+const VERTEX_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+    array_stride: 36,
+    step_mode: wgpu::VertexStepMode::Vertex,
+    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3],
+};
+
+pub fn init(rs: &egui_wgpu::RenderState) {
+    let device = &rs.device;
+    let format = rs.target_format;
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("scene"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("scene.wgsl").into()),
+    });
+    let blit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("blit"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("blit.wgsl").into()),
+    });
+    let globals_size = size_of::<Globals>() as u64;
+    let scene_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("scene"),
+        entries: &[
+            uniform_entry(0, false, globals_size),
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                count: None,
+            },
+        ],
+    });
+    let globals_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("globals"),
+        entries: &[uniform_entry(0, false, globals_size)],
+    });
+    let object_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("object"),
+        entries: &[uniform_entry(0, true, size_of::<ObjectUniform>() as u64)],
+    });
+    let blit_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("blit"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    });
+    let layout = |bgls: &[Option<&wgpu::BindGroupLayout>]| {
+        device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: bgls,
+            immediate_size: 0,
+        })
+    };
+    let scene_layout = layout(&[Some(&scene_bgl)]);
+    let mesh_layout = layout(&[Some(&scene_bgl), Some(&object_bgl)]);
+    let shadow_layout = layout(&[Some(&globals_bgl), Some(&object_bgl)]);
+    let blit_layout = layout(&[Some(&blit_bgl)]);
+
+    let msaa = wgpu::MultisampleState {
+        count: SAMPLES,
+        ..Default::default()
+    };
+    let depth = |write: bool, compare| wgpu::DepthStencilState {
+        format: DEPTH,
+        depth_write_enabled: Some(write),
+        depth_compare: Some(compare),
+        stencil: Default::default(),
+        bias: Default::default(),
+    };
+    let color_target = [Some(wgpu::ColorTargetState::from(format))];
+    let sky = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("sky"),
+        layout: Some(&scene_layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("sky_vs"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("sky_fs"),
+            compilation_options: Default::default(),
+            targets: &color_target,
+        }),
+        primitive: Default::default(),
+        depth_stencil: Some(depth(true, wgpu::CompareFunction::Always)),
+        multisample: msaa,
+        multiview_mask: None,
+        cache: None,
+    });
+    let mesh = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("mesh"),
+        layout: Some(&mesh_layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("mesh_vs"),
+            compilation_options: Default::default(),
+            buffers: &[Some(VERTEX_LAYOUT)],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("mesh_fs"),
+            compilation_options: Default::default(),
+            targets: &color_target,
+        }),
+        primitive: wgpu::PrimitiveState {
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: Some(depth(true, wgpu::CompareFunction::Greater)),
+        multisample: msaa,
+        multiview_mask: None,
+        cache: None,
+    });
+    let mut shadow_depth = depth(true, wgpu::CompareFunction::Less);
+    shadow_depth.bias = wgpu::DepthBiasState {
+        constant: 2,
+        slope_scale: 2.0,
+        clamp: 0.0,
+    };
+    let shadow = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("shadow"),
+        layout: Some(&shadow_layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("shadow_vs"),
+            compilation_options: Default::default(),
+            buffers: &[Some(VERTEX_LAYOUT)],
+        },
+        fragment: None,
+        primitive: wgpu::PrimitiveState {
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: Some(shadow_depth),
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+    let blit = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("blit"),
+        layout: Some(&blit_layout),
+        vertex: wgpu::VertexState {
+            module: &blit_shader,
+            entry_point: Some("vs"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &blit_shader,
+            entry_point: Some("fs"),
+            compilation_options: Default::default(),
+            targets: &color_target,
+        }),
+        primitive: Default::default(),
+        depth_stencil: None,
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+
+    let globals = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("globals"),
+        size: globals_size,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("shadow map"),
+        size: wgpu::Extent3d {
+            width: SHADOW_SIZE,
+            height: SHADOW_SIZE,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: DEPTH,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let shadow_view = shadow_tex.create_view(&Default::default());
+    let cmp = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("shadow cmp"),
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        compare: Some(wgpu::CompareFunction::LessEqual),
+        ..Default::default()
+    });
+    let linear = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("linear"),
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    });
+    let scene_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("scene"),
+        layout: &scene_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: globals.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&shadow_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(&cmp),
+            },
+        ],
+    });
+    let shadow_globals_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("shadow globals"),
+        layout: &globals_bgl,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: globals.as_entire_binding(),
+        }],
+    });
+    let object_capacity = 64;
+    let (objects, objects_bg) = objects_buffer(device, &object_bgl, object_capacity);
+    rs.renderer.write().callback_resources.insert(Gpu {
+        format,
+        sky,
+        mesh,
+        shadow,
+        blit,
+        globals,
+        scene_bg,
+        shadow_globals_bg,
+        shadow_view,
+        object_bgl,
+        objects,
+        objects_bg,
+        object_capacity,
+        blit_bgl,
+        linear,
+        meshes: HashMap::new(),
+        targets: None,
+    });
+}
+
+impl Gpu {
+    fn targets(&mut self, device: &wgpu::Device, size: [u32; 2]) {
+        if self.targets.as_ref().is_some_and(|t| t.size == size) {
+            return;
+        }
+        let tex = |label, format, samples, usage| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width: size[0],
+                        height: size[1],
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: samples,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        };
+        let color = tex(
+            "scene msaa",
+            self.format,
+            SAMPLES,
+            wgpu::TextureUsages::RENDER_ATTACHMENT,
+        );
+        let resolve = tex(
+            "scene",
+            self.format,
+            1,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        );
+        let depth = tex(
+            "scene depth",
+            DEPTH,
+            SAMPLES,
+            wgpu::TextureUsages::RENDER_ATTACHMENT,
+        );
+        let blit = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("blit"),
+            layout: &self.blit_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&resolve),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.linear),
+                },
+            ],
+        });
+        self.targets = Some(Targets {
+            size,
+            color,
+            resolve,
+            depth,
+            blit,
+        });
+    }
+
+    fn upload_meshes(&mut self, device: &wgpu::Device, draws: &[Draw]) {
+        self.meshes
+            .retain(|id, _| draws.iter().any(|d| d.mesh.id == *id));
+        for d in draws {
+            let m = &d.mesh;
+            if self.meshes.contains_key(&m.id) || m.indices.is_empty() {
+                continue;
+            }
+            let mut verts = Vec::with_capacity(m.positions.len() * 9);
+            for i in 0..m.positions.len() {
+                verts.extend_from_slice(&m.positions[i].to_array());
+                verts.extend_from_slice(&m.normals[i].to_array());
+                verts.extend_from_slice(&m.colors[i]);
+            }
+            let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("mesh vertices"),
+                contents: bytemuck::cast_slice(&verts),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            let indices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("mesh indices"),
+                contents: bytemuck::cast_slice(&m.indices),
+                usage: wgpu::BufferUsages::INDEX,
+            });
+            self.meshes.insert(
+                m.id,
+                GpuMesh {
+                    vertices,
+                    indices,
+                    count: m.indices.len() as u32,
+                },
+            );
+        }
+    }
+
+    fn draw_meshes(&self, pass: &mut wgpu::RenderPass<'_>, draws: &[Draw]) {
+        for (i, d) in draws.iter().enumerate() {
+            let Some(m) = self.meshes.get(&d.mesh.id) else {
+                continue;
+            };
+            pass.set_bind_group(1, &self.objects_bg, &[(i as u64 * OBJECT_STRIDE) as u32]);
+            pass.set_vertex_buffer(0, m.vertices.slice(..));
+            pass.set_index_buffer(m.indices.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..m.count, 0, 0..1);
+        }
+    }
+
+    fn render(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        f: &Frame,
+    ) {
+        self.targets(device, f.size);
+        self.upload_meshes(device, &f.draws);
+        let needed = f.draws.len().max(1) as u64;
+        if needed > self.object_capacity {
+            self.object_capacity = needed.next_power_of_two();
+            (self.objects, self.objects_bg) =
+                objects_buffer(device, &self.object_bgl, self.object_capacity);
+        }
+        let mut objects = vec![0u8; (needed * OBJECT_STRIDE) as usize];
+        for (i, d) in f.draws.iter().enumerate() {
+            let u = ObjectUniform {
+                model: d.model.to_cols_array_2d(),
+                normal: d.model.inverse().transpose().to_cols_array_2d(),
+                color: [
+                    d.color[0],
+                    d.color[1],
+                    d.color[2],
+                    if d.selected { 1.0 } else { 0.0 },
+                ],
+            };
+            let o = i * OBJECT_STRIDE as usize;
+            objects[o..o + size_of::<ObjectUniform>()].copy_from_slice(bytemuck::bytes_of(&u));
+        }
+        queue.write_buffer(&self.objects, 0, &objects);
+        queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&f.globals));
+
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("shadow"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.shadow_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.shadow);
+            pass.set_bind_group(0, &self.shadow_globals_bg, &[]);
+            self.draw_meshes(&mut pass, &f.draws);
+        }
+        let Some(t) = &self.targets else { return };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("scene"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &t.color,
+                depth_slice: None,
+                resolve_target: Some(&t.resolve),
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Discard,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &t.depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(0.0),
+                    store: wgpu::StoreOp::Discard,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        pass.set_bind_group(0, &self.scene_bg, &[]);
+        pass.set_pipeline(&self.sky);
+        pass.draw(0..3, 0..1);
+        pass.set_pipeline(&self.mesh);
+        self.draw_meshes(&mut pass, &f.draws);
+    }
+}
+
+struct SceneCallback(Frame);
+
+impl egui_wgpu::CallbackTrait for SceneCallback {
+    fn prepare(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        _screen: &egui_wgpu::ScreenDescriptor,
+        encoder: &mut wgpu::CommandEncoder,
+        res: &mut egui_wgpu::CallbackResources,
+    ) -> Vec<wgpu::CommandBuffer> {
+        if let Some(gpu) = res.get_mut::<Gpu>() {
+            gpu.render(device, queue, encoder, &self.0);
+        }
+        Vec::new()
+    }
+
+    fn paint(
+        &self,
+        _info: egui::PaintCallbackInfo,
+        pass: &mut wgpu::RenderPass<'static>,
+        res: &egui_wgpu::CallbackResources,
+    ) {
+        if let Some(t) = res
+            .get::<Gpu>()
+            .and_then(|g| g.targets.as_ref().map(|t| (g, t)))
+        {
+            pass.set_pipeline(&t.0.blit);
+            pass.set_bind_group(0, &t.1.blit, &[]);
+            pass.draw(0..3, 0..1);
+        }
+    }
+}
+
+pub fn paint(ui: &egui::Ui, rect: egui::Rect, frame: Frame) {
+    if frame.size[0] == 0 || frame.size[1] == 0 {
+        return;
+    }
+    ui.painter().add(egui_wgpu::Callback::new_paint_callback(
+        rect,
+        SceneCallback(frame),
+    ));
+}

@@ -1,0 +1,79 @@
+# `.vybe` — vybe3d project file
+
+vybe3d's own document format (our design, not a Bryce format). Reader/writer:
+`crates/vybe-app/src/project.rs`.
+
+## Container
+
+A standard zip archive (deflate) with the extension `.vybe`. Any zip tool can open it.
+
+| Entry            | Required | Contents                                                       |
+|------------------|----------|----------------------------------------------------------------|
+| `manifest.json`  | yes      | `{"format": "vybe3d project", "version": 1, "generator": "vybe3d 0.1.0"}` |
+| `scene.json`     | yes      | the scene (below)                                              |
+| `thumbnail.png`  | no       | RGBA/RGB PNG of the viewport at save time, ≤ 320 px wide (Open Recent shows it) |
+| `meshes/<n>.mesh`| no       | geometry for `embedded` objects (below)                        |
+
+Readers refuse a `format` other than `"vybe3d project"`. They also refuse a `version` newer
+than the one they write, with a "made by a newer vybe3d" message. Entries they don't know are
+ignored. Size caps: JSON 64 MiB, a mesh 1 GiB, the thumbnail 8 MiB.
+
+Saving is atomic. The writer writes `<file>.saving` next to the target and then renames it over
+the target, so a crash never leaves a half-written project.
+
+## `scene.json`
+
+```json
+{
+  "objects": [ /* bottom layer first */
+    { "id": 1, "name": "Ball",
+      "source": { "kind": "primitive", "name": "Sphere" },
+      "position": [0, 10, 0], "rotation": [0, 0, 0], "scale": [10, 10, 10],
+      "color": [0.9, 0.3, 0.2], "visible": true, "locked": false }
+  ],
+  "sky": { "preset": { "library": "Sky Presets", "name": "Caribbean Clear" },
+           "sky": { /* vybe_formats::sky::Sky fields */ },
+           "sun": { /* vybe_formats::sky::SunLight fields */ } },
+  "camera": { "yaw": 0.6, "pitch": 0.2, "distance": 110, "target": [0, 8, 0], "fov_deg": 55 }
+}
+```
+
+- `id` stays the same across saves and duplicates never reuse one. On load, `0` and clashing
+  ids are renumbered.
+- `rotation` is in degrees, applied Y, then X, then Z. `color` is linear RGB 0..1.
+- `visible` defaults to `true` and `locked` to `false`.
+- `sky.sky` / `sky.sun` hold every field of the decoded Bryce sky (docs/formats/sky.md). Colours
+  are `[r, g, b]` arrays, and missing fields take their defaults. `preset` only records where
+  the sky came from (for Revert in the sky editor), because the settings themselves are stored
+  in full.
+- `sky` and `camera` are optional.
+
+### Object sources
+
+| `kind`      | Field  | Meaning |
+|-------------|--------|---------|
+| `primitive` | `name` | A built-in shape: Sphere, Cube, Cylinder, Cone, Torus, Pyramid, Disc, Square. |
+| `library`   | `path` | An asset from the user's Bryce library, as a `/`-separated path relative to the data directory (e.g. `cd/OBJ Models/oldtree.obj`). |
+| `embedded`  | `mesh` | The name of a `meshes/*.mesh` entry in this archive. |
+
+Library assets are **referenced, never embedded**: project files contain no Bryce CD data, so
+they can be shared freely. A reader resolves the path against its own data directory and
+accepts only plain path components (no `..`, no root). If the asset is missing, the object
+loads as a placeholder box and keeps its `library` source, so saving again doesn't lose the link.
+Files imported from outside the library are embedded. Objects that share one mesh share one
+entry.
+
+## `.mesh` blob (little-endian)
+
+| Offset   | Size     | Field |
+|----------|----------|-------|
+| 0        | 8        | magic `VYMESH\0\x01` |
+| 8        | 4        | `n`, the vertex count (u32) |
+| 12       | 4        | `m`, the index count (u32, a multiple of 3) |
+| 16       | 12·n     | positions, f32×3 |
+| …        | 12·n     | normals, f32×3 |
+| …        | 12·n     | vertex colours, f32×3 |
+| …        | 4·m      | triangle indices, u32, each < n |
+
+The total size must equal `16 + 36·n + 4·m` and every float must be finite. Anything else is
+rejected.

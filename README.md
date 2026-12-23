@@ -1,0 +1,215 @@
+# vybe3d
+
+**An open-source 3D landscape editor, written from scratch in Rust, that opens the files of
+Bryce 3D (1997).**
+
+> [!WARNING]
+> **Work in progress.** vybe3d is early and changing fast, so expect missing features, rough
+> edges and file-format changes. It isn't ready for real work yet, but you're welcome to try it
+> and follow along.
+
+vybe3d aims to be a modern, cross-platform take on the classic landscape app: sculpt terrains,
+pick skies, place objects and render scenes, with today's controls. It reads Bryce 3D's file
+formats, so the skies, models and terrains from **your own** Bryce 3D CD work in it.
+
+vybe3d is an independent project. It contains **no Bryce code or content** and isn't affiliated
+with or endorsed by the makers or owners of Bryce. See [Legal](#legal).
+
+## Status
+
+What works today:
+
+- **Skies:** all 147 sky presets from the Bryce 3D CD, plus a sky editor for colours, haze,
+  clouds and the sun
+- **Shapes and models:** built-in primitives, the CD's models and terrain maps, and your own
+  OBJ, DXF and greyscale TIFF files
+- **Layers:** show/hide, lock, reorder, rename, duplicate and delete
+- **Undo and redo**
+- **Projects:** save and open `.vybe` files, with Open Recent, Save As and Revert
+- **Viewport:** a real-time preview with shadows (not Bryce's renderer)
+
+Still to come, roughly in this order:
+
+- Materials and the texture editor
+- Terrain editing
+- Opening Bryce `.br3` scenes
+- A final-quality ray-traced renderer
+- Animation and video export
+- macOS and Windows builds
+
+vybe3d is developed on Ubuntu Linux. macOS and Windows should build, but haven't been tested.
+
+## Downloads (coming soon)
+
+Ready-to-run releases for Windows, macOS and Linux are on the way. You'll be able to download
+vybe3d and run it straight away, with no Rust, compilers or other developer tools to install.
+Until then, you can build it from source (below).
+
+## Building from source
+
+You need [Rust](https://rustup.rs) (stable) and a GPU driver with Vulkan, Metal or DirectX 12.
+
+```sh
+git clone <this repository>
+cd vybe3d
+cargo install --path crates/vybe-app   # installs the vybe3d command
+vybe3d
+```
+
+To run without installing: `cargo run --release -p vybe-app`.
+
+## Getting the Bryce assets
+
+vybe3d works without any Bryce content: you can use the built-in shapes and your own models.
+
+The skies, models and terrains that came with Bryce 3D are copyrighted, so **vybe3d doesn't
+include or download them**. If you own the Bryce 3D CD, `vybe3d import` copies them from your
+disc into a private library on your computer.
+
+**Only import from a disc you own, or from an image you made of it yourself.** Please don't
+download Bryce disc images, and don't share your library.
+
+### From the disc
+
+Put the Bryce 3D CD in the drive and run:
+
+```sh
+vybe3d import
+```
+
+vybe3d finds the disc, checks that it's the Bryce 3D CD, and copies about 400 MB. If it can't
+find the disc, tell it where to look:
+
+| System  | Command |
+|---------|---------|
+| Windows | `vybe3d import D:\` (use your CD drive's letter) |
+| Linux   | `vybe3d import /media/$USER/BRYCE3D` or `vybe3d import /dev/sr0` |
+| macOS   | `vybe3d import /Volumes/BRYCE3D`, or use a disc image (below) |
+
+### From a disc image
+
+```sh
+vybe3d import path/to/Bryce3DCD.iso
+```
+
+To make an image of your own disc:
+
+- **Linux:** `dd if=/dev/sr0 of=Bryce3DCD.iso bs=2048 status=progress`
+- **macOS:** in Disk Utility, choose *File → New Image → Image from "BRYCE3D"* and set *Format*
+  to **DVD/CD master**. Import the `.cdr` file it makes, e.g. `vybe3d import ~/Desktop/BRYCE3D.cdr`.
+- **Windows:** use any disc-imaging tool that saves an `.iso`.
+
+### Where the library goes
+
+| System  | Location |
+|---------|----------|
+| Linux   | `~/.local/share/vybe3d/library` |
+| macOS   | `~/Library/Application Support/vybe3d/library` |
+| Windows | `%APPDATA%\vybe3d\library` |
+
+vybe3d finds it there automatically. To use another folder, import with
+`vybe3d import --to <folder>` and start vybe3d with `vybe3d --data <folder>`.
+
+A few things to know:
+
+- The disc's third-party installers (DirectX, Acrobat Reader, QuickTime) are left out, because
+  vybe3d doesn't need them.
+- The import only writes into an empty folder or an existing vybe3d library.
+- Running it again refreshes the library.
+
+### Sharing your projects
+
+`.vybe` files **link** to the Bryce models and terrains they use instead of copying them in.
+Anyone who opens your project sees those assets only if they've imported their own CD;
+otherwise boxes stand in for them. Your own models are stored inside the project.
+
+A project does include its sky's settings (a few dozen numbers, as Bryce's own scene files did)
+and a small preview image.
+
+## Using vybe3d
+
+The window has four parts:
+
+- **Library** (left): click a shape, model, terrain or sky to add it.
+- **Layers** (bottom right): drag to reorder, click the eye or lock, double-click to rename, and
+  right-click for more. The sky is always the bottom layer.
+- **Properties** (top right): edit the selected layer or the sky.
+- **Viewport** (centre): your scene.
+
+### Viewport controls
+
+| Action | Control |
+|--------|---------|
+| Orbit | Drag |
+| Move an object | Drag it (hold Shift to move it up or down) |
+| Pan | Right-drag |
+| Zoom | Scroll |
+| Frame the selection | F |
+| Delete | Del |
+| Duplicate | Ctrl+D |
+| Undo / redo | Ctrl+Z / Ctrl+Shift+Z |
+
+### File shortcuts
+
+| Action | Shortcut |
+|--------|----------|
+| New | Ctrl+N |
+| Open | Ctrl+O |
+| Save | Ctrl+S |
+| Save As | Ctrl+Shift+S |
+| Import a model | Ctrl+I |
+| Quit | Ctrl+Q |
+
+You can also drop models or `.vybe` projects onto the window.
+
+### Command line
+
+```sh
+vybe3d scene.vybe                # open a project
+vybe3d model.obj terrain.tif     # start with these files as layers
+vybe3d --help                    # list all options
+```
+
+## Legal
+
+*A summary of how the project is run, not legal advice.*
+
+- **No affiliation.** vybe3d is an independent, non-commercial open-source project. It isn't
+  affiliated with, endorsed by or sponsored by MetaCreations, Corel, DAZ 3D or anyone else who
+  owns or has owned Bryce. "Bryce" and "Bryce 3D" are trademarks of their respective owners and
+  are used here only to say which files vybe3d can open.
+- **No Bryce content.** This repository and vybe3d's releases contain no code, artwork, presets,
+  models, textures, documentation or other material from Bryce or its CD. Users supply their own
+  legally obtained copy, and `vybe3d import` copies from it to that user's computer only.
+- **Clean-room, for interoperability.** vybe3d's code is original (apart from the open-source
+  parts credited under [License](#license)). Bryce's file formats were
+  studied only so vybe3d can read files users already own, and the notes in
+  [`docs/formats`](docs/formats) describe them in our own words. The few small data tables
+  Bryce needs at runtime are read from the user's own copy, not stored in this repository.
+- **Your library is yours alone.** Don't redistribute your imported library or images of the
+  Bryce CD.
+- **Concerns?** If you hold rights in Bryce and have a concern about this project, please open an
+  issue or contact the maintainer. It will be dealt with promptly.
+
+## Contributing
+
+Contributions are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) first: it explains the
+rules that keep the project clean.
+
+Working on file formats needs the full CD extracted. Put your image at `./Bryce3DCD.iso` (git
+ignores it) and run `make extract`, or `make run` to extract and launch. `make help` lists the
+other tasks.
+
+## License
+
+Licensed under either the [Apache License, Version 2.0](LICENSE-APACHE) or the
+[MIT license](LICENSE-MIT), at your option. This covers vybe3d's own code and documentation
+only. It grants no rights in Bryce or its content.
+
+One file is not ours: the decompressor in `crates/vybe-is3/src/blast.rs` is a Rust port of
+Mark Adler's `blast.c` from zlib and stays under the zlib license, whose notice is kept in that
+file. Third-party Rust crates that vybe3d uses are under their own (permissive) licenses.
+
+Unless you explicitly state otherwise, any contribution you intentionally submit for inclusion
+in vybe3d, as defined in the Apache-2.0 license, shall be dual licensed as above, without any
+additional terms or conditions.

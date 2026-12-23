@@ -1,0 +1,13 @@
+[package]
+name = "vybe-is3"
+description = "InstallShield 3 (data.1 / .Z) archive reader with PKWARE DCL explode"
+edition.workspace = true
+version.workspace = true
+# src/blast.rs is a port of zlib's blast.c and keeps the zlib license.
+license = "(MIT OR Apache-2.0) AND Zlib"
+
+[dependencies]
+thiserror.workspace = true
+
+[lints]
+workspace = true
