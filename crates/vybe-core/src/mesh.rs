@@ -107,6 +107,21 @@ fn legible(c: Vec3) -> Vec3 {
 /// How far the thumbnail camera looks down, in degrees: a three-quarter view for objects.
 pub const OBJECT_TILT: f32 = 25.0;
 
+/// How a thumbnail is lit and framed: a studio setup with a key light from the upper left and
+/// a weaker fill from the right, so every shape reads as solid against a dark tile.
+mod studio {
+    use glam::Vec3;
+
+    /// The widest part of the object spans this fraction of the picture, from the centre.
+    pub const FILL: f32 = 0.44;
+    /// Directions towards the lights, in view space (x right, y up, z towards the viewer).
+    pub const KEY: Vec3 = Vec3::new(-0.4, 0.8, 0.6);
+    pub const FILL_LIGHT: Vec3 = Vec3::new(0.7, -0.1, 0.4);
+    pub const AMBIENT: f32 = 0.22;
+    pub const KEY_STRENGTH: f32 = 0.68;
+    pub const FILL_STRENGTH: f32 = 0.25;
+}
+
 /// The thumbnail camera: turn 35° around Y, then tilt `tilt` degrees down; it looks down -Z.
 fn thumbnail_view(tilt: f32) -> glam::Mat3 {
     glam::Mat3::from_rotation_x(tilt.to_radians())
@@ -134,14 +149,14 @@ pub fn thumbnail_tilted(mesh: &Mesh, size: usize, tint: [f32; 3], tilt: f32) -> 
         .iter()
         .fold(0f32, |m, p| m.max(p.x.abs()).max(p.y.abs()))
         .max(1e-6);
-    let scale = size as f32 * 0.44 / extent;
+    let scale = size as f32 * studio::FILL / extent;
     let half = size as f32 * 0.5;
     let screen: Vec<Vec3> = view
         .iter()
         .map(|p| Vec3::new(half + p.x * scale, half - p.y * scale, p.z))
         .collect();
-    let key = Vec3::new(-0.4, 0.8, 0.6).normalize();
-    let fill = Vec3::new(0.7, -0.1, 0.4).normalize();
+    let key = studio::KEY.normalize();
+    let fill = studio::FILL_LIGHT.normalize();
     let mut depth = vec![f32::MIN; size * size];
     for t in mesh.indices.as_chunks::<3>().0 {
         let idx = [t[0], t[1], t[2]].map(|i| i as usize);
@@ -179,7 +194,9 @@ pub fn thumbnail_tilted(mesh: &Mesh, size: usize, tint: [f32; 3], tilt: f32) -> 
                 if n.z < 0.0 {
                     n = -n;
                 }
-                let l = 0.22 + 0.68 * n.dot(key).max(0.0) + 0.25 * n.dot(fill).max(0.0);
+                let l = studio::AMBIENT
+                    + studio::KEY_STRENGTH * n.dot(key).max(0.0)
+                    + studio::FILL_STRENGTH * n.dot(fill).max(0.0);
                 let col = legible(ca * w0 + cb * w1 + cc * w2) * Vec3::from(tint) * l;
                 let rgb = col
                     .to_array()
@@ -217,7 +234,7 @@ pub fn smooth_normals(pos: &[Vec3], idx: &[u32]) -> Vec<Vec3> {
 }
 
 /// Bryce's basic shapes. All fit in the cube [-1, 1]³ and rest on y = -1 … 1.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Primitive {
     Sphere,
     Cube,

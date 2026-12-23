@@ -2,13 +2,14 @@
 //! a mounted copy of it, or a disc image, without the command line (same as `vybe3d import`).
 
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use eframe::egui;
 use vybe_import::{Options, Progress, Source};
 
-use crate::App;
+use crate::app::App;
 use crate::document::Command;
+use crate::task::{Status, Task};
+use crate::ui::theme;
 
 enum Msg {
     Progress(f32, &'static str),
@@ -17,7 +18,7 @@ enum Msg {
 
 struct Job {
     from: String,
-    rx: Receiver<Msg>,
+    task: Task<Msg>,
     fraction: f32,
     stage: &'static str,
 }
@@ -28,7 +29,7 @@ pub struct DiscImport {
     pub open: bool,
     /// Discs found in the drives; `None` while looking.
     discs: Option<Vec<Source>>,
-    scan: Option<Receiver<Vec<Source>>>,
+    scan: Option<Task<Vec<Source>>>,
     job: Option<Job>,
     /// The last import's outcome, shown until the window closes.
     outcome: Option<Result<String, String>>,
@@ -48,13 +49,15 @@ impl DiscImport {
 
 /// Overall progress (0–1) and what's happening: copying is ~90% of the work, unpacking the rest.
 fn progress_step(p: &Progress) -> (f32, &'static str) {
+    const COPYING_SHARE: f32 = 0.9;
+    let part = |done: f32, total: f32| done / total.max(1.0);
     match *p {
         Progress::Copying { done, total, .. } => (
-            0.9 * done as f32 / total.max(1) as f32,
+            COPYING_SHARE * part(done as f32, total as f32),
             "Copying disc files",
         ),
         Progress::Unpacking { done, total } => (
-            0.9 + 0.1 * done as f32 / total.max(1) as f32,
+            COPYING_SHARE + (1.0 - COPYING_SHARE) * part(done as f32, total as f32),
             "Unpacking program files",
         ),
     }
@@ -73,15 +76,9 @@ impl App {
         if self.disc.scan.is_some() {
             return;
         }
-        let (tx, rx) = channel();
-        let repaint = ctx.clone();
         // Probing drives can spin up a disc: keep it off the UI thread.
-        std::thread::spawn(move || {
-            let _ = tx.send(vybe_import::find_discs());
-            repaint.request_repaint();
-        });
         self.disc.discs = None;
-        self.disc.scan = Some(rx);
+        self.disc.scan = Some(Task::run(ctx, vybe_import::find_discs));
     }
 
     /// Copies the Bryce 3D CD at `source` into the standard library folder, in the background.
@@ -97,57 +94,60 @@ impl App {
             ));
             return;
         };
-        let (tx, rx) = channel();
-        let repaint = ctx.clone();
         let from = source.path().display().to_string();
-        std::thread::spawn(move || {
+        let task = Task::spawn(ctx, move |sink| {
             let mut last = -1i32;
             let mut progress = |p: Progress| {
                 let (f, stage) = progress_step(&p);
                 let pct = (f * 100.0) as i32;
                 if pct != last {
                     last = pct;
-                    let _ = tx.send(Msg::Progress(f, stage));
-                    repaint.request_repaint();
+                    sink.send(Msg::Progress(f, stage));
                 }
             };
             let result = vybe_import::import(&source, &dest, Options::USER, &mut progress)
                 .map(|s| (dest, s))
                 .map_err(|e| e.to_string());
-            let _ = tx.send(Msg::Done(result));
-            repaint.request_repaint();
+            sink.send(Msg::Done(result));
         });
         self.disc.job = Some(Job {
             from,
-            rx,
+            task,
             fraction: 0.0,
             stage: "Checking the disc",
         });
     }
 
     fn poll_disc_import(&mut self, ctx: &egui::Context) {
-        if let Some(rx) = &self.disc.scan
-            && let Ok(found) = rx.try_recv()
-        {
-            self.disc.discs = Some(found);
-            self.disc.scan = None;
+        if let Some(scan) = &mut self.disc.scan {
+            match scan.poll() {
+                Status::Running => {}
+                Status::Sent(found) => {
+                    self.disc.discs = Some(found);
+                    self.disc.scan = None;
+                }
+                Status::Ended => {
+                    self.disc.discs = Some(Vec::new());
+                    self.disc.scan = None;
+                }
+            }
         }
         let Some(job) = &mut self.disc.job else {
             return;
         };
         let mut done = None;
         loop {
-            match job.rx.try_recv() {
-                Ok(Msg::Progress(f, stage)) => {
+            match job.task.poll() {
+                Status::Sent(Msg::Progress(f, stage)) => {
                     job.fraction = f;
                     job.stage = stage;
                 }
-                Ok(Msg::Done(r)) => {
+                Status::Sent(Msg::Done(r)) => {
                     done = Some(r);
                     break;
                 }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
+                Status::Running => break,
+                Status::Ended => {
                     done = Some(Err("The import stopped unexpectedly.".into()));
                     break;
                 }
@@ -163,7 +163,7 @@ impl App {
                 self.use_library(ctx, dest);
                 Ok(format!(
                     "Done: {} disc files and {} program files imported. {}",
-                    s.cd_files, s.prog_files, self.status
+                    s.cd_files, s.prog_files, self.ui_state.status
                 ))
             }
             Err(e) => Err(e),
@@ -185,15 +185,15 @@ impl App {
         let mut import = None;
         let mut rescan = false;
         let modal = egui::Modal::new(egui::Id::unique("bryce-cd")).show(ctx, |ui| {
-            ui.set_width(460.0);
+            ui.set_width(theme::DIALOG_WIDTH_WIDE);
             ui.heading("Import Bryce 3D CD");
-            ui.add_space(6.0);
+            ui.add_space(theme::SPACE_M);
             ui.label(
                 "vybe3d can use the skies, models and terrains from your own Bryce 3D CD. \
                  They're copied into a private library on this computer: vybe3d doesn't \
                  include or download them.",
             );
-            ui.add_space(4.0);
+            ui.add_space(theme::SPACE_S);
             ui.label(
                 egui::RichText::new(
                     "Only import from a disc you own, or an image you made of it yourself. \
@@ -201,15 +201,15 @@ impl App {
                 )
                 .strong(),
             );
-            ui.add_space(8.0);
-            match &self.data_dir {
+            ui.add_space(theme::SPACE_M);
+            match self.library.cache.data_dir() {
                 Some(d) => ui.weak(format!("Library in use: {}", d.display())),
                 None => ui.weak("No library set up yet."),
             };
             ui.separator();
 
             if let Some(job) = &self.disc.job {
-                ui.add_space(6.0);
+                ui.add_space(theme::SPACE_M);
                 ui.label(format!("Importing from {}", job.from));
                 ui.add(
                     egui::ProgressBar::new(job.fraction)
@@ -217,13 +217,13 @@ impl App {
                         .animate(true),
                 );
                 ui.weak(format!("{}…", job.stage));
-                ui.add_space(6.0);
+                ui.add_space(theme::SPACE_M);
                 return;
             }
 
             match &self.disc.outcome {
                 Some(Ok(msg)) => {
-                    ui.colored_label(egui::Color32::from_rgb(120, 200, 140), msg);
+                    ui.colored_label(theme::SUCCESS, msg);
                     ui.separator();
                 }
                 Some(Err(e)) => {
@@ -257,7 +257,7 @@ impl App {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     if ui
-                                        .add(egui::Button::new("Import").fill(crate::ui::ACCENT))
+                                        .add(egui::Button::new("Import").fill(theme::ACCENT))
                                         .clicked()
                                     {
                                         import = Some(d.clone());
@@ -268,7 +268,7 @@ impl App {
                     }
                 }
             }
-            ui.add_space(8.0);
+            ui.add_space(theme::SPACE_M);
             ui.strong("From a disc image or a copy of the disc");
             ui.horizontal(|ui| {
                 if ui.button("Choose Disc Image…").clicked() {
@@ -279,7 +279,7 @@ impl App {
                 }
             });
             ui.weak("Disc images: .iso, or a macOS \"DVD/CD master\" (.cdr) from Disk Utility.");
-            ui.add_space(10.0);
+            ui.add_space(theme::SPACE_L);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Close").clicked() {
                     close = true;
@@ -339,19 +339,18 @@ mod tests {
     /// forever once the import finished.
     #[test]
     fn scans_when_there_is_no_disc_list() {
+        let ctx = egui::Context::default();
         let mut d = DiscImport::default();
         assert!(d.needs_scan());
-        let (_tx, rx) = channel();
-        d.scan = Some(rx);
+        d.scan = Some(Task::run(&ctx, Vec::new));
         assert!(!d.needs_scan(), "one scan at a time");
         d.scan = None;
         d.discs = Some(Vec::new());
         assert!(!d.needs_scan(), "already have a list");
         d.discs = None;
-        let (_tx, rx) = channel();
         d.job = Some(Job {
             from: String::new(),
-            rx,
+            task: Task::run(&ctx, || Msg::Progress(0.0, "")),
             fraction: 0.0,
             stage: "",
         });

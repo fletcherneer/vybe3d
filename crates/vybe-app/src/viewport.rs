@@ -1,0 +1,491 @@
+//! The 3D viewport: mouse interaction (orbit, pan, zoom, pick and drag objects) and turning the
+//! document into a [`renderer::Frame`] for the GPU preview.
+
+use eframe::egui;
+use glam::camera::rh::{proj::directx as proj, view::look_at_mat4};
+use glam::{Mat4, Vec3};
+use vybe_core::scene::ObjectId;
+use vybe_formats::Rgb;
+use vybe_formats::sky::{Sky, SkyMode};
+
+use crate::app::App;
+use crate::renderer;
+use crate::ui::theme;
+
+/// How mouse movement maps onto the camera and objects.
+mod controls {
+    /// Orbit: radians of turn per pixel dragged, sideways and up/down.
+    pub const ORBIT_YAW: f32 = 0.006;
+    pub const ORBIT_PITCH: f32 = 0.005;
+    /// Pan: world units per pixel, as a fraction of the camera's distance (so a drag moves the
+    /// scene about as far as the pointer at any zoom).
+    pub const PAN: f32 = 0.0015;
+    /// Zoom: fraction of the distance per point of scrolling.
+    pub const ZOOM: f32 = 0.0015;
+    /// Shift-drag: height change per pixel, as a fraction of the camera's distance.
+    pub const LIFT: f32 = 0.003;
+    /// A horizontal drag follows the pointer only this far away; beyond it the object would
+    /// leap off towards the horizon.
+    pub const MAX_DRAG_REACH: f32 = 20_000.0;
+}
+
+/// What a drag in the viewport does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DragAction {
+    /// Turn the camera around its target.
+    Orbit,
+    /// Slide the camera across the view.
+    Pan,
+    /// Move the object under the pointer (Shift: up and down).
+    MoveObject,
+}
+
+/// Decides what a drag does. `hand` is the Hand tool: Ctrl (⌘ on a Mac) or Space held, which
+/// pans with any button. Ctrl is what works on a laptop: touchpads ignore movement while an
+/// ordinary key like Space is held ("disable while typing"), but not while a modifier is. The
+/// right or middle button pans too. Otherwise a drag moves the object it starts on, or orbits
+/// from empty space.
+pub fn drag_action(button: egui::PointerButton, hand: bool, on_object: bool) -> DragAction {
+    use egui::PointerButton::*;
+    match button {
+        _ if hand => DragAction::Pan,
+        Secondary | Middle => DragAction::Pan,
+        _ if on_object => DragAction::MoveObject,
+        _ => DragAction::Orbit,
+    }
+}
+
+/// The near clipping plane, in world units.
+const NEAR_PLANE: f32 = 0.1;
+/// Shadows of a low sun are cast at least this steeply (sun elevation as a direction's y), so
+/// the shadow map doesn't have to stretch to the horizon.
+const MIN_SHADOW_ELEVATION: f32 = 0.25;
+
+/// What to draw besides the scene itself.
+#[derive(Clone, Copy)]
+pub struct View {
+    pub grid: bool,
+    pub shadows: bool,
+    /// Highlight the selected layer.
+    pub selection: bool,
+}
+
+/// An in-progress viewport drag of an object.
+pub struct Grab {
+    object: ObjectId,
+    /// Offset from the grab point to the object's origin.
+    offset: Vec3,
+    /// Height of the grab point: horizontal drags slide along this plane.
+    plane_y: f32,
+    /// Shift was held: drag up and down instead.
+    vertical: bool,
+    start_y: f32,
+    start_pointer_y: f32,
+}
+
+impl Grab {
+    /// Where the object goes with the pointer at screen height `pointer_y` and the world ray
+    /// `(o, d)` under it. `pos` is its current position; `distance` the camera's, which scales
+    /// vertical drags so they feel the same at any zoom.
+    fn moved(&self, pos: Vec3, (o, d): (Vec3, Vec3), pointer_y: f32, distance: f32) -> Vec3 {
+        if self.vertical {
+            let y = self.start_y + (self.start_pointer_y - pointer_y) * distance * controls::LIFT;
+            return Vec3::new(pos.x, y, pos.z);
+        }
+        if d.y.abs() <= 1e-4 {
+            return pos; // Looking along the plane: no sensible point to follow.
+        }
+        let t = (self.plane_y - o.y) / d.y;
+        if !(t > 0.0 && t < controls::MAX_DRAG_REACH) {
+            return pos;
+        }
+        let hit = o + d * t;
+        Vec3::new(hit.x + self.offset.x, pos.y, hit.z + self.offset.z)
+    }
+}
+
+/// A point of the viewport in normalised device coordinates (x, y in -1..1, y up), and the
+/// viewport's aspect ratio.
+fn ndc(rect: egui::Rect, p: egui::Pos2) -> (f32, f32, f32) {
+    let x = (p.x - rect.left()) / rect.width().max(1.0) * 2.0 - 1.0;
+    let y = 1.0 - (p.y - rect.top()) / rect.height().max(1.0) * 2.0;
+    (x, y, rect.width() / rect.height().max(1.0))
+}
+
+impl App {
+    pub(crate) fn sun_dir(&self) -> Vec3 {
+        match &self.doc.scene.sky {
+            Some(s) => s.sun_dir(),
+            None => vybe_core::scene::SceneSky::new(None, Default::default(), None).sun_dir(),
+        }
+    }
+
+    /// An orthographic sun camera covering every object and the shadows they cast on the ground.
+    fn light_matrix(&self) -> Mat4 {
+        let d = self.sun_dir();
+        let Some((mut lo, mut hi)) = self.doc.scene.visible_bounds() else {
+            return Mat4::IDENTITY;
+        };
+        let reach = hi.y.max(0.0) / d.y.max(MIN_SHADOW_ELEVATION);
+        let spread = Vec3::new(reach, 0.0, reach);
+        lo = lo.min(Vec3::new(lo.x, 0.0, lo.z)) - spread;
+        hi += spread;
+        let centre = (lo + hi) * 0.5;
+        let r = ((hi - lo).length() * 0.5).max(1.0);
+        let up = if d.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
+        let view = look_at_mat4(centre + d * r * 2.0, centre, up);
+        proj::orthographic(-r, r, -r, r, 0.0, r * 4.0) * view
+    }
+
+    /// The viewport's frame: `rect` in points, rendered at `ppp` pixels per point.
+    pub(crate) fn frame(&self, rect: egui::Rect, ppp: f32) -> renderer::Frame {
+        let size = [
+            (rect.width() * ppp).round().max(0.0) as u32,
+            (rect.height() * ppp).round().max(0.0) as u32,
+        ];
+        self.frame_sized(
+            size,
+            View {
+                grid: self.ui_state.show_grid,
+                shadows: self.ui_state.shadows,
+                // Thumbnails show the scene, not the selection.
+                selection: !self.file.capturing(),
+            },
+        )
+    }
+
+    /// The scene from the current camera, rendered at `size` pixels. A different shape from the
+    /// viewport keeps the vertical field of view and shows more or less at the sides.
+    pub(crate) fn frame_sized(&self, size: [u32; 2], view: View) -> renderer::Frame {
+        let c = &self.doc.camera;
+        let aspect = size[0] as f32 / size[1].max(1) as f32;
+        let pos = c.position();
+        let (fwd, right, up) = c.basis();
+        let tan = (c.fov_deg.to_radians() * 0.5).tan();
+        let view_proj =
+            proj::perspective_infinite_reverse(c.fov_deg.to_radians(), aspect, NEAR_PLANE)
+                * look_at_mat4(pos, c.target, Vec3::Y);
+        let v4 = |v: Vec3, w: f32| [v.x, v.y, v.z, w];
+        let sd = self.sun_dir();
+        let mut g = renderer::Globals {
+            view_proj: view_proj.to_cols_array_2d(),
+            light_vp: self.light_matrix().to_cols_array_2d(),
+            cam_pos: v4(pos, 0.0),
+            cam_fwd: v4(fwd, tan),
+            cam_right: v4(right, aspect),
+            cam_up: v4(up, self.ui_state.time),
+            sun_dir: v4(sd, 1.0),
+            sun_color: [1.0; 4],
+            halo_color: [1.0, 0.9, 0.7, 0.0],
+            horizon: [0.75, 0.8, 0.9, 0.0],
+            dome: [0.25, 0.45, 0.8, 0.0],
+            ambient: [0.5, 0.5, 0.55, 1.0],
+            haze: [0.8, 0.85, 0.9, 0.3],
+            fog: [1.0, 1.0, 1.0, 0.0],
+            clouds: [0.0, 0.3, 1.0, 20.0],
+            cumulus: [1.0, 1.0, 1.0, 0.8],
+            extra: [
+                0.0,
+                if view.grid { 1.0 } else { 0.0 },
+                if view.shadows { 1.0 } else { 0.0 },
+                0.0,
+            ],
+            light: [1.0; 4],
+            stratus: [1.0, 1.0, 1.0, 1.0],
+            wash: [0.0; 4],
+        };
+        if let Some(cur) = &self.doc.scene.sky {
+            let (s, sun) = (&cur.sky, &cur.sun);
+            let rgb = |c: Rgb, w: f64| [c.0[0], c.0[1], c.0[2], w as f32];
+            let (zenith, horizon) = sky_palette(s, sd.y);
+            let off = s.mode() == SkyMode::AtmosphereOff;
+            g.sun_dir[3] = sun.intensity as f32;
+            g.sun_color = rgb(sun.disc_color, 0.0);
+            g.halo_color = rgb(sun.halo_color, 0.0);
+            g.light = rgb(sun.light_color, 0.0);
+            g.horizon = rgb(horizon, 0.0);
+            g.dome = rgb(zenith, 0.0);
+            let (cumulus, stratus) = s.cloud_layers();
+            let layers = u8::from(cumulus) | (u8::from(stratus) << 1);
+            g.stratus = rgb(s.cirrus_color, f64::from(layers));
+            g.wash = rgb(s.dome_color, if off { 1.0 } else { 0.0 });
+            g.ambient = rgb(s.ambient_color, s.ambient_intensity);
+            g.haze = rgb(s.haze_color, s.haze_amount);
+            g.fog = rgb(s.fog_color, s.fog_amount);
+            g.clouds = [
+                s.cloud_cover as f32,
+                s.cloud_frequency as f32,
+                s.cloud_amplitude as f32,
+                s.cloud_height as f32,
+            ];
+            g.cumulus = rgb(s.cumulus_color, s.shadow_intensity);
+            g.extra[0] = s.fog_height as f32;
+        }
+        let draws = self
+            .doc
+            .scene
+            .objects
+            .iter()
+            .filter(|o| o.visible)
+            .map(|o| renderer::Draw {
+                mesh: o.mesh.clone(),
+                model: o.matrix(),
+                color: o.color,
+                selected: view.selection && self.doc.scene.selected == Some(o.id),
+            })
+            .collect();
+        renderer::Frame {
+            globals: g,
+            draws,
+            size,
+        }
+    }
+
+    // ------------------------------------------------------------------ viewport
+
+    pub(crate) fn viewport(&mut self, ui: &mut egui::Ui) {
+        let rect = ui.available_rect_before_wrap();
+        self.ui_state.viewport_rect = rect;
+        let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+        let pointer = resp.interact_pointer_pos().or(resp.hover_pos());
+        let camera = self.doc.camera;
+        let ray = |p: egui::Pos2| {
+            let (x, y, aspect) = ndc(rect, p);
+            camera.ray(x, y, aspect)
+        };
+
+        // The Hand tool: Ctrl/⌘, or Space unless someone is typing a space into a text field.
+        let typing = ui.ctx().egui_wants_keyboard_input();
+        let hand = ui.input(|i| i.modifiers.command || (i.key_down(egui::Key::Space) && !typing));
+
+        if resp.drag_started_by(egui::PointerButton::Primary)
+            && let Some(p) = ui.input(|i| i.pointer.press_origin())
+        {
+            let (o, d) = ray(p);
+            let hit = self.doc.scene.pick(o, d);
+            if drag_action(egui::PointerButton::Primary, hand, hit.is_some())
+                == DragAction::MoveObject
+                && let Some((id, t)) = hit
+                && let Some(obj) = self.doc.scene.get(id)
+            {
+                let hit = o + d * t;
+                self.ui_state.grab = Some(Grab {
+                    object: id,
+                    offset: obj.position - hit,
+                    plane_y: hit.y,
+                    vertical: ui.input(|i| i.modifiers.shift),
+                    start_y: obj.position.y,
+                    start_pointer_y: p.y,
+                });
+                self.select_object(Some(id));
+            }
+        }
+        if resp.dragged_by(egui::PointerButton::Primary) {
+            let grabbed = self
+                .ui_state
+                .grab
+                .as_ref()
+                .zip(pointer)
+                .and_then(|(g, p)| Some((g, p, self.doc.scene.get_mut(g.object)?)));
+            match grabbed {
+                Some((g, p, obj)) => {
+                    obj.position = g.moved(obj.position, ray(p), p.y, camera.distance);
+                }
+                _ if hand => self.pan_by(resp.drag_delta()),
+                _ => {
+                    let d = resp.drag_delta();
+                    self.doc
+                        .camera
+                        .orbit(-d.x * controls::ORBIT_YAW, d.y * controls::ORBIT_PITCH);
+                }
+            }
+        }
+        if resp.drag_stopped() {
+            self.ui_state.grab = None;
+        }
+        if resp.dragged_by(egui::PointerButton::Secondary)
+            || resp.dragged_by(egui::PointerButton::Middle)
+        {
+            self.pan_by(resp.drag_delta());
+        }
+        if hand && (resp.hovered() || resp.dragged()) {
+            ui.ctx().set_cursor_icon(if resp.dragged() {
+                egui::CursorIcon::Grabbing
+            } else {
+                egui::CursorIcon::Grab
+            });
+        }
+        // A click with the Hand tool held changes nothing, as in Adobe's apps.
+        if resp.clicked()
+            && !hand
+            && let Some(p) = pointer
+        {
+            let (o, d) = ray(p);
+            let hit = self.doc.scene.pick(o, d).map(|h| h.0);
+            self.select_object(hit);
+            if hit.is_none() {
+                self.ui_state.sky_selected = false;
+            }
+        }
+        if resp.double_clicked() && self.doc.scene.selected.is_some() {
+            self.frame_selected();
+        }
+        if resp.hovered() {
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            let zoom = ui.input(|i| i.zoom_delta());
+            self.doc.camera.zoom((1.0 - scroll * controls::ZOOM) / zoom);
+        }
+
+        if self.gpu_ok {
+            let ppp = ui.ctx().pixels_per_point();
+            renderer::paint(ui, rect, self.frame(rect, ppp));
+        } else {
+            ui.painter().rect_filled(rect, 0.0, theme::VIEWPORT_EMPTY);
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "GPU renderer unavailable",
+                egui::FontId::proportional(theme::FONT_NOTICE),
+                theme::TEXT_MUTED,
+            );
+        }
+        let hint = if self.file.capturing() {
+            ""
+        } else {
+            "Drag: orbit · Drag object: move (Shift: up/down) · Ctrl+drag or right-drag: pan · Scroll: zoom · F: frame · Del · Ctrl+D · Ctrl+Z"
+        };
+        ui.painter().text(
+            rect.left_bottom() + egui::vec2(10.0, -10.0),
+            egui::Align2::LEFT_BOTTOM,
+            hint,
+            egui::FontId::proportional(theme::FONT_HINT),
+            theme::TEXT_ON_VIEWPORT,
+        );
+        if ui.input(|i| !i.raw.hovered_files.is_empty()) {
+            ui.painter().rect_filled(rect, 0.0, theme::SHADE);
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "Drop to import",
+                egui::FontId::proportional(theme::FONT_BANNER),
+                theme::TEXT_STRONG,
+            );
+        }
+    }
+}
+
+impl App {
+    /// Pans by a pointer movement in points: the scene follows the pointer at any zoom.
+    fn pan_by(&mut self, delta: egui::Vec2) {
+        let d = delta * self.doc.camera.distance * controls::PAN;
+        self.doc.camera.pan(-d.x, d.y);
+    }
+}
+
+/// Zenith and horizon colours for the sky's mode (docs/formats/sky.md). `e` is the sun's
+/// elevation (direction y). The Soft/Darker fit comes from Bryce's own thumbnails of cloudless,
+/// low-haze presets: the sun-driven colour is the zenith, lifted slightly towards white when the
+/// sun is high. Darker mode differs mainly near the horizon.
+fn sky_palette(s: &Sky, e: f32) -> (Rgb, Rgb) {
+    let mix =
+        |a: Rgb, b: [f32; 3], t: f32| Rgb(std::array::from_fn(|i| a.0[i] + (b[i] - a.0[i]) * t));
+    let scale = |c: Rgb, k: f32| Rgb(c.0.map(|v| v * k));
+    match s.mode() {
+        // The guide calls Custom's horizon colour "the least obviously used": a thin band only.
+        SkyMode::Custom => (s.base_color, mix(s.base_color, s.horizon_color.0, 0.3)),
+        SkyMode::AtmosphereOff => (s.default_color, s.default_color),
+        mode @ (SkyMode::Soft | SkyMode::Darker) => {
+            let lift = 0.25 * e.max(0.0).powi(2);
+            let zenith = scale(mix(Sky::sun_sky_color(f64::from(e)), [1.0; 3], lift), 0.85);
+            let glow = Sky::sun_horizon_color(f64::from(e)).0;
+            let horizon = mix(mix(zenith, glow, 0.2), [1.0; 3], 0.15);
+            let k = if mode == SkyMode::Darker { 0.85 } else { 1.0 };
+            (zenith, scale(horizon, k))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use egui::PointerButton::*;
+
+    #[test]
+    fn the_hand_tool_pans_with_any_button() {
+        for on_object in [false, true] {
+            for button in [Primary, Secondary, Middle] {
+                assert_eq!(drag_action(button, true, on_object), DragAction::Pan);
+            }
+        }
+    }
+
+    #[test]
+    fn without_space_drags_keep_their_usual_meaning() {
+        assert_eq!(drag_action(Primary, false, false), DragAction::Orbit);
+        assert_eq!(drag_action(Primary, false, true), DragAction::MoveObject);
+        assert_eq!(drag_action(Secondary, false, true), DragAction::Pan);
+        assert_eq!(drag_action(Middle, false, false), DragAction::Pan);
+    }
+
+    use super::*;
+
+    #[test]
+    fn ndc_spans_the_viewport() {
+        let r = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(400.0, 200.0));
+        assert_eq!(ndc(r, r.center()), (0.0, 0.0, 2.0));
+        assert_eq!(ndc(r, r.left_top()), (-1.0, 1.0, 2.0));
+        assert_eq!(ndc(r, r.right_bottom()), (1.0, -1.0, 2.0));
+        // A collapsed viewport doesn't divide by zero.
+        let (x, y, a) = ndc(
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::ZERO),
+            egui::Pos2::ZERO,
+        );
+        assert!(x.is_finite() && y.is_finite() && a.is_finite());
+    }
+
+    fn grab(vertical: bool) -> Grab {
+        Grab {
+            object: ObjectId(1),
+            offset: Vec3::new(1.0, 0.0, -1.0),
+            plane_y: 2.0,
+            vertical,
+            start_y: 5.0,
+            start_pointer_y: 300.0,
+        }
+    }
+
+    #[test]
+    fn horizontal_drags_follow_the_pointer_on_the_grab_plane() {
+        let pos = Vec3::new(0.0, 5.0, 0.0);
+        let down = (Vec3::new(10.0, 12.0, 20.0), Vec3::NEG_Y);
+        // The ray meets y = 2 at (10, 2, 20); the grab offset is kept, the height isn't touched.
+        assert_eq!(
+            grab(false).moved(pos, down, 0.0, 100.0),
+            Vec3::new(11.0, 5.0, 19.0)
+        );
+        // Rays along the plane or away from it leave the object where it is.
+        assert_eq!(
+            grab(false).moved(pos, (Vec3::ZERO, Vec3::X), 0.0, 100.0),
+            pos
+        );
+        assert_eq!(
+            grab(false).moved(pos, (Vec3::new(0.0, 12.0, 0.0), Vec3::Y), 0.0, 100.0),
+            pos
+        );
+    }
+
+    #[test]
+    fn vertical_drags_raise_with_the_pointer() {
+        let pos = Vec3::new(3.0, 5.0, 4.0);
+        let any = (Vec3::ZERO, Vec3::NEG_Y);
+        let up = grab(true).moved(pos, any, 200.0, 100.0);
+        assert_eq!((up.x, up.z), (3.0, 4.0));
+        assert!((up.y - 35.0).abs() < 1e-4, "{}", up.y);
+        // Zoomed out twice as far: the same pointer move goes twice as high.
+        let far = grab(true).moved(pos, any, 200.0, 200.0);
+        assert!((far.y - 65.0).abs() < 1e-4, "{}", far.y);
+        assert!(
+            grab(true).moved(pos, any, 400.0, 100.0).y < 5.0,
+            "pointer down lowers it"
+        );
+    }
+}

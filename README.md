@@ -24,7 +24,7 @@ What works today:
 - **Shapes and models:** built-in primitives, the CD's models and terrain maps, and your own
   OBJ, DXF and greyscale TIFF files
 - **Layers:** show/hide, lock, reorder, rename, duplicate and delete
-- **Undo and redo**
+- **Undo and redo:** for layers and sky edits; a drag or a typed name is one step
 - **Projects:** save and open `.vybe` files, with Open Recent, Save As and Revert
 - **Viewport:** a real-time preview with shadows (not Bryce's renderer)
 - **Image export:** save the view as a PNG at up to 8K, from File → Export Image… or the
@@ -154,7 +154,7 @@ The window has four parts:
 |--------|---------|
 | Orbit | Drag |
 | Move an object | Drag it (hold Shift to move it up or down) |
-| Pan | Right-drag |
+| Pan | Ctrl+drag (or hold Space and drag), right-drag or middle-drag |
 | Zoom | Scroll |
 | Frame the selection | F |
 | Delete | Del |

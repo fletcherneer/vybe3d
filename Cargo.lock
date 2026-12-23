@@ -2751,13 +2751,10 @@ dependencies = [
  "png",
  "pollster",
  "rfd",
- "serde",
- "serde_json",
- "tobj",
  "vybe-ccmf",
+ "vybe-core",
  "vybe-formats",
  "vybe-import",
- "zip",
 ]
 
 [[package]]
@@ -2765,6 +2762,20 @@ name = "vybe-ccmf"
 version = "0.1.0"
 dependencies = [
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "vybe-core"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "png",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tobj",
+ "vybe-formats",
+ "zip",
 ]
 
 [[package]]

@@ -36,20 +36,33 @@ crates/
   vybe-import  builds the user's private asset library from THEIR OWN CD: image file, raw device or mounted
                folder; verifies it's the Bryce CD (data.1 holds "Bryce 3D.exe"), skips third-party installers,
                refuses non-empty non-library destinations. Used by `vybe3d import` and `vybe-tools extract`
-  (planned) vybe-core     scene graph, undo/redo, .vybe format
+  vybe-core    the document model, no UI/GPU code (so the editor, CLI and future CPU renderer share it):
+               mesh (Mesh, Primitive, CPU `thumbnail` rasterizer), scene (Scene = objects + SceneSky +
+               selection; objects are addressed by ObjectId, never list index; snapshot History over objects
+               and sky; `edit_settled`), camera (orbit Camera, `ray` takes NDC), project (`.vybe` read/write,
+               docs/formats/vybe.md; library assets are referenced, never embedded), import (OBJ/DXF/TIFF →
+               Mesh, CD asset scan), assets (AssetCache: shared mesh cache, `safe_join`, library-relative
+               Sources). Errors: thiserror `Error` + a `Context` trait; `e.chain()` gives the full message
   (planned) vybe-terrain, vybe-materials, vybe-sky, vybe-anim, vybe-render (CPU ray tracer, rayon)
   vybe-app     the editor (eframe 0.38 + wgpu 30), binary `vybe3d [files…]`. Scene builder: primitives, CD
-               models (OBJ via tobj, DXF) and terrain maps, picking/drag-move, snapshot undo, sky editor.
-               ui.rs holds the panels: Library (shapes/models/terrains/sky thumbnail grid), Properties
-               (contextual) and Layers (visibility/lock/reorder/delete; the sky is a pinned bottom layer).
-               renderer.rs renders offscreen in egui-wgpu's `prepare` (shadow map → sky/ground → meshes,
-               4× MSAA, reverse-Z) and blits in `paint`; scene.wgsl is a preview look, not Bryce's renderer
-               project.rs reads/writes `.vybe` project files (zip + JSON, docs/formats/vybe.md; library assets are
-               referenced, never embedded); document.rs is the File workflow (New/Open/Open Recent/Save/Save As/
-               Revert, save-changes prompt, native dialogs via rfd on a thread, thumbnail from a viewport screenshot)
-               export.rs is File → Export Image (PNG via `renderer::render_image`: off-screen render at any size +
-               readback; `--export FILE --size WxH` renders and quits, handy for testing); disc.rs is File → Import
-               Bryce 3D CD (vybe-import on a thread with progress, then `App::use_library` reloads in place)
+               models and terrain maps, picking/drag-move, undo, sky editor.
+               app.rs: `App` = doc (Scene + History + Camera) · file (document::FileState) · library (skies,
+               assets, AssetCache, thumbnails) · ui_state; plus adding objects and the per-frame loop (undo
+               settles only when no button is held and no text field has focus).
+               ui/ holds the panels, one file each: library (shapes/models/terrains/sky thumbnail grids,
+               hover previews), layers (visibility/lock/reorder/delete; the sky is a pinned bottom layer),
+               properties (contextual), menu; ui/theme.rs is the whole look (colours by role, type sizes,
+               spacing, panel and dialog sizes); ui/mod.rs has icons and shared widgets.
+               viewport.rs: mouse interaction and building the renderer::Frame. renderer.rs renders offscreen
+               in egui-wgpu's `prepare` (shadow map → sky/ground → meshes, 4× MSAA, reverse-Z) and blits in
+               `paint`; scene.wgsl is a preview look, not Bryce's renderer. thumbs.rs renders Library
+               thumbnails in the background. task.rs: `Task<T>`, the one way to run background work (thread +
+               channel + repaint; dropping it tells the worker to stop): use it for any new async job.
+               document.rs is the File workflow (New/Open/Open Recent/Save/Save As/Revert, save-changes
+               prompt, native dialogs via rfd, thumbnail from a viewport screenshot); export.rs is File →
+               Export Image (PNG via `renderer::render_image`: off-screen render at any size + readback;
+               `--export FILE --size WxH` renders and quits, handy for testing); disc.rs is File → Import
+               Bryce 3D CD (vybe-import in a Task with progress, then `App::use_library` reloads in place)
 docs/formats/  one markdown spec per reverse-engineered format
 re/ghidra/     headless analysis scripts (analyze.sh, ExportDecompiled.java)
 re/extracted/  (gitignored) CD contents in cd/, the installed program in prog/
@@ -67,7 +80,7 @@ re/extracted/  (gitignored) CD contents in cd/, the installed program in prog/
   test the code behind them via `--export` or a temporary hook, and remove the hook before committing.
 - Screenshots on GNOME Wayland: run the app with `env -u WAYLAND_DISPLAY` (XWayland), find the window with `xwininfo -root -tree`, and capture it with `import -window <id>` into the scratchpad. Never commit screenshots.
 - glam 0.34 moved the camera matrices: `glam::camera::rh::{view::look_at_mat4, proj::directx::*}` (directx = 0..1 depth, which is what wgpu uses).
-- egui 0.38 API notes: `App::ui(&mut self, ui, frame)` (not `update`), `egui::Panel::left/right/top(..).show(ui, ..)`, and `CentralPanel::default().show(ui, ..)`. Custom GPU drawing goes through `egui_wgpu::Callback::new_paint_callback` (see `viewport.rs`).
+- egui 0.38 API notes: `App::ui(&mut self, ui, frame)` (not `update`), `egui::Panel::left/right/top(..).show(ui, ..)`, and `CentralPanel::default().show(ui, ..)`. Custom GPU drawing goes through `egui_wgpu::Callback::new_paint_callback` (see `renderer.rs`).
 - Build: `cargo build --workspace`. Test: `cargo test --workspace`.
 - Lint: `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --all --check`.
 - Extract the CD: `cargo run --release -p vybe-tools -- extract Bryce3DCD.iso re/extracted`.
@@ -95,6 +108,11 @@ Every feature that is added, changed or removed comes with tests in the same cha
 ## Conventions
 - Rust edition 2024, stable toolchain. Workspace lints forbid `unsafe_code`, so ask before adding a crate-level exception.
 - Errors: `thiserror` in libraries, `anyhow` in binaries. Parsers must never panic on bad input: bounds-check everything and return errors.
+- No magic numbers for things someone would tune: name them where they belong, with a doc comment.
+  UI colours, type sizes, spacing and sizes go in `ui/theme.rs` (by role, e.g. `theme::TEXT_MUTED`,
+  never `from_gray(180)` inline); camera limits on `vybe_core::camera::Camera`; mouse feel in
+  `viewport.rs`'s `controls`; scene defaults in `vybe_core::scene`. Geometry, icon drawing, shader
+  maths and test values stay inline, where a name would only hide the number.
 - Archive paths go through `safe_join` (no `..` or absolute paths) before they touch the filesystem.
 - Keep dependencies lean and pure-Rust where possible, so cross-compiling stays easy.
 - When you reverse engineer a format, document it in `docs/formats/<fmt>.md` first, citing field offsets and the evidence for them. Then implement it, with round-trip/parse-all tests over every CD file of that type.

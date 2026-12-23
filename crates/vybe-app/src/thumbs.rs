@@ -1,15 +1,16 @@
 //! Library thumbnails for models and terrains: each file is loaded and drawn with
 //! [`mesh::thumbnail`] on a background thread, so the tabs fill in without stalling the UI.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
 use eframe::egui;
 
-use crate::import;
-use crate::mesh::{self, Mesh};
+use vybe_core::import;
+use vybe_core::mesh::{self, Mesh};
+
+use crate::task::{Status, Task};
 
 /// Thumbnail edge length in pixels.
 pub const SIZE: usize = 96;
@@ -23,7 +24,7 @@ pub struct Rendered {
 }
 
 /// Loads a model or terrain map and draws its thumbnail.
-pub fn render(path: &Path, size: usize) -> anyhow::Result<(Arc<Mesh>, Vec<[u8; 4]>)> {
+pub fn render(path: &Path, size: usize) -> vybe_core::Result<(Arc<Mesh>, Vec<[u8; 4]>)> {
     let m = import::load(path)?;
     let px = if import::kind_of(path) == Some(import::AssetKind::Terrain) {
         mesh::thumbnail_tilted(&terrain_preview(&m), size, [1.0; 3], TERRAIN_TILT)
@@ -50,15 +51,14 @@ fn terrain_preview(m: &Mesh) -> Arc<Mesh> {
     Mesh::new(pos, None, Some(m.colors.clone()), m.indices.clone())
 }
 
-/// Renders `paths` in order, sending each result. Stops early once the receiver is gone (the
-/// library was reloaded or the app is closing). `notify` runs after every send.
-pub fn run(paths: Vec<PathBuf>, size: usize, tx: Sender<Rendered>, notify: impl Fn()) {
+/// Renders `paths` in order, handing each result to `emit`. Stops early when `emit` returns
+/// `false` (nobody wants the rest: the library was reloaded or the app is closing).
+pub fn run(paths: Vec<PathBuf>, size: usize, mut emit: impl FnMut(Rendered) -> bool) {
     for path in paths {
-        let result = render(&path, size).map_err(|e| format!("{e:#}"));
-        if tx.send(Rendered { path, result }).is_err() {
+        let result = render(&path, size).map_err(|e| e.chain());
+        if !emit(Rendered { path, result }) {
             return;
         }
-        notify();
     }
 }
 
@@ -73,11 +73,10 @@ pub enum Thumb<'a> {
 #[derive(Default)]
 pub struct AssetThumbs {
     textures: HashMap<PathBuf, Option<egui::TextureHandle>>,
-    rx: Option<Receiver<Rendered>>,
-    /// Hover previews, rendered one at a time on request and kept.
+    worker: Option<Task<Rendered>>,
+    /// Hover previews, rendered on request and kept.
     large: HashMap<PathBuf, Option<egui::TextureHandle>>,
-    large_pending: HashSet<PathBuf>,
-    large_chan: Option<(Sender<Rendered>, Receiver<Rendered>)>,
+    large_pending: HashMap<PathBuf, Task<Rendered>>,
 }
 
 fn to_texture(
@@ -98,59 +97,63 @@ fn to_texture(
 impl AssetThumbs {
     /// Starts rendering `paths` in the background, unless already started.
     pub fn start(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
-        if self.rx.is_some() || !self.textures.is_empty() {
+        if self.worker.is_some() || !self.textures.is_empty() {
             return;
         }
-        let (tx, rx) = channel();
-        let repaint = ctx.clone();
-        std::thread::spawn(move || run(paths, SIZE, tx, || repaint.request_repaint()));
-        self.rx = Some(rx);
+        self.worker = Some(Task::spawn(ctx, move |sink| {
+            run(paths, SIZE, |r| sink.send(r));
+        }));
     }
 
     /// Turns finished pictures into textures. Returns the loaded meshes so the caller can cache
     /// them: adding a model whose thumbnail is showing is then instant.
     pub fn poll(&mut self, ctx: &egui::Context) -> Vec<(PathBuf, Arc<Mesh>)> {
         let mut meshes = Vec::new();
-        while let Some(rx) = &self.rx {
-            match rx.try_recv() {
-                Ok(r) => {
-                    let tex = match r.result {
-                        Ok((m, px)) => {
-                            meshes.push((r.path.clone(), m));
-                            Some(to_texture(ctx, &r.path, px, SIZE))
-                        }
-                        Err(_) => None,
-                    };
-                    self.textures.insert(r.path, tex);
-                }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => self.rx = None,
+        if let Some(worker) = &mut self.worker {
+            let (done, ended) = worker.drain();
+            for r in done {
+                let tex = match r.result {
+                    Ok((m, px)) => {
+                        meshes.push((r.path.clone(), m));
+                        Some(to_texture(ctx, &r.path, px, SIZE))
+                    }
+                    Err(_) => None,
+                };
+                self.textures.insert(r.path, tex);
+            }
+            if ended {
+                self.worker = None;
             }
         }
-        if let Some((_, rx)) = &self.large_chan {
-            while let Ok(r) = rx.try_recv() {
-                self.large_pending.remove(&r.path);
+        let large = &mut self.large;
+        self.large_pending.retain(|path, task| match task.poll() {
+            Status::Running => true,
+            Status::Sent(r) => {
                 let tex = r
                     .result
                     .ok()
                     .map(|(_, px)| to_texture(ctx, &r.path, px, LARGE));
-                self.large.insert(r.path, tex);
+                large.insert(r.path, tex);
+                false
             }
-        }
+            Status::Ended => {
+                large.insert(path.clone(), None);
+                false
+            }
+        });
         meshes
     }
 
     /// The hover preview for `path`. The first call starts rendering it in the background;
     /// until it's ready this is [`Thumb::Loading`] (show the small picture meanwhile).
     pub fn large(&mut self, ctx: &egui::Context, path: &Path) -> Thumb<'_> {
-        if !self.large.contains_key(path) && self.large_pending.insert(path.to_path_buf()) {
-            let (tx, _) = self.large_chan.get_or_insert_with(channel);
-            let (tx, path, repaint) = (tx.clone(), path.to_path_buf(), ctx.clone());
-            std::thread::spawn(move || {
-                let result = render(&path, LARGE).map_err(|e| format!("{e:#}"));
-                let _ = tx.send(Rendered { path, result });
-                repaint.request_repaint();
+        if !self.large.contains_key(path) && !self.large_pending.contains_key(path) {
+            let p = path.to_path_buf();
+            let task = Task::run(ctx, move || Rendered {
+                result: render(&p, LARGE).map_err(|e| e.chain()),
+                path: p,
             });
+            self.large_pending.insert(path.to_path_buf(), task);
         }
         match self.large.get(path) {
             None => Thumb::Loading,
@@ -210,25 +213,22 @@ mod tests {
         let good = d.join("a.obj");
         std::fs::write(&good, TETRA).unwrap();
         let bad = d.join("b.obj");
-        let (tx, rx) = channel();
-        let notified = std::cell::Cell::new(0);
-        run(vec![good.clone(), bad.clone()], 16, tx, || {
-            notified.set(notified.get() + 1)
+        let mut got = Vec::new();
+        run(vec![good.clone(), bad.clone()], 16, |r| {
+            got.push(r);
+            true
         });
-        let got: Vec<Rendered> = rx.iter().collect();
         assert_eq!(got.len(), 2);
-        assert_eq!(notified.get(), 2);
         assert!(got[0].path == good && got[0].result.is_ok());
         assert!(got[1].path == bad && got[1].result.is_err());
 
         // With nobody listening the worker gives up after the first file.
-        let (tx, rx) = channel();
-        drop(rx);
-        let notified = std::cell::Cell::new(0);
-        run(vec![good.clone(), good], 16, tx, || {
-            notified.set(notified.get() + 1)
+        let mut calls = 0;
+        run(vec![good.clone(), good], 16, |_| {
+            calls += 1;
+            false
         });
-        assert_eq!(notified.get(), 0);
+        assert_eq!(calls, 1);
         let _ = std::fs::remove_dir_all(d);
     }
 
@@ -276,7 +276,7 @@ mod tests {
         let mut meshes = Vec::new();
         for _ in 0..500 {
             meshes.extend(t.poll(&ctx));
-            if t.rx.is_none() {
+            if t.worker.is_none() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -287,7 +287,7 @@ mod tests {
         assert_eq!(meshes[0].0, good);
         // Finished: a second start doesn't render again.
         t.start(&ctx, vec![good.clone()]);
-        assert!(t.rx.is_none());
+        assert!(t.worker.is_none());
         let _ = std::fs::remove_dir_all(d);
     }
 

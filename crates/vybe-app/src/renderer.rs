@@ -10,7 +10,7 @@ use egui_wgpu::wgpu;
 use glam::Mat4;
 use wgpu::util::DeviceExt;
 
-use crate::mesh::Mesh;
+use vybe_core::mesh::Mesh;
 
 const SAMPLES: u32 = 4;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;

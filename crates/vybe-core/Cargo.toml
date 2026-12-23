@@ -1,0 +1,19 @@
+[package]
+name = "vybe-core"
+description = "vybe3d's document model: meshes, the scene, .vybe project files and asset loading"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+glam = "0.34"
+tobj = "4"
+vybe-formats = { path = "../vybe-formats", features = ["serde"] }
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+png = "0.18.1"
+
+[lints]
+workspace = true

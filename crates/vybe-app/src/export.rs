@@ -4,12 +4,15 @@
 //! selection highlight). When the final-quality renderer exists, it will be a choice here.
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use eframe::egui;
 
+use crate::app::App;
 use crate::document::Command;
-use crate::{App, View, renderer};
+use crate::renderer;
+use crate::task::{Status, Task};
+use crate::ui::theme;
+use crate::viewport::View;
 
 /// Size presets: name, width, height. Zero means "the viewport's own size".
 const PRESETS: [(&str, u32, u32); 7] = [
@@ -22,6 +25,10 @@ const PRESETS: [(&str, u32, u32); 7] = [
     ("Square (2048 × 2048)", 2048, 2048),
 ];
 const CUSTOM: usize = PRESETS.len();
+/// The smallest picture side we'll render, in pixels.
+const MIN_SIDE: u32 = 16;
+/// The largest side to offer when the GPU can't be asked (every wgpu device manages this).
+const FALLBACK_MAX_SIDE: u32 = 4096;
 
 /// Export settings, remembered for the session.
 pub struct Export {
@@ -35,7 +42,7 @@ pub struct Export {
     /// Folder of the last export.
     pub dir: Option<PathBuf>,
     /// A PNG being written in the background.
-    writing: Option<Receiver<Result<String, String>>>,
+    writing: Option<Task<Result<String, String>>>,
 }
 
 impl Default for Export {
@@ -75,7 +82,7 @@ impl AutoExport {
 pub fn parse_size(s: &str) -> Option<[u32; 2]> {
     let (w, h) = s.split_once(['x', 'X', '×'])?;
     let (w, h) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
-    (w >= 16 && h >= 16).then_some([w, h])
+    (w >= MIN_SIDE && h >= MIN_SIDE).then_some([w, h])
 }
 
 impl App {
@@ -110,9 +117,9 @@ impl App {
             self.export_image_to(ctx, frame, path);
         }
         if self.export.writing.is_none() {
-            match self.doc.error.take() {
+            match self.file.error.take() {
                 Some(e) => eprintln!("error: {e}"),
-                None => println!("{}", self.status),
+                None => println!("{}", self.ui_state.status),
             }
             self.auto_export = None;
             self.quit_now(ctx);
@@ -122,7 +129,7 @@ impl App {
     /// The viewport's size in pixels.
     fn viewport_pixels(&self, ctx: &egui::Context) -> [u32; 2] {
         let ppp = ctx.pixels_per_point();
-        let r = self.viewport_rect;
+        let r = self.ui_state.viewport_rect;
         [
             (r.width() * ppp).round().max(1.0) as u32,
             (r.height() * ppp).round().max(1.0) as u32,
@@ -139,7 +146,7 @@ impl App {
 
     pub(crate) fn open_export(&mut self) {
         if !self.gpu_ok {
-            self.doc.error = Some("Image export needs the graphics card renderer.".into());
+            self.file.error = Some("Image export needs the graphics card renderer.".into());
             return;
         }
         self.export.open = true;
@@ -147,18 +154,21 @@ impl App {
 
     /// The Export Image dialog, plus finishing background writes.
     pub(crate) fn export_frame(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
-        if let Some(rx) = &self.export.writing {
-            match rx.try_recv() {
-                Ok(Ok(msg)) => {
-                    self.status = msg;
+        if let Some(task) = &mut self.export.writing {
+            match task.poll() {
+                Status::Running => {}
+                Status::Sent(Ok(msg)) => {
+                    self.ui_state.status = msg;
                     self.export.writing = None;
                 }
-                Ok(Err(e)) => {
-                    self.doc.error = Some(e);
+                Status::Sent(Err(e)) => {
+                    self.file.error = Some(e);
                     self.export.writing = None;
                 }
-                Err(TryRecvError::Empty) => {}
-                Err(TryRecvError::Disconnected) => self.export.writing = None,
+                Status::Ended => {
+                    self.file.error = Some("Exporting the image failed unexpectedly.".into());
+                    self.export.writing = None;
+                }
             }
         }
         if !self.export.open {
@@ -167,14 +177,14 @@ impl App {
         let max_side = frame
             .wgpu_render_state()
             .map(renderer::max_image_side)
-            .unwrap_or(4096);
+            .unwrap_or(FALLBACK_MAX_SIDE);
         let viewport = self.viewport_pixels(ctx);
         let mut go = false;
         let mut cancel = false;
         let modal = egui::Modal::new(egui::Id::unique("export-image")).show(ctx, |ui| {
-            ui.set_width(380.0);
+            ui.set_width(theme::DIALOG_WIDTH);
             ui.heading("Export Image");
-            ui.add_space(8.0);
+            ui.add_space(theme::SPACE_M);
             let e = &mut self.export;
             egui::Grid::new("export-grid")
                 .num_columns(2)
@@ -204,9 +214,17 @@ impl App {
                     };
                     ui.label("Pixels");
                     ui.horizontal(|ui| {
-                        let a = ui.add(egui::DragValue::new(&mut w).range(16..=max_side).speed(4));
+                        let a = ui.add(
+                            egui::DragValue::new(&mut w)
+                                .range(MIN_SIDE..=max_side)
+                                .speed(4),
+                        );
                         ui.label("×");
-                        let b = ui.add(egui::DragValue::new(&mut h).range(16..=max_side).speed(4));
+                        let b = ui.add(
+                            egui::DragValue::new(&mut h)
+                                .range(MIN_SIDE..=max_side)
+                                .speed(4),
+                        );
                         if a.changed() || b.changed() {
                             e.preset = CUSTOM;
                             e.width = w;
@@ -222,7 +240,7 @@ impl App {
                     });
                     ui.end_row();
                 });
-            ui.add_space(8.0);
+            ui.add_space(theme::SPACE_M);
             let [w, h] = match PRESETS.get(e.preset) {
                 Some((_, 0, 0)) => viewport,
                 Some((_, w, h)) => [*w, *h],
@@ -240,12 +258,11 @@ impl App {
                 "Uses the viewport's camera. A different shape from the viewport shows more or \
                  less at the sides. Preview quality: the final renderer is still to come.",
             );
-            ui.add_space(12.0);
+            ui.add_space(theme::SPACE_L);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let export = ui.add_enabled(
                     !too_big,
-                    egui::Button::new(egui::RichText::new("Export…").strong())
-                        .fill(crate::ui::ACCENT),
+                    egui::Button::new(egui::RichText::new("Export…").strong()).fill(theme::ACCENT),
                 );
                 if export.clicked() || (!too_big && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
                     go = true;
@@ -272,7 +289,7 @@ impl App {
     ) {
         let path = with_png_extension(path);
         let Some(rs) = frame.wgpu_render_state() else {
-            self.doc.error = Some("Image export needs the graphics card renderer.".into());
+            self.file.error = Some("Image export needs the graphics card renderer.".into());
             return;
         };
         let size = self.export_size(ctx);
@@ -284,16 +301,14 @@ impl App {
         let image = match renderer::render_image(rs, &self.frame_sized(size, view)) {
             Ok(img) => img,
             Err(e) => {
-                self.doc.error = Some(format!("Couldn't render the image: {e}"));
+                self.file.error = Some(format!("Couldn't render the image: {e}"));
                 return;
             }
         };
         self.export.dir = path.parent().map(Path::to_path_buf);
-        self.status = format!("Exporting {}…", display_name(&path));
-        let (tx, rx) = channel();
-        let repaint = ctx.clone();
-        std::thread::spawn(move || {
-            let result = write_png(&path, &image)
+        self.ui_state.status = format!("Exporting {}…", display_name(&path));
+        self.export.writing = Some(Task::run(ctx, move || {
+            write_png(&path, &image)
                 .map(|()| {
                     format!(
                         "Exported {} ({} × {})",
@@ -302,11 +317,8 @@ impl App {
                         image.height
                     )
                 })
-                .map_err(|e| format!("Couldn't save \"{}\":\n{e}", path.display()));
-            let _ = tx.send(result);
-            repaint.request_repaint();
-        });
-        self.export.writing = Some(rx);
+                .map_err(|e| format!("Couldn't save \"{}\":\n{e}", path.display()))
+        }));
     }
 }
 

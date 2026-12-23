@@ -1,7 +1,7 @@
 # `.vybe` — vybe3d project file
 
 vybe3d's own document format (our design, not a Bryce format). Reader/writer:
-`crates/vybe-app/src/project.rs`.
+`crates/vybe-core/src/project.rs`.
 
 ## Container
 

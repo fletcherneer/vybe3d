@@ -5,7 +5,7 @@ use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Context, Result, bail};
+use crate::error::{Context, Result, bail};
 use glam::Vec3;
 use vybe_formats::{dxf, tiff};
 
@@ -328,7 +328,7 @@ mod tests {
             "{models} models, {terrains} terrains"
         );
         for a in &assets {
-            let m = load(&a.path).unwrap_or_else(|e| panic!("{}: {e:#}", a.path.display()));
+            let m = load(&a.path).unwrap_or_else(|e| panic!("{}: {}", a.path.display(), e.chain()));
             assert!(
                 m.min.min_element() >= -1.0001 && m.max.max_element() <= 1.0001,
                 "{}",

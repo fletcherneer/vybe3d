@@ -1,0 +1,545 @@
+//! The editor's state and the actions on it. State is grouped by what it's about: the open
+//! document ([`Doc`]: scene, undo history, camera), the file it lives in
+//! ([`document::FileState`]), the asset library ([`Library`]) and transient UI state
+//! ([`UiState`]). Panels live in `ui/`, the viewport in `viewport.rs`, the File workflow in
+//! `document.rs`.
+
+use std::path::{Path, PathBuf};
+
+use eframe::egui;
+use glam::Vec3;
+use vybe_core::assets::AssetCache;
+use vybe_core::camera::Camera;
+use vybe_core::import::{self, Asset, AssetKind};
+use vybe_core::mesh::Primitive;
+use vybe_core::scene::{self, History, Object, ObjectId, Scene, SceneSky, Source};
+
+use crate::library::{self, SkyLibrary};
+use crate::{disc, document, export, thumbs, ui, viewport};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Shapes,
+    Models,
+    Terrains,
+    Skies,
+}
+
+/// The open document: what's saved in a project, and the undo history over it.
+#[derive(Default)]
+pub struct Doc {
+    pub scene: Scene,
+    pub history: History,
+    /// Saved with the project, but moving the view isn't an undoable edit.
+    pub camera: Camera,
+}
+
+/// The user's asset library and everything derived from it.
+#[derive(Default)]
+pub struct Library {
+    /// Sky preset libraries (`.bsk` files), each a list of presets.
+    pub skies: Vec<SkyLibrary>,
+    /// Models and terrain maps found on the imported CD.
+    pub assets: Vec<Asset>,
+    /// Loaded meshes, and the library folder.
+    pub cache: AssetCache,
+    /// Bryce's thumbnail of each sky preset, per library.
+    pub sky_thumbs: Vec<Vec<Option<egui::TextureHandle>>>,
+    /// Pictures of the basic shapes, made on first use.
+    pub shape_thumbs: Vec<egui::TextureHandle>,
+    /// Pictures of the models and terrains, rendered in the background on first use.
+    pub model_thumbs: thumbs::AssetThumbs,
+    pub terrain_thumbs: thumbs::AssetThumbs,
+}
+
+impl Library {
+    /// The (library, preset) indices of a preset, found by name so it survives reloads.
+    pub fn find_preset(&self, preset: &vybe_core::project::PresetRef) -> Option<(usize, usize)> {
+        find_preset(&self.skies, &preset.library, &preset.name)
+    }
+
+    pub fn has_data(&self) -> bool {
+        self.cache.data_dir().is_some()
+    }
+}
+
+/// Panel and interaction state that isn't part of the document.
+pub struct UiState {
+    pub tab: Tab,
+    pub search: String,
+    /// The sky layer is selected (its settings show in Properties).
+    pub sky_selected: bool,
+    /// Layers panel: the layer being dragged to a new position.
+    pub layer_drag: Option<ObjectId>,
+    /// Layers panel: the layer whose name is being edited.
+    pub renaming: Option<ObjectId>,
+    /// An object being dragged in the viewport.
+    pub grab: Option<viewport::Grab>,
+    /// Where the viewport was last drawn (thumbnails are cropped from it).
+    pub viewport_rect: egui::Rect,
+    pub status: String,
+    pub show_grid: bool,
+    pub shadows: bool,
+    pub animate_clouds: bool,
+    pub uniform_scale: bool,
+    /// Seconds of cloud animation.
+    pub time: f32,
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self {
+            tab: Tab::Shapes,
+            search: String::new(),
+            sky_selected: false,
+            layer_drag: None,
+            renaming: None,
+            grab: None,
+            viewport_rect: egui::Rect::NOTHING,
+            status: String::new(),
+            show_grid: true,
+            shadows: true,
+            animate_clouds: false,
+            uniform_scale: true,
+            time: 0.0,
+        }
+    }
+}
+
+pub struct App {
+    pub doc: Doc,
+    /// The `.vybe` file: its path, saved state, recent files and dialogs.
+    pub file: document::FileState,
+    pub library: Library,
+    pub ui_state: UiState,
+    /// File → Export Image… settings and progress.
+    pub export: export::Export,
+    /// File → Import Bryce 3D CD… window.
+    pub disc: disc::DiscImport,
+    /// `--export`: render to an image and quit.
+    pub auto_export: Option<export::AutoExport>,
+    pub gpu_ok: bool,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let gpu_ok = cc
+            .wgpu_render_state
+            .as_ref()
+            .map(crate::renderer::init)
+            .is_some();
+        ui::theme::apply(&cc.egui_ctx);
+        let mut app = Self {
+            doc: Doc::default(),
+            file: document::FileState::with_recent(
+                cc.storage.and_then(|s| s.get_string(RECENT_KEY)),
+            ),
+            library: Library::default(),
+            ui_state: UiState::default(),
+            export: export::Export::default(),
+            disc: disc::DiscImport::default(),
+            auto_export: None,
+            gpu_ok,
+        };
+        app.load_library(&cc.egui_ctx, library::find_data_dir());
+        if !app.library.skies.is_empty() {
+            app.select_sky(0, 0);
+        }
+        // A fresh document starts out "saved"; anything added from here on is a change.
+        app.doc.history.reset(&app.doc.scene);
+        app.mark_saved();
+        for f in library::startup_files() {
+            if is_project(&f) {
+                app.open(&f);
+            } else {
+                app.add_file(&f);
+            }
+        }
+        // Frame imported files; an opened project keeps its saved camera.
+        if !app.doc.scene.objects.is_empty() && app.file.path.is_none() {
+            app.doc.scene.selected = None;
+            app.frame_selected();
+        }
+        // `--sky "<preset name>"` starts with that preset, its settings open.
+        if let Some(want) = library::option("--sky").map(|s| s.trim().to_lowercase()) {
+            let found = app.library.skies.iter().enumerate().find_map(|(li, l)| {
+                l.presets
+                    .iter()
+                    .position(|p| p.name.trim().to_lowercase() == want)
+                    .map(|pi| (li, pi))
+            });
+            match found {
+                Some((l, i)) => {
+                    app.select_sky(l, i);
+                    app.ui_state.sky_selected = true;
+                }
+                None => app.ui_state.status = format!("No sky preset named \"{want}\""),
+            }
+        }
+        app.auto_export = export::AutoExport::from_args();
+        if std::env::args().any(|a| a == "--face-sun") {
+            app.face_sun();
+        }
+        app
+    }
+
+    /// Loads the Bryce library in `dir` (skies, model and terrain lists), or clears it.
+    fn load_library(&mut self, ctx: &egui::Context, dir: Option<PathBuf>) {
+        let (skies, errors) = dir.as_deref().map(library::load_skies).unwrap_or_default();
+        let assets = dir
+            .as_deref()
+            .map(|d| import::scan(&d.join("cd")))
+            .unwrap_or_default();
+        let status = if skies.is_empty() {
+            "No Bryce library yet: use File → Import Bryce 3D CD… for its skies, models and \
+             terrains"
+                .to_owned()
+        } else {
+            let count = |k| assets.iter().filter(|a: &&Asset| a.kind == k).count();
+            format!(
+                "Loaded {} skies, {} models and {} terrain maps",
+                skies.iter().map(|l| l.presets.len()).sum::<usize>(),
+                count(AssetKind::Model),
+                count(AssetKind::Terrain),
+            )
+        };
+        self.ui_state.status = errors
+            .first()
+            .map(|e| format!("{status} (problem: {e})"))
+            .unwrap_or(status);
+        // The scene's sky refers to its preset by name, so it stays linked across reloads.
+        self.library = Library {
+            sky_thumbs: ui::sky_thumbnails(ctx, &skies),
+            skies,
+            assets,
+            cache: AssetCache::new(dir),
+            ..Library::default()
+        };
+    }
+
+    /// Switches to a freshly imported library. An untouched new document also gets its first sky.
+    pub(crate) fn use_library(&mut self, ctx: &egui::Context, dir: PathBuf) {
+        self.load_library(ctx, Some(dir));
+        if self.doc.scene.sky.is_none() && !self.library.skies.is_empty() {
+            let untouched = !self.is_dirty();
+            self.select_sky(0, 0);
+            if untouched {
+                self.doc.history.reset(&self.doc.scene);
+                self.mark_saved();
+            }
+        }
+    }
+
+    /// Replaces the scene's sky with a copy of a library preset.
+    pub(crate) fn select_sky(&mut self, library: usize, index: usize) {
+        let lib = &self.library.skies[library];
+        self.doc.scene.sky = Some(SceneSky::from_preset(&lib.name, &lib.presets[index]));
+    }
+
+    fn add_object(&mut self, mut o: Object) {
+        o.position = place_beside(&self.doc.scene, o.clone(), self.doc.camera.drop_point());
+        self.ui_state.status = format!("Added {} ({} triangles)", o.name, o.mesh.triangle_count());
+        self.doc.scene.add(o);
+        self.ui_state.sky_selected = false;
+    }
+
+    pub(crate) fn add_primitive(&mut self, p: Primitive) {
+        let mesh = self.library.cache.primitive(p);
+        let mut o = Object::new(p.name(), mesh, scene::DEFAULT_OBJECT_SCALE);
+        o.source = Source::Primitive(p);
+        if matches!(p, Primitive::Disc | Primitive::Square) {
+            o.position.y = scene::FLAT_SHAPE_LIFT;
+        }
+        self.add_object(o);
+    }
+
+    pub(crate) fn add_file(&mut self, path: &Path) {
+        match self.library.cache.load(path) {
+            Ok(mesh) => {
+                let name = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().trim().to_owned())
+                    .unwrap_or_else(|| "Object".into());
+                let mut o = if import::kind_of(path) == Some(AssetKind::Terrain) {
+                    let mut o = Object::new(name, mesh, 1.0);
+                    o.scale = import::TERRAIN_SCALE; // terrains aren't square: set per axis
+                    o.drop_to_ground();
+                    o
+                } else {
+                    Object::new(name, mesh, scene::DEFAULT_OBJECT_SCALE)
+                };
+                o.source = self.library.cache.source_for(path);
+                self.add_object(o);
+            }
+            Err(e) => {
+                self.ui_state.status = format!("Couldn't import {}: {}", path.display(), e.chain());
+            }
+        }
+    }
+
+    /// Frames the selected object, or everything visible.
+    pub(crate) fn frame_selected(&mut self) {
+        let bounds = match self.doc.scene.selected_object() {
+            Some(o) => Some(o.bounds()),
+            None => self.doc.scene.visible_bounds(),
+        };
+        if let Some((lo, hi)) = bounds {
+            self.doc.camera.frame_bounds(lo, hi);
+        }
+    }
+
+    /// Turns the camera, level, towards the sun (Bryce's sky previews are framed this way).
+    pub(crate) fn face_sun(&mut self) {
+        let dir = self.sun_dir();
+        self.doc.camera.face(dir);
+    }
+
+    pub(crate) fn select_object(&mut self, id: Option<ObjectId>) {
+        self.doc.scene.selected = id;
+        if id.is_some() {
+            self.ui_state.sky_selected = false;
+        }
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        {
+            // Document shortcuts work even while typing in a field, as in other editors.
+            use document::{Command, Intent};
+            use egui::{Key, KeyboardShortcut as S, Modifiers as M};
+            let pressed = |m, k| ctx.input_mut(|i| i.consume_shortcut(&S::new(m, k)));
+            // Shift variants first: egui matches Ctrl+S on Ctrl+Shift+S too.
+            if pressed(M::COMMAND | M::SHIFT, Key::S) {
+                self.command(Command::SaveAs);
+            } else if pressed(M::COMMAND, Key::S) {
+                self.command(Command::Save);
+            } else if pressed(M::COMMAND, Key::O) {
+                self.command(Command::Intent(Intent::Open(None)));
+            } else if pressed(M::COMMAND, Key::N) {
+                self.command(Command::Intent(Intent::New));
+            } else if pressed(M::COMMAND, Key::I) {
+                self.command(Command::Import);
+            } else if pressed(M::COMMAND, Key::E) {
+                self.open_export();
+            } else if pressed(M::COMMAND, Key::Q) {
+                self.command(Command::Intent(Intent::Quit));
+            }
+        }
+        if self.file.confirm.is_some()
+            || self.file.error.is_some()
+            || self.export.open
+            || self.disc.open
+        {
+            return; // A dialog is up: leave the scene alone.
+        }
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        use egui::{Key, KeyboardShortcut as S, Modifiers as M};
+        let pressed = |m, k| ctx.input_mut(|i| i.consume_shortcut(&S::new(m, k)));
+        if pressed(M::COMMAND | M::SHIFT, Key::Z) || pressed(M::COMMAND, Key::Y) {
+            self.doc.history.redo(&mut self.doc.scene);
+        }
+        if pressed(M::COMMAND, Key::Z) {
+            self.doc.history.undo(&mut self.doc.scene);
+        }
+        if pressed(M::COMMAND, Key::D) {
+            self.doc.scene.duplicate_selected();
+        }
+        if pressed(M::NONE, Key::Delete) || pressed(M::NONE, Key::Backspace) {
+            self.doc.scene.delete_selected();
+        }
+        if pressed(M::NONE, Key::F) {
+            self.frame_selected();
+        }
+        if pressed(M::NONE, Key::Escape) {
+            self.doc.scene.selected = None;
+            self.ui_state.sky_selected = false;
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        storage.set_string(RECENT_KEY, self.file.recent_text());
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if self.ui_state.animate_clouds {
+            // A long stall (the window was hidden, a dialog was open) shouldn't make clouds jump.
+            const MAX_STEP: f32 = 0.1;
+            self.ui_state.time += ctx.input(|i| i.stable_dt).min(MAX_STEP);
+            ctx.request_repaint();
+        }
+        for f in ctx.input(|i| i.raw.dropped_files.clone()) {
+            let p = f.path().to_path_buf();
+            if is_project(&p) {
+                self.command(document::Command::Intent(document::Intent::Open(Some(p))));
+            } else {
+                self.add_file(&p);
+            }
+        }
+        self.shortcuts(&ctx);
+        for (path, mesh) in self.library.model_thumbs.poll(&ctx) {
+            self.library.cache.offer(path, mesh);
+        }
+        // Terrain meshes are big (~2 MB each): load them again when one is added.
+        self.library.terrain_thumbs.poll(&ctx);
+
+        egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
+        egui::Panel::bottom("status").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.weak(&self.ui_state.status);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.weak(format!(
+                        "{} layers · {} triangles",
+                        self.doc.scene.objects.len() + 1,
+                        self.doc
+                            .scene
+                            .objects
+                            .iter()
+                            .filter(|o| o.visible)
+                            .map(|o| o.mesh.triangle_count())
+                            .sum::<usize>()
+                    ));
+                });
+            });
+        });
+        egui::Panel::left("library")
+            .resizable(true)
+            .default_size(ui::theme::LIBRARY_WIDTH)
+            .frame(ui::theme::panel_frame())
+            .show(ui, |ui| self.library_panel(ui));
+        egui::Panel::right("inspector")
+            .resizable(true)
+            .default_size(ui::theme::INSPECTOR_WIDTH)
+            .frame(ui::theme::panel_frame())
+            .show(ui, |ui| {
+                // Photoshop-style stack: Properties on top, Layers below.
+                egui::Panel::bottom("layers")
+                    .resizable(true)
+                    .default_size(ui::theme::LAYERS_HEIGHT)
+                    .min_size(ui::theme::LAYERS_MIN_HEIGHT)
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| self.layers_panel(ui));
+                self.properties_panel(ui);
+            });
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| self.viewport(ui));
+
+        if self.doc.scene.selected.is_some() {
+            self.ui_state.sky_selected = false;
+        }
+        let (pointer_down, typing) = (
+            ctx.input(|i| i.pointer.any_down()),
+            ctx.egui_wants_keyboard_input(),
+        );
+        if scene::edit_settled(pointer_down, typing) {
+            self.doc.history.settle(&self.doc.scene);
+        }
+        // Last, so their dialogs draw over everything.
+        self.export_frame(&ctx, frame);
+        self.auto_export_frame(&ctx, frame);
+        self.disc_import_frame(&ctx);
+        self.document_frame(&ctx, frame);
+    }
+}
+
+const RECENT_KEY: &str = "recent_files";
+
+/// Where to put a new object near `at` (x/z; its height is kept): stepped sideways until it
+/// doesn't overlap anything visible already there.
+fn place_beside(scene: &Scene, mut o: Object, at: Vec3) -> Vec3 {
+    /// Give up looking for a free spot after this many steps.
+    const MAX_STEPS: usize = 64;
+    /// Each step moves a bit over half the object's width, plus a small gap.
+    const STEP: f32 = 0.55;
+    const GAP: f32 = 2.0;
+    o.position.x = at.x;
+    o.position.z = at.z;
+    for _ in 0..MAX_STEPS {
+        let (lo, hi) = o.bounds();
+        let overlaps = scene.objects.iter().filter(|x| x.visible).any(|x| {
+            let (a, b) = x.bounds();
+            lo.x < b.x && hi.x > a.x && lo.z < b.z && hi.z > a.z
+        });
+        if !overlaps {
+            break;
+        }
+        o.position.x += (hi.x - lo.x) * STEP + GAP;
+    }
+    o.position
+}
+
+/// Where the preset `name` of library `library` is, by name.
+fn find_preset(libraries: &[SkyLibrary], library: &str, name: &str) -> Option<(usize, usize)> {
+    let l = libraries.iter().position(|l| l.name == library)?;
+    let i = libraries[l].presets.iter().position(|p| p.name == name)?;
+    Some((l, i))
+}
+
+fn is_project(p: &Path) -> bool {
+    p.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case(vybe_core::project::EXTENSION))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vybe_formats::sky::{Sky, SkyPreset};
+
+    fn lib(name: &str, presets: &[&str]) -> SkyLibrary {
+        SkyLibrary {
+            name: name.into(),
+            presets: presets
+                .iter()
+                .map(|p| SkyPreset {
+                    id: 0,
+                    name: (*p).into(),
+                    sky: Sky::default(),
+                    sun: None,
+                    preview: None,
+                })
+                .collect(),
+        }
+    }
+
+    /// Presets are found by library and name, so a reloaded library (or an opened project)
+    /// relinks the sky even when indices moved.
+    #[test]
+    fn presets_are_found_by_name() {
+        let libs = [
+            lib("Sky 1", &["Dawn", "Dusk"]),
+            lib("Sky 2", &["Dusk", "Night"]),
+        ];
+        assert_eq!(find_preset(&libs, "Sky 2", "Dusk"), Some((1, 0)));
+        assert_eq!(find_preset(&libs, "Sky 1", "Dusk"), Some((0, 1)));
+        assert_eq!(find_preset(&libs, "Sky 1", "Night"), None);
+        assert_eq!(find_preset(&libs, "Sky 9", "Dawn"), None);
+        assert_eq!(find_preset(&[], "Sky 1", "Dawn"), None);
+    }
+
+    #[test]
+    fn new_objects_step_aside_from_visible_ones() {
+        let mut s = Scene::default();
+        let cube = |x: f32| {
+            let mut o = Object::new("Cube", Primitive::Cube.mesh(), scene::DEFAULT_OBJECT_SCALE);
+            o.position.x = x;
+            o
+        };
+        let at = Vec3::new(0.0, 0.0, 5.0);
+        // An empty spot: placed exactly there, keeping its own height.
+        let p = place_beside(&s, cube(0.0), at);
+        assert_eq!((p.x, p.z), (0.0, 5.0));
+        assert_eq!(p.y, cube(0.0).position.y);
+        // Occupied: moved along x until it clears the object there.
+        s.add(cube(0.0));
+        let p = place_beside(&s, cube(0.0), at);
+        assert!(p.x >= 20.0, "overlaps at x = {}", p.x);
+        assert_eq!(p.z, 5.0);
+        // Hidden objects don't count.
+        s.objects[0].visible = false;
+        assert_eq!(place_beside(&s, cube(0.0), at).x, 0.0);
+    }
+}

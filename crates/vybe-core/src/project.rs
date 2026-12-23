@@ -18,14 +18,14 @@ use std::io::{Read, Seek, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{Context, Result, bail, ensure};
+use crate::error::{Context, Result, bail, ensure};
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 use vybe_formats::sky::{Sky, SunLight};
 use zip::write::SimpleFileOptions;
 
 use crate::mesh::{Mesh, Primitive};
-use crate::scene::{Object, Source};
+use crate::scene::{Object, ObjectId, Scene, SceneSky, Source};
 
 pub const EXTENSION: &str = "vybe";
 const FORMAT: &str = "vybe3d project";
@@ -97,10 +97,26 @@ enum SourceDoc {
 
 /// The scene's sky: every setting, plus which preset it started from.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-pub struct SkyDoc {
-    pub preset: Option<PresetRef>,
-    pub sky: Sky,
-    pub sun: SunLight,
+struct SkyDoc {
+    preset: Option<PresetRef>,
+    sky: Sky,
+    sun: SunLight,
+}
+
+impl From<&SceneSky> for SkyDoc {
+    fn from(s: &SceneSky) -> Self {
+        Self {
+            preset: s.preset.clone(),
+            sky: s.sky.clone(),
+            sun: s.sun.clone(),
+        }
+    }
+}
+
+impl From<SkyDoc> for SceneSky {
+    fn from(d: SkyDoc) -> Self {
+        SceneSky::new(d.preset, d.sky, Some(d.sun))
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -128,16 +144,15 @@ pub struct Thumbnail {
 
 /// Everything a save writes.
 pub struct Project<'a> {
-    pub objects: &'a [Object],
-    pub sky: Option<SkyDoc>,
+    pub scene: &'a Scene,
     pub camera: Option<CameraDoc>,
     pub thumbnail: Option<&'a Thumbnail>,
 }
 
 /// A project read back from disk.
 pub struct Loaded {
-    pub objects: Vec<Object>,
-    pub sky: Option<SkyDoc>,
+    /// Nothing selected; object ids as saved (clashes fixed).
+    pub scene: Scene,
     pub camera: Option<CameraDoc>,
     /// Library assets that couldn't be found (placeholders stand in for them).
     pub missing: Vec<String>,
@@ -186,8 +201,8 @@ fn write_zip<W: Write + Seek>(w: W, project: &Project<'_>) -> Result<W> {
 
     // Embedded meshes, written once even when several objects share one.
     let mut embedded: Vec<(*const Mesh, String)> = Vec::new();
-    let mut objects = Vec::with_capacity(project.objects.len());
-    for o in project.objects {
+    let mut objects = Vec::with_capacity(project.scene.objects.len());
+    for o in &project.scene.objects {
         let source = match &o.source {
             Source::Primitive(p) => SourceDoc::Primitive {
                 name: p.name().into(),
@@ -209,7 +224,7 @@ fn write_zip<W: Write + Seek>(w: W, project: &Project<'_>) -> Result<W> {
             }
         };
         objects.push(ObjectDoc {
-            id: o.id,
+            id: o.id.0,
             name: o.name.clone(),
             source,
             position: o.position.to_array(),
@@ -222,7 +237,7 @@ fn write_zip<W: Write + Seek>(w: W, project: &Project<'_>) -> Result<W> {
     }
     let doc = SceneDoc {
         objects,
-        sky: project.sky.clone(),
+        sky: project.scene.sky.as_ref().map(SkyDoc::from),
         camera: project.camera,
     };
     zip.start_file(SCENE, deflate)?;
@@ -306,7 +321,7 @@ fn read_zip<R: Read + Seek>(r: R, assets: &mut dyn Assets) -> Result<Loaded> {
             d.name
         );
         let mut o = Object::new(d.name, mesh, 1.0);
-        o.id = d.id;
+        o.id = ObjectId(d.id);
         o.source = source;
         o.position = Vec3::from_array(d.position);
         o.rotation = Vec3::from_array(d.rotation);
@@ -322,9 +337,10 @@ fn read_zip<R: Read + Seek>(r: R, assets: &mut dyn Assets) -> Result<Loaded> {
         o.locked = d.locked;
         objects.push(o);
     }
+    let mut scene = Scene::with_objects(objects);
+    scene.sky = doc.sky.map(SceneSky::from);
     Ok(Loaded {
-        objects,
-        sky: doc.sky,
+        scene,
         camera: doc.camera,
         missing,
     })
@@ -500,24 +516,24 @@ mod tests {
             vec![0, 1, 2],
         );
         let mut a = Object::new("Ball", Primitive::Sphere.mesh(), 5.0);
-        a.id = 7;
+        a.id = ObjectId(7);
         a.source = Source::Primitive(Primitive::Sphere);
         a.position = Vec3::new(1.0, 2.0, 3.0);
         a.rotation = Vec3::new(0.0, 45.0, 0.0);
         a.color = [0.2, 0.4, 0.6];
         a.locked = true;
         let mut b = Object::new("Tree", Primitive::Cone.mesh(), 10.0);
-        b.id = 8;
+        b.id = ObjectId(8);
         b.source = Source::Library("cd/OBJ Models/oldtree.obj".into());
         b.visible = false;
         let mut c = Object::new("Mine", tri.clone(), 2.0);
-        c.id = 9;
+        c.id = ObjectId(9);
         let mut d = Object::new("Mine copy", tri, 2.0);
-        d.id = 10;
+        d.id = ObjectId(10);
         vec![a, b, c, d]
     }
 
-    fn sky() -> SkyDoc {
+    fn sky() -> SceneSky {
         let mut sky = Sky {
             name: "current sky".into(),
             haze_amount: 1.5,
@@ -525,23 +541,28 @@ mod tests {
             ..Default::default()
         };
         sky.set_mode(vybe_formats::sky::SkyMode::Custom);
-        SkyDoc {
-            preset: Some(PresetRef {
+        SceneSky::new(
+            Some(PresetRef {
                 library: "Sky 3".into(),
                 name: "Arctic Horizon".into(),
             }),
             sky,
-            sun: SunLight {
+            Some(SunLight {
                 direction: [0.0, 1.0, 0.0],
                 ..Default::default()
-            },
-        }
+            }),
+        )
+    }
+
+    fn scene(objects: &[Object]) -> Scene {
+        let mut s = Scene::with_objects(objects.to_vec());
+        s.sky = Some(sky());
+        s
     }
 
     fn write(objects: &[Object], thumb: Option<&Thumbnail>) -> Vec<u8> {
         let p = Project {
-            objects,
-            sky: Some(sky()),
+            scene: &scene(objects),
             camera: Some(CameraDoc {
                 yaw: 0.5,
                 pitch: 0.1,
@@ -568,8 +589,9 @@ mod tests {
         };
         let l = read_zip(Cursor::new(&bytes), &mut assets).unwrap();
         assert!(l.missing.is_empty());
-        assert_eq!(l.objects.len(), 4);
-        for (a, b) in objects.iter().zip(&l.objects) {
+        assert_eq!(l.scene.objects.len(), 4);
+        assert_eq!(l.scene.selected, None);
+        for (a, b) in objects.iter().zip(&l.scene.objects) {
             assert_eq!((a.id, &a.name, &a.source), (b.id, &b.name, &b.source));
             assert_eq!(
                 (a.position, a.rotation, a.scale),
@@ -581,11 +603,12 @@ mod tests {
             );
         }
         // Embedded geometry survives exactly, and one stored mesh serves both users.
-        assert_eq!(l.objects[2].mesh.positions, objects[2].mesh.positions);
-        assert_eq!(l.objects[2].mesh.indices, [0, 1, 2]);
-        assert_eq!(l.objects[2].mesh.colors[0], [1.0, 0.0, 0.0]);
-        assert!(Arc::ptr_eq(&l.objects[2].mesh, &l.objects[3].mesh));
-        assert_eq!(l.sky, Some(sky()));
+        let lo = &l.scene.objects;
+        assert_eq!(lo[2].mesh.positions, objects[2].mesh.positions);
+        assert_eq!(lo[2].mesh.indices, [0, 1, 2]);
+        assert_eq!(lo[2].mesh.colors[0], [1.0, 0.0, 0.0]);
+        assert!(Arc::ptr_eq(&lo[2].mesh, &lo[3].mesh));
+        assert_eq!(l.scene.sky, Some(sky()));
         assert_eq!(l.camera.unwrap().distance, 80.0);
 
         let mut zip = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
@@ -596,12 +619,26 @@ mod tests {
     }
 
     #[test]
+    fn a_sky_without_a_sun_direction_gets_the_default_sun() {
+        let mut sc = scene(&sample());
+        sc.sky.as_mut().unwrap().sun.direction = [0.0; 3];
+        let p = Project {
+            scene: &sc,
+            camera: None,
+            thumbnail: None,
+        };
+        let bytes = write_zip(Cursor::new(Vec::new()), &p).unwrap().into_inner();
+        let l = read_zip(Cursor::new(&bytes), &mut TestAssets { known: vec![] }).unwrap();
+        assert_eq!(l.scene.sky.unwrap().sun, crate::scene::default_sun());
+    }
+
+    #[test]
     fn missing_library_assets_keep_their_reference() {
         let bytes = write(&sample(), None);
         let l = read_zip(Cursor::new(&bytes), &mut TestAssets { known: vec![] }).unwrap();
         assert_eq!(l.missing, ["cd/OBJ Models/oldtree.obj"]);
         assert_eq!(
-            l.objects[1].source,
+            l.scene.objects[1].source,
             Source::Library("cd/OBJ Models/oldtree.obj".into())
         );
     }
@@ -657,10 +694,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vybe-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("scene.vybe");
-        let objects = sample();
+        let scene = Scene::with_objects(sample());
         let p = Project {
-            objects: &objects,
-            sky: None,
+            scene: &scene,
             camera: None,
             thumbnail: None,
         };
@@ -673,8 +709,8 @@ mod tests {
             .collect();
         assert_eq!(names, ["scene.vybe"], "no temporary file left behind");
         let l = load(&path, &mut TestAssets { known: vec![] }).unwrap();
-        assert_eq!(l.objects.len(), 4);
-        assert!(l.sky.is_none());
+        assert_eq!(l.scene.objects.len(), 4);
+        assert!(l.scene.sky.is_none());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
