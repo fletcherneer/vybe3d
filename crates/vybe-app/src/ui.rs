@@ -460,11 +460,16 @@ impl App {
             if self.data_dir.is_none() || (self.tab == Tab::Skies && self.libraries.is_empty()) {
                 ui.add_space(12.0);
                 ui.label(
-                    "No Bryce library yet. With your Bryce 3D CD in the drive (or a disc \
-                     image of it), run:",
+                    "No Bryce library yet. If you own the Bryce 3D CD, import its skies, \
+                     models and terrains from the disc or a disc image of it.",
                 );
-                ui.code("vybe3d import");
-                ui.weak("or: vybe3d import path/to/Bryce3DCD.iso");
+                ui.add_space(4.0);
+                if ui
+                    .add(egui::Button::new("Import Bryce 3D CD…").fill(ACCENT))
+                    .clicked()
+                {
+                    self.open_disc_import(ui.ctx());
+                }
                 ui.add_space(6.0);
                 ui.weak("You can still drop your own OBJ, DXF or TIFF files onto the window.");
                 return;

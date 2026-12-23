@@ -3,7 +3,9 @@
 //! a live GPU viewport.
 
 mod cli;
+mod disc;
 mod document;
+mod export;
 mod import;
 mod library;
 mod mesh;
@@ -40,6 +42,15 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native("vybe3d", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}
+
+/// What to draw besides the scene itself.
+#[derive(Clone, Copy)]
+struct View {
+    grid: bool,
+    shadows: bool,
+    /// Highlight the selected layer.
+    selection: bool,
 }
 
 struct Camera {
@@ -141,6 +152,12 @@ struct App {
     doc: document::Document,
     /// Where the viewport was last drawn (thumbnails are cropped from it).
     viewport_rect: egui::Rect,
+    /// File → Export Image… settings and progress.
+    export: export::Export,
+    /// File → Import Bryce 3D CD… window.
+    disc: disc::DiscImport,
+    /// `--export`: render to an image and quit.
+    auto_export: Option<export::AutoExport>,
     mesh_cache: HashMap<PathBuf, Arc<Mesh>>,
     primitive_cache: HashMap<&'static str, Arc<Mesh>>,
     grab: Option<Grab>,
@@ -169,38 +186,10 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let gpu_ok = cc.wgpu_render_state.as_ref().map(renderer::init).is_some();
         ui::style(&cc.egui_ctx);
-        let data_dir = library::find_data_dir();
-        let (libraries, errors) = data_dir
-            .as_deref()
-            .map(library::load_skies)
-            .unwrap_or_default();
-        let assets = data_dir
-            .as_deref()
-            .map(|d| import::scan(&d.join("cd")))
-            .unwrap_or_default();
-        let status = match (&data_dir, libraries.is_empty()) {
-            (_, false) => format!(
-                "Loaded {} skies, {} models and {} terrain maps",
-                libraries.iter().map(|l| l.presets.len()).sum::<usize>(),
-                assets.iter().filter(|a| a.kind == AssetKind::Model).count(),
-                assets
-                    .iter()
-                    .filter(|a| a.kind == AssetKind::Terrain)
-                    .count()
-            ),
-            _ => "No Bryce library yet: run `vybe3d import` with your Bryce 3D CD for its skies, \
-                  models and terrains"
-                .into(),
-        };
-        let status = errors
-            .first()
-            .map(|e| format!("{status} (problem: {e})"))
-            .unwrap_or(status);
-        let sky_thumbs = ui::sky_thumbnails(&cc.egui_ctx, &libraries);
         let mut app = Self {
-            data_dir,
-            libraries,
-            assets,
+            data_dir: None,
+            libraries: Vec::new(),
+            assets: Vec::new(),
             current: None,
             scene: Scene::default(),
             history: History::default(),
@@ -208,15 +197,18 @@ impl App {
             tab: Tab::Shapes,
             search: String::new(),
             sky_selected: false,
-            sky_thumbs,
+            sky_thumbs: Vec::new(),
             layer_drag: None,
             renaming: None,
             doc: document::Document::with_recent(cc.storage.and_then(|s| s.get_string(RECENT_KEY))),
             viewport_rect: egui::Rect::NOTHING,
+            export: export::Export::default(),
+            disc: disc::DiscImport::default(),
+            auto_export: None,
             mesh_cache: HashMap::new(),
             primitive_cache: HashMap::new(),
             grab: None,
-            status,
+            status: String::new(),
             show_grid: true,
             shadows: true,
             animate_clouds: false,
@@ -224,6 +216,7 @@ impl App {
             time: 0.0,
             gpu_ok,
         };
+        app.load_library(&cc.egui_ctx, library::find_data_dir());
         if !app.libraries.is_empty() {
             app.select_sky(0, 0);
         }
@@ -258,10 +251,66 @@ impl App {
                 None => app.status = format!("No sky preset named \"{want}\""),
             }
         }
+        app.auto_export = export::AutoExport::from_args();
         if std::env::args().any(|a| a == "--face-sun") {
             app.face_sun();
         }
         app
+    }
+
+    /// Loads the Bryce library in `dir` (skies, model and terrain lists), or clears it.
+    fn load_library(&mut self, ctx: &egui::Context, dir: Option<PathBuf>) {
+        let (libraries, errors) = dir.as_deref().map(library::load_skies).unwrap_or_default();
+        let assets = dir
+            .as_deref()
+            .map(|d| import::scan(&d.join("cd")))
+            .unwrap_or_default();
+        let status = match (&dir, libraries.is_empty()) {
+            (_, false) => format!(
+                "Loaded {} skies, {} models and {} terrain maps",
+                libraries.iter().map(|l| l.presets.len()).sum::<usize>(),
+                assets.iter().filter(|a| a.kind == AssetKind::Model).count(),
+                assets
+                    .iter()
+                    .filter(|a| a.kind == AssetKind::Terrain)
+                    .count()
+            ),
+            _ => "No Bryce library yet: use File → Import Bryce 3D CD… for its skies, models \
+                  and terrains"
+                .into(),
+        };
+        self.status = errors
+            .first()
+            .map(|e| format!("{status} (problem: {e})"))
+            .unwrap_or(status);
+        // Keep the current sky linked to its preset, which may now sit at another index.
+        let preset = self.current.as_ref().and_then(|c| c.origin).map(|(l, i)| {
+            (
+                self.libraries[l].name.clone(),
+                self.libraries[l].presets[i].name.clone(),
+            )
+        });
+        self.sky_thumbs = ui::sky_thumbnails(ctx, &libraries);
+        self.libraries = libraries;
+        self.assets = assets;
+        self.data_dir = dir;
+        self.mesh_cache.clear();
+        if let Some(cur) = &mut self.current {
+            let found = preset.and_then(|(l, n)| find_preset(&self.libraries, &l, &n));
+            cur.origin = found;
+        }
+    }
+
+    /// Switches to a freshly imported library. An untouched new document also gets its first sky.
+    pub(crate) fn use_library(&mut self, ctx: &egui::Context, dir: PathBuf) {
+        self.load_library(ctx, Some(dir));
+        if self.current.is_none() && !self.libraries.is_empty() {
+            let untouched = !self.is_dirty();
+            self.select_sky(0, 0);
+            if untouched {
+                self.mark_saved();
+            }
+        }
     }
 
     fn select_sky(&mut self, library: usize, index: usize) {
@@ -394,9 +443,28 @@ impl App {
         proj::orthographic(-r, r, -r, r, 0.0, r * 4.0) * view
     }
 
+    /// The viewport's frame: `rect` in points, rendered at `ppp` pixels per point.
     fn frame(&self, rect: egui::Rect, ppp: f32) -> renderer::Frame {
+        let size = [
+            (rect.width() * ppp).round().max(0.0) as u32,
+            (rect.height() * ppp).round().max(0.0) as u32,
+        ];
+        self.frame_sized(
+            size,
+            View {
+                grid: self.show_grid,
+                shadows: self.shadows,
+                // Thumbnails show the scene, not the selection.
+                selection: !self.doc.capturing(),
+            },
+        )
+    }
+
+    /// The scene from the current camera, rendered at `size` pixels. A different shape from the
+    /// viewport keeps the vertical field of view and shows more or less at the sides.
+    fn frame_sized(&self, size: [u32; 2], view: View) -> renderer::Frame {
         let c = &self.camera;
-        let aspect = rect.width() / rect.height().max(1.0);
+        let aspect = size[0] as f32 / size[1].max(1) as f32;
         let pos = c.position();
         let (fwd, right, up) = c.basis();
         let tan = (c.fov_deg.to_radians() * 0.5).tan();
@@ -423,8 +491,8 @@ impl App {
             cumulus: [1.0, 1.0, 1.0, 0.8],
             extra: [
                 0.0,
-                if self.show_grid { 1.0 } else { 0.0 },
-                if self.shadows { 1.0 } else { 0.0 },
+                if view.grid { 1.0 } else { 0.0 },
+                if view.shadows { 1.0 } else { 0.0 },
                 0.0,
             ],
             light: [1.0; 4],
@@ -468,14 +536,9 @@ impl App {
                 mesh: o.mesh.clone(),
                 model: o.matrix(),
                 color: o.color,
-                // Thumbnails show the scene, not the selection.
-                selected: self.scene.selected == Some(i) && !self.doc.capturing(),
+                selected: view.selection && self.scene.selected == Some(i),
             })
             .collect();
-        let size = [
-            (rect.width() * ppp).round().max(0.0) as u32,
-            (rect.height() * ppp).round().max(0.0) as u32,
-        ];
         renderer::Frame {
             globals: g,
             draws,
@@ -641,11 +704,17 @@ impl App {
                 self.command(Command::Intent(Intent::New));
             } else if pressed(M::COMMAND, Key::I) {
                 self.command(Command::Import);
+            } else if pressed(M::COMMAND, Key::E) {
+                self.open_export();
             } else if pressed(M::COMMAND, Key::Q) {
                 self.command(Command::Intent(Intent::Quit));
             }
         }
-        if self.doc.confirm.is_some() || self.doc.error.is_some() {
+        if self.doc.confirm.is_some()
+            || self.doc.error.is_some()
+            || self.export.open
+            || self.disc.open
+        {
             return; // A dialog is up: leave the scene alone.
         }
         if ctx.egui_wants_keyboard_input() {
@@ -743,12 +812,22 @@ impl eframe::App for App {
         if !ctx.input(|i| i.pointer.any_down()) {
             self.history.settle(&self.scene);
         }
-        // Last, so its dialogs draw over everything.
+        // Last, so their dialogs draw over everything.
+        self.export_frame(&ctx, frame);
+        self.auto_export_frame(&ctx, frame);
+        self.disc_import_frame(&ctx);
         self.document_frame(&ctx, frame);
     }
 }
 
 const RECENT_KEY: &str = "recent_files";
+
+/// Where the preset `name` of library `library` is, by name.
+fn find_preset(libraries: &[SkyLibrary], library: &str, name: &str) -> Option<(usize, usize)> {
+    let l = libraries.iter().position(|l| l.name == library)?;
+    let i = libraries[l].presets.iter().position(|p| p.name == name)?;
+    Some((l, i))
+}
 
 fn is_project(p: &Path) -> bool {
     p.extension()
@@ -775,5 +854,42 @@ fn sky_palette(s: &Sky, e: f32) -> (Rgb, Rgb) {
             let k = if mode == SkyMode::Darker { 0.85 } else { 1.0 };
             (zenith, scale(horizon, k))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vybe_formats::sky::SkyPreset;
+
+    fn lib(name: &str, presets: &[&str]) -> SkyLibrary {
+        SkyLibrary {
+            name: name.into(),
+            presets: presets
+                .iter()
+                .map(|p| SkyPreset {
+                    id: 0,
+                    name: (*p).into(),
+                    sky: Sky::default(),
+                    sun: None,
+                    preview: None,
+                })
+                .collect(),
+        }
+    }
+
+    /// Presets are found by library and name, so a reloaded library (or an opened project)
+    /// relinks the sky even when indices moved.
+    #[test]
+    fn presets_are_found_by_name() {
+        let libs = [
+            lib("Sky 1", &["Dawn", "Dusk"]),
+            lib("Sky 2", &["Dusk", "Night"]),
+        ];
+        assert_eq!(find_preset(&libs, "Sky 2", "Dusk"), Some((1, 0)));
+        assert_eq!(find_preset(&libs, "Sky 1", "Dusk"), Some((0, 1)));
+        assert_eq!(find_preset(&libs, "Sky 1", "Night"), None);
+        assert_eq!(find_preset(&libs, "Sky 9", "Dawn"), None);
+        assert_eq!(find_preset(&[], "Sky 1", "Dawn"), None);
     }
 }

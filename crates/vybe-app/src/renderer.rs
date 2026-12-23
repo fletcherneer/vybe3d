@@ -76,6 +76,8 @@ struct GpuMesh {
 struct Targets {
     size: [u32; 2],
     color: wgpu::TextureView,
+    /// The finished image (copied out for image export).
+    resolve_tex: wgpu::Texture,
     resolve: wgpu::TextureView,
     depth: wgpu::TextureView,
     blit: wgpu::BindGroup,
@@ -413,23 +415,24 @@ impl Gpu {
         if self.targets.as_ref().is_some_and(|t| t.size == size) {
             return;
         }
+        let texture = |label, format, samples, usage| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: size[0],
+                    height: size[1],
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: samples,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+            })
+        };
         let tex = |label, format, samples, usage| {
-            device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d {
-                        width: size[0],
-                        height: size[1],
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: samples,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    usage,
-                    view_formats: &[],
-                })
-                .create_view(&Default::default())
+            texture(label, format, samples, usage).create_view(&Default::default())
         };
         let color = tex(
             "scene msaa",
@@ -437,12 +440,15 @@ impl Gpu {
             SAMPLES,
             wgpu::TextureUsages::RENDER_ATTACHMENT,
         );
-        let resolve = tex(
+        let resolve_tex = texture(
             "scene",
             self.format,
             1,
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
         );
+        let resolve = resolve_tex.create_view(&Default::default());
         let depth = tex(
             "scene depth",
             DEPTH,
@@ -466,6 +472,7 @@ impl Gpu {
         self.targets = Some(Targets {
             size,
             color,
+            resolve_tex,
             resolve,
             depth,
             blit,
@@ -600,6 +607,130 @@ impl Gpu {
     }
 }
 
+/// A rendered image, 8-bit RGBA (opaque), exactly as the viewport shows it.
+pub struct Image {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// The largest image side `render_image` accepts on this GPU.
+pub fn max_image_side(rs: &egui_wgpu::RenderState) -> u32 {
+    rs.device
+        .limits()
+        .max_texture_dimension_2d
+        .min(MAX_IMAGE_SIDE)
+}
+
+/// Caps exports so the 4× multisampled targets stay within reasonable GPU memory (8K UHD).
+const MAX_IMAGE_SIDE: u32 = 8192;
+pub const MAX_IMAGE_PIXELS: u64 = 7680 * 4320;
+
+/// Renders `frame` off-screen at `frame.size` and reads it back, for image export.
+pub fn render_image(rs: &egui_wgpu::RenderState, frame: &Frame) -> Result<Image, String> {
+    let [w, h] = frame.size;
+    if w == 0
+        || h == 0
+        || w.max(h) > max_image_side(rs)
+        || u64::from(w) * u64::from(h) > MAX_IMAGE_PIXELS
+    {
+        return Err(format!("{w}×{h} is too large for this graphics card"));
+    }
+    let (device, queue) = (&rs.device, &rs.queue);
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("export"),
+    });
+    let (targets, format) = {
+        let mut renderer = rs.renderer.write();
+        let gpu = renderer
+            .callback_resources
+            .get_mut::<Gpu>()
+            .ok_or("the renderer isn't ready")?;
+        // Render into fresh targets of the export size, then give the viewport its own back.
+        let viewport = gpu.targets.take();
+        gpu.render(device, queue, &mut encoder, frame);
+        let targets = std::mem::replace(&mut gpu.targets, viewport);
+        (
+            targets.ok_or("the renderer couldn't make the image")?,
+            gpu.format,
+        )
+    };
+    let swap_rb = match format {
+        wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb => true,
+        wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb => false,
+        other => return Err(format!("can't export from a {other:?} display")),
+    };
+
+    let row = w * 4;
+    let padded =
+        row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("export readback"),
+        size: u64::from(padded) * u64::from(h),
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    encoder.copy_texture_to_buffer(
+        targets.resolve_tex.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded),
+                rows_per_image: Some(h),
+            },
+        },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit([encoder.finish()]);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    buffer.map_async(wgpu::MapMode::Read, .., move |r| {
+        let _ = tx.send(r);
+    });
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .map_err(|e| format!("the graphics card didn't finish: {e}"))?;
+    rx.recv()
+        .map_err(|_| "the image never arrived".to_string())?
+        .map_err(|e| format!("couldn't read the image back: {e}"))?;
+
+    let data = buffer
+        .get_mapped_range(..)
+        .map_err(|e| format!("couldn't read the image back: {e:?}"))?;
+    let rgba = unpack_rows(&data, w, h, padded, swap_rb);
+    drop(data);
+    buffer.unmap();
+    Ok(Image {
+        width: w,
+        height: h,
+        rgba,
+    })
+}
+
+/// Turns a GPU readback (rows padded to `padded` bytes, BGRA if `swap_rb`) into tight, opaque
+/// RGBA rows.
+fn unpack_rows(data: &[u8], w: u32, h: u32, padded: u32, swap_rb: bool) -> Vec<u8> {
+    let row = w as usize * 4;
+    let mut rgba = Vec::with_capacity(row * h as usize);
+    for y in 0..h as usize {
+        let line = &data[y * padded as usize..][..row];
+        for px in line.as_chunks::<4>().0 {
+            let [a, b, c] = if swap_rb {
+                [px[2], px[1], px[0]]
+            } else {
+                [px[0], px[1], px[2]]
+            };
+            rgba.extend_from_slice(&[a, b, c, 255]);
+        }
+    }
+    rgba
+}
+
 struct SceneCallback(Frame);
 
 impl egui_wgpu::CallbackTrait for SceneCallback {
@@ -642,4 +773,27 @@ pub fn paint(ui: &egui::Ui, rect: egui::Rect, frame: Frame) {
         rect,
         SceneCallback(frame),
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readback_rows_are_unpadded_and_swizzled() {
+        // 2×2 image, rows padded to 12 bytes; pixels stored BGRA with junk alpha and padding.
+        let data = [
+            3, 2, 1, 0, 6, 5, 4, 0, 99, 99, 99, 99, //
+            9, 8, 7, 0, 12, 11, 10, 0, 99, 99, 99, 99,
+        ];
+        assert_eq!(
+            unpack_rows(&data, 2, 2, 12, true),
+            [1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255]
+        );
+        assert_eq!(
+            unpack_rows(&data, 2, 2, 12, false)[..4],
+            [3, 2, 1, 255],
+            "RGBA displays keep the channel order"
+        );
+    }
 }

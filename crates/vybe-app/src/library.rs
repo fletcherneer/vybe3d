@@ -23,7 +23,7 @@ pub fn option(flag: &str) -> Option<String> {
 }
 
 /// Options that take a value; their values aren't files to import.
-const VALUE_OPTIONS: [&str; 2] = ["--data", "--sky"];
+const VALUE_OPTIONS: [&str; 4] = ["--data", "--sky", "--export", "--size"];
 
 /// Where the imported Bryce data lives: `--data <dir>`, then `$VYBE_DATA`, then the library
 /// `vybe3d import` made in the standard location, then a developer's `./re/extracted`.

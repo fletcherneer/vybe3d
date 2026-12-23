@@ -27,6 +27,8 @@ What works today:
 - **Undo and redo**
 - **Projects:** save and open `.vybe` files, with Open Recent, Save As and Revert
 - **Viewport:** a real-time preview with shadows (not Bryce's renderer)
+- **Image export:** save the view as a PNG at up to 8K, from File → Export Image… or the
+  command line (preview quality until the final renderer arrives)
 
 Still to come, roughly in this order:
 
@@ -63,13 +65,20 @@ To run without installing: `cargo run --release -p vybe-app`.
 vybe3d works without any Bryce content: you can use the built-in shapes and your own models.
 
 The skies, models and terrains that came with Bryce 3D are copyrighted, so **vybe3d doesn't
-include or download them**. If you own the Bryce 3D CD, `vybe3d import` copies them from your
-disc into a private library on your computer.
+include or download them**. If you own the Bryce 3D CD, vybe3d can copy them from your disc into
+a private library on your computer.
 
 **Only import from a disc you own, or from an image you made of it yourself.** Please don't
 download Bryce disc images, and don't share your library.
 
-### From the disc
+### In the app
+
+Choose **File → Import Bryce 3D CD…**. vybe3d looks for the disc in your drives and offers to
+import it, or you can pick a disc image (**Choose Disc Image…**) or the disc's folder
+(**Choose Folder…**). It checks that it's the Bryce 3D CD, copies about 400 MB, and loads the
+library straight away.
+
+### From the command line
 
 Put the Bryce 3D CD in the drive and run:
 
@@ -86,13 +95,15 @@ find the disc, tell it where to look:
 | Linux   | `vybe3d import /media/$USER/BRYCE3D` or `vybe3d import /dev/sr0` |
 | macOS   | `vybe3d import /Volumes/BRYCE3D`, or use a disc image (below) |
 
-### From a disc image
+Or import a disc image:
 
 ```sh
 vybe3d import path/to/Bryce3DCD.iso
 ```
 
-To make an image of your own disc:
+### Making a disc image
+
+To make an image of your own disc (for example, to import on a computer without a CD drive):
 
 - **Linux:** `dd if=/dev/sr0 of=Bryce3DCD.iso bs=2048 status=progress`
 - **macOS:** in Disk Utility, choose *File → New Image → Image from "BRYCE3D"* and set *Format*
@@ -157,6 +168,7 @@ The window has four parts:
 | Open | Ctrl+O |
 | Save | Ctrl+S |
 | Save As | Ctrl+Shift+S |
+| Export Image | Ctrl+E |
 | Import a model | Ctrl+I |
 | Quit | Ctrl+Q |
 
@@ -167,6 +179,7 @@ You can also drop models or `.vybe` projects onto the window.
 ```sh
 vybe3d scene.vybe                # open a project
 vybe3d model.obj terrain.tif     # start with these files as layers
+vybe3d scene.vybe --export view.png --size 3840x2160   # render to an image and quit
 vybe3d --help                    # list all options
 ```
 

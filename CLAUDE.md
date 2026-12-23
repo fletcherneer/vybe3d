@@ -47,6 +47,9 @@ crates/
                project.rs reads/writes `.vybe` project files (zip + JSON, docs/formats/vybe.md; library assets are
                referenced, never embedded); document.rs is the File workflow (New/Open/Open Recent/Save/Save As/
                Revert, save-changes prompt, native dialogs via rfd on a thread, thumbnail from a viewport screenshot)
+               export.rs is File → Export Image (PNG via `renderer::render_image`: off-screen render at any size +
+               readback; `--export FILE --size WxH` renders and quits, handy for testing); disc.rs is File → Import
+               Bryce 3D CD (vybe-import on a thread with progress, then `App::use_library` reloads in place)
 docs/formats/  one markdown spec per reverse-engineered format
 re/ghidra/     headless analysis scripts (analyze.sh, ExportDecompiled.java)
 re/extracted/  (gitignored) CD contents in cd/, the installed program in prog/
@@ -60,6 +63,8 @@ re/extracted/  (gitignored) CD contents in cd/, the installed program in prog/
 - `vybe3d scene.vybe` opens a project; other files on the command line are imported as layers.
 - `vybe3d --sky "<preset name>" --face-sun` opens with that sky selected and the camera framed like Bryce's
   preset previews, so the viewport can be compared with the thumbnail shown in Properties.
+- Native file dialogs go through the xdg portal (GNOME draws them on Wayland), so they can't be scripted here:
+  test the code behind them via `--export` or a temporary hook, and remove the hook before committing.
 - Screenshots on GNOME Wayland: run the app with `env -u WAYLAND_DISPLAY` (XWayland), find the window with `xwininfo -root -tree`, and capture it with `import -window <id>` into the scratchpad. Never commit screenshots.
 - glam 0.34 moved the camera matrices: `glam::camera::rh::{view::look_at_mat4, proj::directx::*}` (directx = 0..1 depth, which is what wgpu uses).
 - egui 0.38 API notes: `App::ui(&mut self, ui, frame)` (not `update`), `egui::Panel::left/right/top(..).show(ui, ..)`, and `CentralPanel::default().show(ui, ..)`. Custom GPU drawing goes through `egui_wgpu::Callback::new_paint_callback` (see `viewport.rs`).
@@ -69,6 +74,16 @@ re/extracted/  (gitignored) CD contents in cd/, the installed program in prog/
 - Decompile specific addresses (creates functions Ghidra missed, e.g. vtable-only methods): `re/ghidra/decompile_at.sh "Bryce 3D.exe" out.c <hexaddr>…`
 - Decompile: `re/ghidra/analyze.sh [binary…]` writes `re/ghidra/out/<binary>/{decompiled.c,strings.txt}`. Ghidra and JDK 25 live in `~/tools` (no sudo needed); override with `GHIDRA_HOME`/`JAVA_HOME`.
 - Tests that need CD data read `VYBE_ISO` (default `./Bryce3DCD.iso`) or `re/extracted/`. If neither exists they **skip** without failing, so CI passes without the CD.
+
+## Tests for every change (REQUIRED)
+Every feature that is added, changed or removed comes with tests in the same change. The maintainer cares about this as much as the legal check, so don't treat it as optional.
+- **Added:** write tests that cover the new behaviour: the normal case, edge cases, and bad input (parsers and file readers must return errors, never panic).
+- **Changed:** update the existing tests to the new behaviour and add tests for what's new. Don't delete or loosen a failing assertion just to make it pass. If the old expectation was wrong, say so.
+- **Removed:** delete the tests that only covered the removed feature. Where it matters, add one that checks it's really gone (e.g. an old option is rejected, an old file still loads).
+- **Bug fixes:** add a test that fails without the fix.
+- **Hard-to-test code** (UI, GPU, threads, native dialogs): move the logic into plain functions and test those (e.g. `export::parse_size`, `export::write_png`). Then exercise the rest for real, via `--export`, screenshots, or a temporary hook that is removed before committing. Report which parts were only checked by hand.
+- Tests live next to the code (`#[cfg(test)] mod tests`) or in `crates/<crate>/tests/`. Tests needing CD data skip without it (see Commands). Tests write only to temp directories.
+- Before reporting a feature as done, run `cargo test --workspace` and the lint commands, and state the result.
 
 ## What we know about the original
 - `Bryce 3D.exe` is the main app. `Axiom.dll` implements the **CCmF "Universal Composite File Management System"** container (MetaTools, 1995). The `amber*.dll` files are realtime preview backends (krn/d3d/ogl/s3d/sgi). Plugins are in `prog/Plugins` (`.bro` importers for 3DMF/3DS/DXF/OBJ, `.bri`/`.brm` exporters).

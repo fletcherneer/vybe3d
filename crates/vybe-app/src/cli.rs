@@ -18,6 +18,8 @@ Opening FILES: a .vybe project opens; OBJ, DXF and TIFF files are added as layer
     --data DIR    use the Bryce library in DIR instead of the default one
     --sky NAME    start with this sky preset selected
     --face-sun    point the camera at the sun
+    --export FILE.png   render the scene to a PNG image, then quit
+    --size WxH          the image size for --export (default 1920x1080)
 
 import: copy the Bryce 3D assets from YOUR OWN Bryce 3D CD into your library
 (vybe3d ships none). SOURCE is any of:

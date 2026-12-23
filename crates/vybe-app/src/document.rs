@@ -38,12 +38,21 @@ pub enum Command {
     Save,
     SaveAs,
     Import,
+    /// Ask where to save the image set up in the Export Image dialog.
+    ExportImage,
+    /// Pick a Bryce 3D disc image to import.
+    PickDiscImage,
+    /// Pick a mounted Bryce 3D disc (or a copy of it) to import.
+    PickDiscFolder,
 }
 
 enum DialogPurpose {
     Open,
     SaveAs(Option<Intent>),
     Import,
+    ExportImage,
+    DiscImage,
+    DiscFolder,
 }
 
 /// A native file dialog running on its own thread, so the window keeps painting meanwhile.
@@ -256,6 +265,9 @@ impl App {
             Command::Save => self.save(ctx, frame, None),
             Command::SaveAs => self.save_as(ctx, frame, None),
             Command::Import => self.open_dialog(ctx, frame, DialogPurpose::Import),
+            Command::ExportImage => self.open_dialog(ctx, frame, DialogPurpose::ExportImage),
+            Command::PickDiscImage => self.open_dialog(ctx, frame, DialogPurpose::DiscImage),
+            Command::PickDiscFolder => self.open_dialog(ctx, frame, DialogPurpose::DiscFolder),
         }
     }
 
@@ -312,6 +324,10 @@ impl App {
                     .and_then(|p| p.parent())
                     .map(Path::to_path_buf)
             });
+        let dir = match purpose {
+            DialogPurpose::ExportImage => self.export.dir.clone().or(dir),
+            _ => dir,
+        };
         let mut d = rfd::AsyncFileDialog::new().set_parent(frame);
         if let Some(dir) = dir {
             d = d.set_directory(dir);
@@ -338,6 +354,30 @@ impl App {
                     .add_filter("Models and terrains", &["obj", "dxf", "tif", "tiff"])
                     .pick_file(),
             ),
+            DialogPurpose::ExportImage => {
+                let stem = match &self.doc.path {
+                    Some(p) => p
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "Untitled".into()),
+                    None => "Untitled".into(),
+                };
+                Box::pin(
+                    d.set_title("Export Image")
+                        .add_filter("PNG image", &["png"])
+                        .set_file_name(format!("{stem}.png"))
+                        .save_file(),
+                )
+            }
+            DialogPurpose::DiscImage => Box::pin(
+                d.set_title("Choose your Bryce 3D disc image")
+                    .add_filter("Disc images", &["iso", "cdr", "img"])
+                    .add_filter("All files", &["*"])
+                    .pick_file(),
+            ),
+            DialogPurpose::DiscFolder => {
+                Box::pin(d.set_title("Choose your Bryce 3D disc").pick_folder())
+            }
         };
         let (tx, rx) = channel();
         let ctx = ctx.clone();
@@ -372,8 +412,14 @@ impl App {
             DialogPurpose::Open => self.open(&path),
             DialogPurpose::SaveAs(then) => self.begin_save(ctx, with_extension(path), then),
             DialogPurpose::Import => self.add_file(&path),
+            DialogPurpose::ExportImage => self.export_image_to(ctx, frame, path),
+            DialogPurpose::DiscImage => {
+                self.start_disc_import(ctx, vybe_import::Source::Image(path));
+            }
+            DialogPurpose::DiscFolder => {
+                self.start_disc_import(ctx, vybe_import::Source::Folder(path));
+            }
         }
-        let _ = frame;
     }
 
     // ------------------------------------------------------------ save
@@ -456,6 +502,12 @@ impl App {
 
     // ------------------------------------------------------------ open / new
 
+    /// Closes the window without asking about unsaved changes.
+    pub(crate) fn quit_now(&mut self, ctx: &egui::Context) {
+        self.doc.allow_close = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
     pub(crate) fn new_document(&mut self) {
         self.scene = Scene::default();
         self.history.reset(&self.scene);
@@ -497,14 +549,10 @@ impl App {
             None => Camera::default(),
         };
         self.current = loaded.sky.map(|s| {
-            let origin = s.preset.as_ref().and_then(|r| {
-                let l = self.libraries.iter().position(|l| l.name == r.library)?;
-                let i = self.libraries[l]
-                    .presets
-                    .iter()
-                    .position(|p| p.name == r.name)?;
-                Some((l, i))
-            });
+            let origin = s
+                .preset
+                .as_ref()
+                .and_then(|r| crate::find_preset(&self.libraries, &r.library, &r.name));
             let mut sun = s.sun;
             if sun.direction.iter().all(|v| *v == 0.0) {
                 sun = default_sun();
@@ -685,8 +733,15 @@ impl App {
             self.command(Command::Intent(Intent::Revert));
         }
         ui.separator();
+        if item(ui, "Export Image…", "Ctrl+E", !busy) {
+            self.open_export();
+        }
+        ui.separator();
         if item(ui, "Import…", "Ctrl+I", !busy) {
             self.command(Command::Import);
+        }
+        if item(ui, "Import Bryce 3D CD…", "", !busy) {
+            self.open_disc_import(ui.ctx());
         }
         ui.separator();
         if item(ui, "Quit", "Ctrl+Q", true) {
