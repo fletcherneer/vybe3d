@@ -141,7 +141,8 @@ and a small preview image.
 
 The window has four parts:
 
-- **Library** (left): click a shape, model, terrain or sky to add it.
+- **Library** (left): click a shape, model, terrain or sky to add it. Every item shows a
+  picture; hover a model or terrain to see it larger.
 - **Layers** (bottom right): drag to reorder, click the eye or lock, double-click to rename, and
   right-click for more. The sky is always the bottom layer.
 - **Properties** (top right): edit the selected layer or the sky.

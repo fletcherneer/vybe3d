@@ -11,6 +11,7 @@ use vybe_formats::sky::{SkyMode, flag};
 use crate::import::AssetKind;
 use crate::library::SkyLibrary;
 use crate::mesh::Primitive;
+use crate::thumbs::Thumb;
 use crate::{App, Camera, Tab};
 
 // ---------------------------------------------------------------------- theme
@@ -241,6 +242,138 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, enabled: bool, tip: &str) -> egui:
 // ---------------------------------------------------------------------- sky thumbnails
 
 /// Uploads Bryce's preview of every sky preset as a texture.
+/// Columns and square cell size for a thumbnail grid `width` wide: cells of about 80 px, 2 to
+/// 4 across, 6 px apart.
+fn grid_cells(width: f32) -> (usize, f32) {
+    let avail = (width - 1.0).max(0.0);
+    let cols = ((avail + 6.0) / 80.0).floor().clamp(2.0, 4.0) as usize;
+    let cell = ((avail - 6.0 * (cols - 1) as f32) / cols as f32)
+        .floor()
+        .max(16.0);
+    (cols, cell)
+}
+
+enum TileImage<'a> {
+    Loading,
+    Failed,
+    Ready(&'a egui::TextureHandle),
+}
+
+/// A clickable square picture with a caption underneath, for the Library's grids.
+fn thumb_tile(ui: &mut egui::Ui, cell: f32, pic: TileImage, label: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(cell, cell + 16.0), Sense::click());
+    let frame = Rect::from_min_size(rect.min, vec2(cell, cell));
+    let painter = ui.painter();
+    let bg = if resp.hovered() {
+        ROW_HOVER
+    } else {
+        Color32::from_rgb(32, 32, 36)
+    };
+    painter.rect_filled(frame, 3.0, bg);
+    let placeholder = |text: &str| {
+        painter.text(
+            frame.center(),
+            egui::Align2::CENTER_CENTER,
+            text,
+            egui::FontId::proportional(16.0),
+            ICON_DIM,
+        )
+    };
+    match pic {
+        TileImage::Ready(t) => {
+            painter.image(
+                t.id(),
+                frame.shrink(cell * 0.08),
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+        TileImage::Loading => {
+            placeholder("…");
+        }
+        TileImage::Failed => {
+            placeholder("?");
+        }
+    }
+    if resp.hovered() {
+        painter.rect_stroke(
+            frame,
+            3.0,
+            Stroke::new(1.0, Color32::from_gray(200)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let galley = painter.layout_no_wrap(
+        label.to_owned(),
+        egui::FontId::proportional(11.0),
+        Color32::from_gray(180),
+    );
+    let text = Rect::from_min_size(pos2(rect.left(), frame.bottom() + 2.0), vec2(cell, 14.0));
+    let x = text.left() + ((cell - galley.size().x) / 2.0).max(0.0);
+    painter
+        .with_clip_rect(text)
+        .galley(pos2(x, text.top()), galley, Color32::WHITE);
+    resp
+}
+
+/// A Library tile's hover popup: the asset drawn large, its name, and what a click does. Until
+/// the large picture is ready the small one stands in, scaled up.
+fn preview_tooltip(
+    ui: &mut egui::Ui,
+    thumbs: &mut crate::thumbs::AssetThumbs,
+    path: &std::path::Path,
+    name: &str,
+) {
+    let side = crate::thumbs::LARGE as f32 / ui.ctx().pixels_per_point().max(1.0);
+    let side = side.max(200.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 3.0, Color32::from_rgb(32, 32, 36));
+    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    let large = match thumbs.large(ui.ctx(), path) {
+        Thumb::Ready(t) => Some(t.id()),
+        _ => None,
+    };
+    let small = match thumbs.get(path) {
+        Thumb::Ready(t) => Some(t.id()),
+        _ => None,
+    };
+    match large.or(small) {
+        Some(id) => {
+            painter.image(id, rect.shrink(side * 0.04), uv, Color32::WHITE);
+        }
+        None => {
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "…",
+                egui::FontId::proportional(24.0),
+                ICON_DIM,
+            );
+        }
+    }
+    ui.strong(name);
+    ui.weak("Click to add as a new layer");
+}
+
+/// Shaded pictures of the basic shapes, in [`Primitive::ALL`] order, for the Shapes tab.
+pub fn shape_thumbnails(ctx: &egui::Context) -> Vec<egui::TextureHandle> {
+    const N: usize = 96;
+    Primitive::ALL
+        .into_iter()
+        .map(|p| {
+            let px = crate::mesh::thumbnail(&p.mesh(), N, [0.86, 0.88, 0.92]);
+            let rgba: Vec<u8> = px.into_iter().flatten().collect();
+            let image = egui::ColorImage::from_rgba_unmultiplied([N, N], &rgba);
+            ctx.load_texture(
+                format!("shape-{}", p.name()),
+                image,
+                egui::TextureOptions::LINEAR,
+            )
+        })
+        .collect()
+}
+
 pub fn sky_thumbnails(
     ctx: &egui::Context,
     libraries: &[SkyLibrary],
@@ -494,21 +627,25 @@ impl App {
         ui.weak("Click a shape to add it as a new layer.");
         ui.add_space(4.0);
         let mut add = None;
-        let w = ((ui.available_width() - 6.0) / 2.0).max(60.0);
-        egui::Grid::new("prims")
-            .num_columns(2)
-            .spacing([6.0, 6.0])
-            .show(ui, |ui| {
-                for (i, p) in Primitive::ALL.into_iter().enumerate() {
-                    let b = egui::Button::new(p.name()).min_size(vec2(w, 32.0));
-                    if ui.add(b).clicked() {
+        if self.shape_thumbs.is_empty() {
+            self.shape_thumbs = shape_thumbnails(ui.ctx());
+        }
+        let (cols, cell) = grid_cells(ui.available_width());
+        for (row, chunk) in Primitive::ALL.chunks(cols).enumerate() {
+            ui.horizontal(|ui| {
+                for (j, &p) in chunk.iter().enumerate() {
+                    let pic = self.shape_thumbs.get(row * cols + j).map(TileImage::Ready);
+                    let resp = thumb_tile(ui, cell, pic.unwrap_or(TileImage::Loading), p.name());
+                    if resp
+                        .on_hover_text(format!("Add a {}", p.name().to_lowercase()))
+                        .clicked()
+                    {
                         add = Some(p);
-                    }
-                    if i % 2 == 1 {
-                        ui.end_row();
                     }
                 }
             });
+            ui.add_space(2.0);
+        }
         if let Some(p) = add {
             self.add_primitive(p);
         }
@@ -517,11 +654,21 @@ impl App {
     }
 
     fn assets_tab(&mut self, ui: &mut egui::Ui, needle: &str, kind: AssetKind) {
+        let paths = self
+            .assets
+            .iter()
+            .filter(|a| a.kind == kind)
+            .map(|a| a.path.clone())
+            .collect();
+        let thumbs = match kind {
+            AssetKind::Model => &mut self.model_thumbs,
+            AssetKind::Terrain => &mut self.terrain_thumbs,
+        };
+        thumbs.start(ui.ctx(), paths);
         let mut add = None;
         egui::ScrollArea::vertical()
             .auto_shrink(false)
             .show(ui, |ui| {
-                let mut group: Option<&str> = None;
                 let items: Vec<_> = self
                     .assets
                     .iter()
@@ -533,17 +680,32 @@ impl App {
                 if items.is_empty() {
                     ui.weak("Nothing matches.");
                 }
-                for a in items {
-                    if group != Some(&a.group) {
-                        group = Some(&a.group);
-                        ui.add_space(4.0);
-                        ui.strong(&a.group);
-                    }
-                    let resp = ui
-                        .add(egui::Button::selectable(false, a.name.as_str()))
-                        .on_hover_text("Add as a new layer");
-                    if resp.clicked() {
-                        add = Some(a.path.clone());
+                let (cols, cell) = grid_cells(ui.available_width());
+                for group in items.chunk_by(|a, b| a.group == b.group) {
+                    ui.add_space(4.0);
+                    ui.strong(&group[0].group);
+                    for row in group.chunks(cols) {
+                        ui.horizontal(|ui| {
+                            for a in row {
+                                let thumbs = match kind {
+                                    AssetKind::Model => &mut self.model_thumbs,
+                                    AssetKind::Terrain => &mut self.terrain_thumbs,
+                                };
+                                let pic = match thumbs.get(&a.path) {
+                                    Thumb::Loading => TileImage::Loading,
+                                    Thumb::Failed => TileImage::Failed,
+                                    Thumb::Ready(t) => TileImage::Ready(t),
+                                };
+                                let resp = thumb_tile(ui, cell, pic, &a.name);
+                                if resp
+                                    .on_hover_ui(|ui| preview_tooltip(ui, thumbs, &a.path, &a.name))
+                                    .clicked()
+                                {
+                                    add = Some(a.path.clone());
+                                }
+                            }
+                        });
+                        ui.add_space(2.0);
                     }
                 }
             });
@@ -1298,5 +1460,26 @@ impl App {
             slider(ui, "Fog height", &mut s.fog_height, 0.0..=5.0);
             color(ui, "Fog colour", &mut s.fog_color);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grid_cells_fit_the_width() {
+        for w in [0.0f32, 50.0, 160.0, 200.0, 260.0, 340.0, 600.0, 2000.0] {
+            let (cols, cell) = grid_cells(w);
+            assert!((2..=4).contains(&cols), "{w}: {cols}");
+            assert!(cell >= 16.0);
+            // Fits whenever the panel is wide enough for the minimum cell.
+            if w >= 2.0 * 16.0 + 7.0 {
+                assert!(cols as f32 * cell + 6.0 * (cols - 1) as f32 <= w, "{w}");
+            }
+        }
+        assert_eq!(grid_cells(260.0).0, 3);
+        assert_eq!(grid_cells(120.0).0, 2);
+        assert_eq!(grid_cells(1000.0).0, 4);
     }
 }

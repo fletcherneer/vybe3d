@@ -218,6 +218,9 @@ fn finish_model(
 
 const TERRAIN_RES: usize = 256;
 
+/// How a terrain is sized when placed in the scene: 60 units across and 12 high.
+pub const TERRAIN_SCALE: Vec3 = Vec3::new(60.0, 12.0, 60.0);
+
 fn load_terrain(path: &Path) -> Result<Arc<Mesh>> {
     let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let img = tiff::decode(&data).with_context(|| format!("decoding {}", path.display()))?;

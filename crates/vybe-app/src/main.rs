@@ -12,6 +12,7 @@ mod mesh;
 mod project;
 mod renderer;
 mod scene;
+mod thumbs;
 mod ui;
 
 use std::collections::HashMap;
@@ -144,6 +145,11 @@ struct App {
     sky_selected: bool,
     /// Bryce's thumbnail of each sky preset, per library.
     sky_thumbs: Vec<Vec<Option<egui::TextureHandle>>>,
+    /// Pictures of the basic shapes for the Library, made on first use.
+    shape_thumbs: Vec<egui::TextureHandle>,
+    /// Pictures of the library's models and terrains, rendered in the background on first use.
+    model_thumbs: thumbs::AssetThumbs,
+    terrain_thumbs: thumbs::AssetThumbs,
     /// Layers panel: the layer being dragged to a new position.
     layer_drag: Option<usize>,
     /// Layers panel: the layer whose name is being edited.
@@ -198,6 +204,9 @@ impl App {
             search: String::new(),
             sky_selected: false,
             sky_thumbs: Vec::new(),
+            shape_thumbs: Vec::new(),
+            model_thumbs: thumbs::AssetThumbs::default(),
+            terrain_thumbs: thumbs::AssetThumbs::default(),
             layer_drag: None,
             renaming: None,
             doc: document::Document::with_recent(cc.storage.and_then(|s| s.get_string(RECENT_KEY))),
@@ -295,6 +304,8 @@ impl App {
         self.assets = assets;
         self.data_dir = dir;
         self.mesh_cache.clear();
+        self.model_thumbs = thumbs::AssetThumbs::default();
+        self.terrain_thumbs = thumbs::AssetThumbs::default();
         if let Some(cur) = &mut self.current {
             let found = preset.and_then(|(l, n)| find_preset(&self.libraries, &l, &n));
             cur.origin = found;
@@ -378,7 +389,7 @@ impl App {
                     .unwrap_or_else(|| "Object".into());
                 let mut o = if import::kind_of(path) == Some(AssetKind::Terrain) {
                     let mut o = Object::new(name, mesh, 1.0);
-                    o.scale = Vec3::new(60.0, 12.0, 60.0);
+                    o.scale = import::TERRAIN_SCALE;
                     o.drop_to_ground();
                     o
                 } else {
@@ -764,6 +775,11 @@ impl eframe::App for App {
             }
         }
         self.shortcuts(&ctx);
+        for (path, mesh) in self.model_thumbs.poll(&ctx) {
+            self.mesh_cache.entry(path).or_insert(mesh);
+        }
+        // Terrain meshes are big (~2 MB each): load them again when one is added.
+        self.terrain_thumbs.poll(&ctx);
 
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
         egui::Panel::bottom("status").show(ui, |ui| {
