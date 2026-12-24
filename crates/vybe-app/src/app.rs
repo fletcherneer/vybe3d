@@ -161,9 +161,9 @@ pub struct App {
     pub progress: progress::Progress,
     pub library: Library,
     pub ui_state: UiState,
-    /// File → Export Image… settings and progress.
+    /// File › Export Image… settings and progress.
     pub export: export::Export,
-    /// File → Import Bryce 3D CD… window.
+    /// File › Import Bryce 3D CD… window.
     pub disc: disc::DiscImport,
     /// `--export`: render to an image and quit.
     pub auto_export: Option<export::AutoExport>,
@@ -267,7 +267,7 @@ impl App {
             .map(|d| import::scan(&d.join("cd")))
             .unwrap_or_default();
         let status = if skies.is_empty() {
-            "No Bryce library yet: use File → Import Bryce 3D CD… for its skies, materials, \
+            "No Bryce library yet: use File › Import Bryce 3D CD… for its skies, materials, \
              models and terrains"
                 .to_owned()
         } else {

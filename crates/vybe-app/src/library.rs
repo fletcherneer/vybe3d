@@ -143,8 +143,8 @@ pub fn is_volume(m: &vybe_formats::material::Material) -> bool {
     m.flags & VOLUME_MODE_BITS != 0
 }
 
-const CLOUD_NOTE: &str = "Made for cloud planes: add one from Shapes → Infinite planes.";
-const WATER_NOTE: &str = "Made for water planes: add one from Shapes → Infinite planes.";
+const CLOUD_NOTE: &str = "Made for cloud planes: add one from Shapes › Infinite planes.";
+const WATER_NOTE: &str = "Made for water planes: add one from Shapes › Infinite planes.";
 const VOLUME_NOTE: &str = "Volume materials fill an object with cloud or smoke, best a flat \
      box. vybe3d doesn't draw volumes yet, so they look plain for now.";
 

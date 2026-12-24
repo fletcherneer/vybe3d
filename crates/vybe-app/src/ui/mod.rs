@@ -625,3 +625,42 @@ mod tests {
         assert_eq!(grid_cells(1000.0).0, 4);
     }
 }
+
+#[cfg(test)]
+mod glyph_tests {
+    use eframe::egui;
+    use std::path::Path;
+
+    /// Every non-ASCII character in the app's code (comments aside), with the file it's in.
+    fn special_characters(dir: &Path, out: &mut Vec<(char, String)>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                special_characters(&path, out);
+                continue;
+            }
+            let code = std::fs::read_to_string(&path).unwrap();
+            for line in code.lines().filter(|l| !l.trim_start().starts_with("//")) {
+                for c in line.chars().filter(|c| !c.is_ascii()) {
+                    out.push((c, path.display().to_string()));
+                }
+            }
+        }
+    }
+
+    /// A character the font lacks shows as an empty box.
+    #[test]
+    fn the_ui_font_has_every_character_the_app_writes() {
+        let mut used = Vec::new();
+        special_characters(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut used,
+        );
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+        let font = egui::FontId::proportional(14.0);
+        used.retain(|(c, _)| !ctx.fonts_mut(|f| f.has_glyph(&font, *c)));
+        used.dedup();
+        assert!(used.is_empty(), "not in the font: {used:?}");
+    }
+}
