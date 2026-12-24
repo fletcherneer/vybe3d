@@ -295,6 +295,14 @@ impl Primitive {
     }
 }
 
+/// A torus around the y axis with the given ring (centre of the tube) and tube radii, as the
+/// torus primitive is built.
+pub fn torus(ring: f32, tube: f32) -> Arc<Mesh> {
+    let mut b = Builder::default();
+    b.torus(ring, tube, 64, 24);
+    b.finish()
+}
+
 /// Collects flat-or-smooth geometry with explicit normals.
 #[derive(Default)]
 struct Builder {

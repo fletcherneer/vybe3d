@@ -4,6 +4,7 @@
 use vybe_formats::Rgb;
 use vybe_formats::material::{Material, MaterialPreset, Source, TextureRef};
 use vybe_formats::preview::Preview;
+use vybe_formats::texture::Texture;
 
 use crate::project::PresetRef;
 
@@ -18,6 +19,10 @@ pub struct ObjectMaterial {
     /// texture-driven diffuse colour the viewport can't draw (picture textures, or a preset
     /// whose texture isn't in the library).
     pub preview_color: Option<[f32; 3]>,
+    /// Procedural textures that came with the material, by resource id: a scene file carries
+    /// its materials' textures itself. Looked up before the preset's library. Not saved in
+    /// projects yet.
+    pub textures: Vec<(u32, Texture)>,
 }
 
 impl Default for ObjectMaterial {
@@ -27,6 +32,7 @@ impl Default for ObjectMaterial {
             preset: None,
             material: Material::default(),
             preview_color: None,
+            textures: Vec::new(),
         }
     }
 }
@@ -41,7 +47,13 @@ impl ObjectMaterial {
             }),
             material: p.material.clone(),
             preview_color: p.preview.as_ref().map(preview_color),
+            textures: Vec::new(),
         }
+    }
+
+    /// A texture that came with the material (see [`ObjectMaterial::textures`]).
+    pub fn texture(&self, id: u32) -> Option<&Texture> {
+        self.textures.iter().find(|(i, _)| *i == id).map(|(_, t)| t)
     }
 
     /// The material a new object starts with: Bryce's default, except that geometry with colours

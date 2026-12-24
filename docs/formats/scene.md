@@ -1,0 +1,201 @@
+# Scenes: `.br3` documents
+
+A Bryce scene is a CCmF container (`ccmf.md`) holding the object tree, the objects, their
+materials and textures, the sky and sun, the cameras and the animation tracks. Decoder:
+`crates/vybe-formats/src/scene.rs`, verified on all 54 scenes on the CD. Addresses are in
+`Bryce 3D.exe`.
+
+Materials (`material.md`), textures (`texture.md`), the sky and the sun (`sky.md`) use the same
+payloads as in preset libraries. In a scene the sun has its own resource id, not the sky's.
+
+## Object types
+Bryce numbers its document object classes; the class-name table @0x62d050 is indexed by that
+number, and the per-type loader @0x60b3c0 switches on it to pick each class's creator:
+
+| # | Class | # | Class | # | Class |
+|---|---|---|---|---|---|
+| 0 | C3dCube | 9 | C3dCylinder | 18 | C3dSphereLight |
+| 1 | C3dSphere | 10 | C3dCircle | 19 | C3dConeLight |
+| 2 | C3dPlane | 11 | C3dSquare | 20 | C3dCylLight |
+| 3 | C3dSlab | 12 | C3dBaseMaterial | 21 | C3dCubeLight |
+| 4 | C3dHeightField | 13 | C3dTexture | 22 | C3dPyrLightType |
+| 5 | C3dCone | 14 | CPictTexture | 23 | C3dBaseCamera |
+| 6 | C3dTorusType | 15 | C3dCImage | 24 | C3dGroupType |
+| 7 | C3dTriMeshType2 | 16 | C3dBaseSky | 25 | matprevcimage |
+| 8 | C3dPyramid | 17 | C3dSunLight | 26 | brycedocset |
+
+`brycedocset` is empty (0 bytes) in every CD scene.
+
+## The object tree: `C3dRootObjList`, `C3dObjList`
+One `C3dRootObjList` (resource id 1) lists the scene's top level; each group's members are in a
+`C3dObjList` with the group's own resource id. Both have the same layout (no 0x108 object header):
+
+| Off | Type | Field |
+|---|---|---|
+| 0x0 | u32 | byte-order marker (as in every payload) |
+| 0x4 | u32 | version (1) |
+| 0x8 | u32 | entry count |
+| 0xc | 16 B × count | entries |
+
+Each entry is `u32 category, u32 class, u32 resource id, u32 members`. `category` and `class`
+are four-character codes stored as u32s, so they read byte-reversed in the file: the category is
+`camr` for cameras and `3dob` for objects; classes seen are `base` (camera), `cube`, `sphr`,
+`plne`, `cone`, `cylr`, `hfld`, `grou` and others per type. `members` is the id of a `C3dObjList`
+with the same id as the object, or 0. Groups list their members there, and so does any object
+that others are linked to (in *Calypso SpaceBase* a sphere has a group of cone lights linked to
+it). Categories seen: `camr` cameras, `3dob` objects, `lght` lights.
+
+The root lists the cameras first: the scene's `perspective` camera, the six orthogonal views,
+`director` and `dot0`–`dot7`, plus any saved camera positions (up to 53 cameras in a scene, some
+names repeated). Then come the objects.
+
+## Objects (shapes, groups, lights, cameras)
+Every object payload starts with the common 0x108-byte header (`sky.md`), then the object block
+written by @0x578b60 (read back by @0x578390, which only byte-swaps each field). Offsets are
+absolute:
+
+| Off | Type | Field |
+|---|---|---|
+| 0x108 | u32 | version (1) |
+| 0x10c | u32 | flags. 0x800: the object follows a path. 0x20000000: the current (rendering) camera, set by the camera writer @0x5314c0 |
+| 0x110 | u32 | more flags (0x10000000 on objects inside a group) |
+| 0x114 | u32 | material class code (`base` = C3dBaseMaterial, 0 = none) |
+| 0x118 | u32 | material resource id |
+| 0x11c | 12 × f64 | **origin matrix** (see below) |
+| 0x17c | 12 × f64 | **placement matrix** (see below) |
+| 0x1dc | u32 | unknown |
+| 0x1e0 | u32 | wireframe colour, 0x00RRGGBB |
+| 0x1e4 | 7 × u32 | resource ids of the object's animation tracks, by channel (0 = none) |
+| 0x200 | u32 | path-related value (object +0x6a0, channel 1) |
+
+The block is 0x178 bytes, so a plain shape payload is 0x280 (640) bytes. Groups add 4 bytes,
+cameras a camera block, and terrains and meshes their geometry (not decoded yet).
+
+### Placement
+Both matrices are four rows of three doubles: the object's x, y and z axes, then a translation.
+A point `p` in the object's own space maps to `p.x·row0 + p.y·row1 + p.z·row2 + row3`.
+
+- The **placement matrix** (0x17c) is the object's position, rotation, scale and shear at the
+  document's current time, relative to its parent group.
+- The **origin matrix** (0x11c) is a translation by the object's origin point (its `Obj_eOrigin`
+  value): the offset of the object's own space from its pivot. Terrains also carry their grid
+  scaling here.
+
+So an object's space maps to its parent's by the origin matrix, then the placement matrix, and to
+the world through each enclosing group's matrices in turn. Evidence: in *random spheres* all 20
+spheres have position keys (0, 1, 0) at time 0 and an identity placement translated by 1 in y,
+and Bryce's render at time 0 shows them all in one place; the scene's camera has origin
+(0, 3, −14.142), which this rule turns into an eye at (10, 3, −10) facing the spheres, as in
+Bryce's render. A beach ball with origin (1.634, −1.544, 4.912) has exactly that translation in
+its origin matrix.
+
+Bryce's world is **left-handed**: x to the right, y up, z away from the viewer. vybe3d's is
+right-handed, so opening a scene negates z: points map to (x, y, −z) and each linear part L to
+F·L·F with F = diag(1, 1, −1), which keeps rotations proper and shapes unmirrored. Evidence: read
+as right-handed, every render comes out as the mirror image of Bryce's (AnimateTutor's umbrella
+and floats on the left instead of the right).
+
+Primitives are unit-sized in their own space: sphere radius 1, cube ±1, cylinder and cone
+y −1…1 with radius 1, matching Bryce's renders once placed as above (AnimateTutor's umbrella
+cone, sphere and floats line up to a few pixels at 640 × 480).
+
+### Torus: `C3dTorusType`
+After the shape block, a 0x14-byte block at 0x280 (payload 0x294 = 668 bytes):
+
+| Off | Type | Field |
+|---|---|---|
+| 0x280 | u32 | version (1) |
+| 0x284 | f64 | tube radius |
+| 0x28c | f64 | ring radius (centre of the tube) |
+
+The outer radius is their sum: 2 for most CD tori (0.5 + 1.5 by default, other pairs summing to
+2 where the torus was reshaped in its editor, which keeps the outer size), 4 for a few. The
+radii are in the torus's own space, before placement: AnimateTutor's floats (1.1, 2.9, scaled
+0.27) match Bryce's render only with them used as they are.
+
+### Lights: `C3dSphereLight`, `C3dConeLight`, …
+Every light class writes a 0xc0-byte light block after the shape block (writer @0x55e200; channel
+switch @0x55de00; the channel names `Light_C`, `Light_Int`, `Light_Rad`, `Light_ShAmb` are listed
+in reverse channel order, as the torus's `Tor_eMinorRad`/`Tor_eMajorRad` are):
+
+| Off | Type | Field |
+|---|---|---|
+| 0x280 | u32 | version (1) |
+| 0x284 | 3 × f32 | `Light_C`, colour (channel 7, object +0xb30) |
+| 0x290 | f64 | `Light_Int`, intensity (channel 8, object +0xb40): 3.4–20 on the CD |
+| 0x298 | f64 | 1.0 in every CD light |
+| 0x2a0 / 0x2a4 | u32 | 0 in every CD light |
+| 0x2a8 / 0x2ac | u32 | gel: the class code and id of a texture on the light, or 0 |
+| 0x2b0 | 4 × u32 | track ids for channels 7–10 |
+
+A sphere (radial) light is 0x340 bytes. A cone light (spotlight, writer @0x53c030) adds version
+1 and `ConL_eFallOff` (f64, object +0xb60) at 0x340. The CD's square lights (`C3dCubeLight`) have
+colour and intensity 0.
+
+How they light a point (the light's vtable slot +0x1b4, used by the lighting routine
+@0x5e2680, see shading.md):
+- **Radial** (@0x59cf60): colour × the light object's own diffuse colour (or a texture sampled
+  around it when its material has flag 0x40, a gel), intensity as stored.
+- **Spotlight** (@0x539bc0): the point is taken into the light's own space, where the cone has
+  its apex at y = 1 and a base of radius 1 at y = −1 (so the object's scale shapes the cone).
+  Above the apex, or more than atan(½) off the axis (cosine 0.894427), there's no light.
+  Inside, with *t* = (cos − 0.894427) / (1 − 0.894427): intensity × *t*^falloff (falloff 0 =
+  even light to the edge, 1 = linear).
+- Then the lighting routine divides by (*d* + 1), *d* the distance in Bryce units (the
+  constant −1.0 @0x62c920 is subtracted from the distance), or by (*d* + 1)² with light flag
+  0x80000000; flag 0x400 (the sun) has no falloff.
+
+vybe3d renders radial lights and spotlights this way (gels, visible lights and square lights
+not yet).
+
+### Animation tracks (`Obj_e*`, `Cam_e*`, …)
+Object channels (switch @0x571f30, names @0x629dc0): 0 unused, 1 `Obj_ePathT`, 2 `Obj_ePosition`,
+3 `Obj_eOrient`, 4 `Obj_eScale`, 5 `Obj_eShear`, 6 `Obj_eOrigin`. Each track is its own resource
+(the class name is the channel name) with no object header:
+
+| Off | Type | Field |
+|---|---|---|
+| 0x0 | u32 | byte-order marker |
+| 0x8 | u32 | key count |
+| 0x94 | 0x5c B × count | keys |
+
+A key holds its time in seconds (f64 at +0), an interpolation code (u32 at +8, 2 in every key
+seen), the value (at +0x2c; three doubles for position, scale, shear and origin; orientation
+looks like a quaternion) and an f32 −1.0 at +0x50. A still render only needs the placement
+matrix, which already holds the current values.
+
+## Cameras: `C3dBaseCamera`
+A camera is an object (its matrices place it; it looks along its own +z axis) followed by a
+0xa8-byte camera block at 0x280 (writer @0x5314c0, channel switch @0x531b20):
+
+| Off | Type | Channel | Field |
+|---|---|---|---|
+| 0x280 | u32 | – | version (1) |
+| 0x284 | 3 × f64 | `Cam_eCraOrient` | orientation angles (radians) |
+| 0x29c / 0x2a0 | u32 | – | two flags |
+| 0x2cc | f64 | `Cam_eBank` | bank |
+| 0x2d4 | f64 | `Cam_eFOV` | field of view, radians (1.047 = 60° by default) |
+| 0x2dc / 0x2e4 | f64 | – | unknown (1.0 in every camera seen) |
+| 0x2ec / 0x2f4 | f64 | `Cam_ePanX` / `Cam_ePanY` | pan |
+| 0x2fc / 0x304 | f64 | `Cam_eZoomX` / `Cam_eZoomY` | zoom |
+| 0x30c | 7 × u32 | – | track ids for channels 7–13 (the `Cam_e*` channels above, in table order @0x627b58) |
+
+The payload is 0x328 (808) bytes.
+
+### Which camera renders
+The camera list has a fixed layout in nearly every scene: 0 is the camera object (`perspective`,
+flag 0x10000), 1–6 the orthographic views (`top`, `right`, …, FOV 0.175), 7 the Director's view
+(`director`), and from 8 on the eight saved views (`dot0`…`dot7`, or `director`/`perspective`
+once a view has been saved into them). Flag 0x40 is set on all of them except the Director.
+
+Bryce renders through the camera object when the writer @0x5314c0 has set flag 0x20000000 on it
+(it was the active view when the file was saved), and otherwise through the Director's view.
+Checked against Bryce's own renders of the CD scenes: the flagged scenes (Disco Gateway, Earth,
+Storm, Watertest, Clouds, disco rock) match the camera object, and the others (AnimateTutor,
+RenderTut, boo lean-waist, torus ballet) the Director. vybe3d picks the flagged camera, else the
+first `director` without flag 0x40, else the first `perspective`, else the first camera.
+
+## Not decoded yet
+Terrain (`C3dHeightField`) and mesh (`C3dTriMeshType2`) geometry, the extra group word, light
+parameters, picture textures in scenes (`CPictTexture` + `C3dCImage`), and where the document settings (render
+size, current time) are kept.

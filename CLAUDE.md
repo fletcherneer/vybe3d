@@ -34,7 +34,9 @@ crates/
                pe (reads exports from the user's Bryce DLLs, and the texture noise tables Bryce 3D.exe
                writes at start-up: `bryce_texture_tables`); preview (`rle2` preset thumbnails:
                Bryce's own renders, our ground truth, docs/formats/preview.md); tiff (baseline reader:
-               palette/grey/RGB(A), the tiff crate can't do palette); dxf (3DFACE meshes). Planned: objects, scenes
+               palette/grey/RGB(A), the tiff crate can't do palette); dxf (3DFACE meshes); scene (.br3:
+               object tree, placement matrices, cameras + which one renders, torus radii, embedded
+               materials/textures/sky, docs/formats/scene.md). Planned: terrain/mesh/light payloads
   vybe-noise   Bryce-compatible noise tables + lattice hashes (docs/formats/noise.md)
   vybe-import  builds the user's private asset library from THEIR OWN CD: image file, raw device or mounted
                folder; verifies it's the Bryce CD (data.1 holds "Bryce 3D.exe"), skips third-party installers,
@@ -52,7 +54,9 @@ crates/
                back to library + number; `tidy_file_name` for CD models/terrains), project (`.vybe` read/write,
                docs/formats/vybe.md; library assets are referenced, never embedded), import (OBJ/DXF/TIFF →
                Mesh, CD asset scan), assets (AssetCache: shared mesh cache, `safe_join`, library-relative
-               Sources). Errors: thiserror `Error` + a `Context` trait; `e.chain()` gives the full message
+               Sources), br3 (Bryce scene → Scene + Camera: z flips (Bryce is left-handed), ×10 units,
+               shear → Object.skew, diagonal FOV → vertical, `default_ground` off; terrains, meshes,
+               slabs and lights are skipped and listed). Errors: thiserror `Error` + a `Context` trait; `e.chain()` gives the full message
   vybe-materials procedural texture evaluator (noise kernels/octaves, filters, colour maps, combination;
                docs/formats/texture.md). `Tables` come from the user's exe (`fallback()` without it).
                tests/cd_previews.rs renders every .brt preset against Bryce's own previews
@@ -63,7 +67,9 @@ crates/
                sky (Background, shared `palette` with the viewport), mapping (texture spaces per Bryce
                mapping mode, `mapping_scale`), preview (Bryce's material preview scene, measured).
                tests/cd_material_previews.rs renders every standard material preset against Bryce's
-               thumbnails (`VYBE_MATERIAL_SHEET=<file.ppm>` writes a comparison sheet)
+               thumbnails (`VYBE_MATERIAL_SHEET=<file.ppm>` writes a comparison sheet);
+               tests/cd_scenes.rs renders every CD scene against Bryce's own renders of it in
+               re/wine/renders/scenes (`VYBE_SCENE_SHEET=<file.ppm>`, `VYBE_SCENE=<name>`); skips without them
   (planned) vybe-terrain, vybe-sky, vybe-anim
   vybe-app     the editor (eframe 0.38 + wgpu 30), binary `vybe3d [files…]`. Scene builder: primitives, CD
                models and terrain maps, material presets, picking/drag-move, undo, sky editor.
@@ -92,6 +98,9 @@ crates/
                Bryce 3D CD (vybe-import in a Task with progress, then `App::use_library` reloads in place)
 docs/formats/  one markdown spec per reverse-engineered format
 re/ghidra/     headless analysis scripts (analyze.sh, ExportDecompiled.java)
+re/bryce-wine/ runs the user's own installed Bryce under Wine in a nested X server (Xephyr) and drives
+               Render to Disk with xdotool: reference renders for tests (render.sh, render-all.sh, README)
+re/wine/       (gitignored) the Wine prefix and Bryce's renders: never commit them
 re/extracted/  (gitignored) CD contents in cd/, the installed program in prog/
 ```
 
@@ -100,7 +109,9 @@ re/extracted/  (gitignored) CD contents in cd/, the installed program in prog/
 - `vybe3d import [SOURCE] [--to DIR]` builds the user library (default `~/.local/share/vybe3d/library`;
   the app looks there after `--data`/`$VYBE_DATA`). README.md is the user-facing doc and CONTRIBUTING.md the
   clean-room rules: keep both accurate when behaviour changes.
-- `vybe3d scene.vybe` opens a project; other files on the command line are imported as layers.
+- `vybe3d scene.vybe` opens a project, `vybe3d scene.br3` a Bryce scene (unsaved; Save makes a project);
+  other files on the command line are imported as layers. `vybe3d X.br3 --export out.png --size 640x480 --render`
+  ray traces a scene for comparing with Bryce's render.
 - `vybe3d --sky "<preset name>" --face-sun` opens with that sky selected and the camera framed like Bryce's
   preset previews, so the viewport can be compared with the thumbnail shown in Properties.
   `vybe3d --material "<preset name>" [files…]` does the same for a material (on the files, or a new sphere).

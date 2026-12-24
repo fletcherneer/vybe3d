@@ -6,6 +6,7 @@ pub mod material;
 pub mod pe;
 pub mod preview;
 mod reader;
+pub mod scene;
 pub mod sky;
 pub mod texture;
 pub mod tiff;

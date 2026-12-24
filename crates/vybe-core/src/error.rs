@@ -27,6 +27,9 @@ pub enum Error {
     Dxf(#[from] vybe_formats::dxf::DxfError),
     #[error(transparent)]
     Tiff(#[from] vybe_formats::tiff::TiffError),
+    /// A Bryce file that doesn't decode.
+    #[error(transparent)]
+    Bryce(#[from] vybe_formats::Error),
     #[error(transparent)]
     PngDecode(#[from] png::DecodingError),
     #[error(transparent)]

@@ -28,13 +28,15 @@ use zip::write::SimpleFileOptions;
 use crate::material::ObjectMaterial;
 use crate::mesh::{Mesh, Primitive};
 use crate::plane::PlaneKind;
-use crate::scene::{Object, ObjectId, Scene, SceneSky, Source};
+use crate::scene::{Light, LightKind, Object, ObjectId, Scene, SceneSky, Source};
 
 pub const EXTENSION: &str = "vybe";
 const FORMAT: &str = "vybe3d project";
 /// 2 added object materials (version 1 stored a colour per object; it still loads).
 /// 3 added infinite planes (`"kind": "plane"` sources), which older readers can't show.
-const VERSION: u32 = 3;
+/// 4 added object skew (shear from scene files), `ground: false` and lights, which older
+/// readers would drop.
+const VERSION: u32 = 4;
 
 const MANIFEST: &str = "manifest.json";
 const SCENE: &str = "scene.json";
@@ -62,6 +64,78 @@ struct SceneDoc {
     objects: Vec<ObjectDoc>,
     sky: Option<SkyDoc>,
     camera: Option<CameraDoc>,
+    /// Version 4: `false` when there's no ground at y = 0 without a ground plane (opened Bryce
+    /// scenes). Absent means there is.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    ground: bool,
+    /// Version 4: lights besides the sun.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    lights: Vec<LightDoc>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct LightDoc {
+    name: String,
+    /// `point` or `spot`.
+    kind: String,
+    /// A spotlight's falloff towards its edge.
+    #[serde(default)]
+    falloff: f32,
+    color: [f32; 3],
+    intensity: f32,
+    /// The light's own space to the world, a 4 × 4 matrix as four columns.
+    matrix: [[f32; 4]; 4],
+    #[serde(default = "yes")]
+    visible: bool,
+}
+
+impl From<&Light> for LightDoc {
+    fn from(l: &Light) -> Self {
+        let (kind, falloff) = match l.kind {
+            LightKind::Point => ("point", 0.0),
+            LightKind::Spot { falloff } => ("spot", falloff),
+        };
+        Self {
+            name: l.name.clone(),
+            kind: kind.into(),
+            falloff,
+            color: l.color,
+            intensity: l.intensity,
+            matrix: l.matrix.to_cols_array_2d(),
+            visible: l.visible,
+        }
+    }
+}
+
+impl LightDoc {
+    fn into_light(self) -> Result<Light> {
+        let kind = match self.kind.as_str() {
+            "point" => LightKind::Point,
+            "spot" => LightKind::Spot {
+                falloff: self.falloff,
+            },
+            other => bail!("light \"{}\": unknown kind {other:?}", self.name),
+        };
+        let finite = self
+            .color
+            .iter()
+            .chain(&[self.intensity, self.falloff])
+            .all(|v| v.is_finite())
+            && self.matrix.iter().flatten().all(|v| v.is_finite());
+        ensure!(finite, "light \"{}\" has invalid settings", self.name);
+        Ok(Light {
+            name: self.name,
+            kind,
+            color: self.color,
+            intensity: self.intensity,
+            matrix: glam::Mat4::from_cols_array_2d(&self.matrix),
+            visible: self.visible,
+        })
+    }
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
 }
 
 #[derive(Serialize, Deserialize)]
@@ -73,6 +147,9 @@ struct ObjectDoc {
     /// Degrees, applied Y, then X, then Z.
     rotation: [f32; 3],
     scale: [f32; 3],
+    /// Version 4: shear applied before scaling, columns of a 3×3 matrix; absent means none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    skew: Option<[[f32; 3]; 3]>,
     /// Version 2. Older files have only `color`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     material: Option<MaterialDoc>,
@@ -158,6 +235,7 @@ impl From<MaterialDoc> for ObjectMaterial {
             preset: d.preset,
             material: d.material,
             preview_color: d.preview_color,
+            textures: Vec::new(),
         }
         .sanitized()
     }
@@ -282,6 +360,7 @@ fn write_zip<W: Write + Seek>(w: W, project: &Project<'_>) -> Result<W> {
             position: o.position.to_array(),
             rotation: o.rotation.to_array(),
             scale: o.scale.to_array(),
+            skew: (o.skew != glam::Mat3::IDENTITY).then(|| o.skew.to_cols_array_2d()),
             material: Some(MaterialDoc::from(&o.material)),
             color: None,
             visible: o.visible,
@@ -292,6 +371,8 @@ fn write_zip<W: Write + Seek>(w: W, project: &Project<'_>) -> Result<W> {
         objects,
         sky: project.scene.sky.as_ref().map(SkyDoc::from),
         camera: project.camera,
+        ground: project.scene.default_ground,
+        lights: project.scene.lights.iter().map(LightDoc::from).collect(),
     };
     zip.start_file(SCENE, deflate)?;
     zip.write_all(&serde_json::to_vec_pretty(&doc)?)?;
@@ -373,8 +454,12 @@ fn read_zip<R: Read + Seek>(r: R, assets: &mut dyn Assets) -> Result<Loaded> {
             }
         };
         let finite = |v: [f32; 3]| v.iter().all(|x| x.is_finite());
+        let skew = d.skew.unwrap_or(glam::Mat3::IDENTITY.to_cols_array_2d());
         ensure!(
-            finite(d.position) && finite(d.rotation) && finite(d.scale),
+            finite(d.position)
+                && finite(d.rotation)
+                && finite(d.scale)
+                && skew.iter().all(|c| finite(*c)),
             "object \"{}\" has an invalid transform",
             d.name
         );
@@ -384,6 +469,7 @@ fn read_zip<R: Read + Seek>(r: R, assets: &mut dyn Assets) -> Result<Loaded> {
         o.position = Vec3::from_array(d.position);
         o.rotation = Vec3::from_array(d.rotation);
         o.scale = Vec3::from_array(d.scale);
+        o.skew = glam::Mat3::from_cols_array_2d(&skew);
         match (d.material, d.color) {
             (Some(m), _) => o.material = m.into(),
             (None, Some(c)) => o.material = ObjectMaterial::with_color(c).sanitized(),
@@ -396,6 +482,12 @@ fn read_zip<R: Read + Seek>(r: R, assets: &mut dyn Assets) -> Result<Loaded> {
     }
     let mut scene = Scene::with_objects(objects);
     scene.sky = doc.sky.map(SceneSky::from);
+    scene.default_ground = doc.ground;
+    scene.lights = doc
+        .lights
+        .into_iter()
+        .map(LightDoc::into_light)
+        .collect::<Result<_>>()?;
     Ok(Loaded {
         scene,
         camera: doc.camera,
@@ -720,6 +812,115 @@ mod tests {
         assert_eq!(decode_png(&png).unwrap().rgba, thumb.rgba);
     }
 
+    #[test]
+    fn skew_and_the_ground_setting_round_trip() {
+        let mut objects = sample();
+        objects[0].skew = glam::Mat3::from_cols(Vec3::X, Vec3::new(0.5, 1.0, 0.0), Vec3::Z);
+        let mut sc = scene(&objects);
+        sc.default_ground = false;
+        let p = Project {
+            scene: &sc,
+            camera: None,
+            thumbnail: None,
+        };
+        let bytes = write_zip(Cursor::new(Vec::new()), &p).unwrap().into_inner();
+        let assets = &mut TestAssets {
+            known: vec!["cd/OBJ Models/oldtree.obj"],
+        };
+        let l = read_zip(Cursor::new(&bytes), assets).unwrap();
+        assert_eq!(l.scene.objects[0].skew, objects[0].skew);
+        assert_eq!(l.scene.objects[1].skew, glam::Mat3::IDENTITY);
+        assert!(!l.scene.default_ground);
+        // Plain objects and the usual ground aren't written at all.
+        let plain = write(&sample(), None);
+        let mut zip = zip::ZipArchive::new(Cursor::new(&plain)).unwrap();
+        let scene_json = String::from_utf8(read_entry(&mut zip, SCENE, MAX_JSON).unwrap()).unwrap();
+        assert!(!scene_json.contains("skew") && !scene_json.contains("\"ground\""));
+        let l = read_zip(Cursor::new(&plain), assets).unwrap();
+        assert!(l.scene.default_ground, "absent means the usual ground");
+        // A skew that isn't finite is refused.
+        let bad = with_scene_json(
+            4,
+            &format!(r#"{{{BALL},"skew":[[1,0,0],[0,1e999,0],[0,0,1]]}}"#),
+        );
+        assert!(read_zip(Cursor::new(&bad), &mut TestAssets { known: vec![] }).is_err());
+    }
+
+    #[test]
+    fn lights_round_trip_and_bad_ones_are_refused() {
+        let mut sc = scene(&sample());
+        let spot = Light {
+            name: "Spotlight 1".into(),
+            kind: LightKind::Spot { falloff: 1.5 },
+            color: [1.0, 0.9, 0.5],
+            intensity: 20.0,
+            matrix: glam::Mat4::from_translation(Vec3::new(1.0, 2.0, 3.0)),
+            visible: true,
+        };
+        let point = Light {
+            name: "Radial".into(),
+            kind: LightKind::Point,
+            visible: false,
+            ..spot.clone()
+        };
+        sc.lights = vec![spot, point];
+        let p = Project {
+            scene: &sc,
+            camera: None,
+            thumbnail: None,
+        };
+        let bytes = write_zip(Cursor::new(Vec::new()), &p).unwrap().into_inner();
+        let assets = &mut TestAssets {
+            known: vec!["cd/OBJ Models/oldtree.obj"],
+        };
+        let l = read_zip(Cursor::new(&bytes), assets).unwrap();
+        assert_eq!(l.scene.lights, sc.lights);
+        // No lights: none written, none read.
+        let plain = write(&sample(), None);
+        assert!(
+            read_zip(Cursor::new(&plain), assets)
+                .unwrap()
+                .scene
+                .lights
+                .is_empty()
+        );
+
+        let with_light = |light: &str| {
+            let mut buf = Cursor::new(Vec::new());
+            {
+                let mut z = zip::ZipWriter::new(&mut buf);
+                z.start_file(MANIFEST, SimpleFileOptions::default())
+                    .unwrap();
+                write!(
+                    z,
+                    r#"{{"format":"vybe3d project","version":4,"generator":"test"}}"#
+                )
+                .unwrap();
+                z.start_file(SCENE, SimpleFileOptions::default()).unwrap();
+                write!(z, r#"{{"objects":[],"lights":[{light}]}}"#).unwrap();
+                z.finish().unwrap();
+            }
+            buf.into_inner()
+        };
+        let m = "[[1,0,0,0],[0,1,0,0],[0,0,1,0],[0,0,0,1]]";
+        let ok = with_light(&format!(
+            r#"{{"name":"a","kind":"point","color":[1,1,1],"intensity":5,"matrix":{m}}}"#
+        ));
+        let l = read_zip(Cursor::new(&ok), &mut TestAssets { known: vec![] }).unwrap();
+        assert!(
+            l.scene.lights[0].visible,
+            "visible unless it says otherwise"
+        );
+        let odd = with_light(&format!(
+            r#"{{"name":"a","kind":"laser","color":[1,1,1],"intensity":5,"matrix":{m}}}"#
+        ));
+        assert!(read_zip(Cursor::new(&odd), &mut TestAssets { known: vec![] }).is_err());
+        let huge = with_light(&format!(
+            r#"{{"name":"a","kind":"point","color":[1,1,1],"intensity":1e999,"matrix":{m}}}"#
+        ));
+        assert!(read_zip(Cursor::new(&huge), &mut TestAssets { known: vec![] }).is_err());
+    }
+
     /// Writes a scene.json by hand, as an older or damaged file would have it.
     fn with_scene_json(version: u32, objects: &str) -> Vec<u8> {
         let mut buf = Cursor::new(Vec::new());
@@ -778,7 +979,7 @@ mod tests {
         assert_eq!(ball["material"]["preset"]["id"], 3);
         let m: Manifest =
             serde_json::from_slice(&read_entry(&mut zip, MANIFEST, MAX_JSON).unwrap()).unwrap();
-        assert_eq!(m.version, 3);
+        assert_eq!(m.version, 4);
     }
 
     #[test]

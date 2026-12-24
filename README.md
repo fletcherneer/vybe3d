@@ -46,17 +46,24 @@ What works today:
 - **Ray-traced rendering:** Render → Render (Ctrl+R) ray traces the view on the CPU using
   Bryce's shading: highlights, reflections, glass that bends light, see-through shadows and
   textured channels. Esc goes back to the live view. Tested against Bryce's own material previews
-  and close to most of them. Sky lighting and haze are simpler than Bryce's, and soft
-  shadows, blurred reflections, picture textures and other lights aren't done yet
+  and close to most of them. Radial lights and spotlights from Bryce scenes light the render
+  (vybe3d can't add lights itself yet). Sky lighting and haze are simpler than Bryce's, and soft
+  shadows, blurred reflections and picture textures aren't done yet
 - **Image export:** save the view as a PNG at up to 8K, ray traced or preview quality, from
   File → Export Image… or the command line
+- **Bryce scenes (early):** File → Open reads Bryce's `.br3` scene files: shapes, groups,
+  terrains, water slabs, radial lights and spotlights, materials and their procedural
+  textures, the sky and the camera Bryce renders from. Imported meshes, picture textures and
+  the camera's pan aren't read yet (the status line says what was left out). Saving the scene
+  as a project doesn't keep its textures yet. Terrains from a scene in your library are saved
+  as links to it, like library models
 
 Still to come, roughly in this order:
 
 - Picture textures, the Material Lab and the texture editor
 - Volume materials (cloud and smoke filling an object)
 - Terrain editing
-- Opening Bryce `.br3` scenes
+- The rest of Bryce's scenes: meshes, picture textures, the camera's pan and zoom
 - The rest of the renderer: Bryce's sky and haze, lights, soft shadows, anti-aliasing options
 - Animation and video export
 - macOS and Windows builds
@@ -153,6 +160,7 @@ A few things to know:
 ### Sharing your projects
 
 `.vybe` files **link** to the Bryce models and terrains they use instead of copying them in.
+A project saved from one of the CD's scenes still holds that scene's layout and settings.
 Anyone who opens your project sees those assets only if they've imported their own CD;
 otherwise boxes stand in for them. Your own models are stored inside the project.
 
@@ -198,12 +206,13 @@ The window has four parts:
 | Import a model | Ctrl+I |
 | Quit | Ctrl+Q |
 
-You can also drop models or `.vybe` projects onto the window.
+You can also drop models, `.vybe` projects or Bryce `.br3` scenes onto the window.
 
 ### Command line
 
 ```sh
 vybe3d scene.vybe                # open a project
+vybe3d "Lava lake.br3"           # open a Bryce scene from your CD
 vybe3d model.obj terrain.tif     # start with these files as layers
 vybe3d --material "Polished Gold"   # a sphere in that material, to compare with Bryce's preview
 vybe3d scene.vybe --export view.png --size 3840x2160   # render to an image and quit

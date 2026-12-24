@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use glam::{EulerRot, Mat4, Quat, Vec3};
+use glam::{EulerRot, Mat3, Mat4, Quat, Vec3};
 use vybe_formats::Rgb;
 use vybe_formats::sky::{Sky, SkyPreset, SunLight};
 
@@ -116,6 +116,10 @@ pub struct Object {
     /// Euler angles in degrees, applied Y, then X, then Z.
     pub rotation: Vec3,
     pub scale: Vec3,
+    /// Shear (or any other linear change) applied in the object's own space before scaling:
+    /// identity except for objects from scene files whose placement isn't a plain rotation and
+    /// scale (Bryce has a shear channel, and groups combine transforms).
+    pub skew: Mat3,
     pub material: ObjectMaterial,
     pub visible: bool,
     /// Locked layers can't be picked, moved or deleted from the viewport.
@@ -131,6 +135,7 @@ impl PartialEq for Object {
             && self.position == o.position
             && self.rotation == o.rotation
             && self.scale == o.scale
+            && self.skew == o.skew
             && self.material == o.material
             && self.visible == o.visible
             && self.locked == o.locked
@@ -148,6 +153,7 @@ impl Object {
             position: Vec3::ZERO,
             rotation: Vec3::ZERO,
             scale: Vec3::splat(size),
+            skew: Mat3::IDENTITY,
             material,
             visible: true,
             locked: false,
@@ -166,10 +172,12 @@ impl Object {
             position: Vec3::new(0.0, kind.default_height(), 0.0),
             rotation: Vec3::ZERO,
             scale: Vec3::ONE,
+            skew: Mat3::IDENTITY,
             material: ObjectMaterial {
                 preset: None,
                 material: kind.default_material(),
                 preview_color: None,
+                textures: Vec::new(),
             },
             visible: true,
             locked: false,
@@ -199,7 +207,7 @@ impl Object {
             self.scale,
             Quat::from_euler(EulerRot::YXZ, r.y, r.x, r.z),
             self.position,
-        )
+        ) * Mat4::from_mat3(self.skew)
     }
 
     /// World-space bounding box (of the transformed local box corners). A plane's is a
@@ -256,13 +264,66 @@ impl Object {
 
 /// Everything a project holds besides the view: the layers (bottom first), the sky, and which
 /// object is selected.
-#[derive(Clone, Default, PartialEq)]
+/// A light besides the sun. Only scenes opened from Bryce have them so far: vybe3d can't add or
+/// edit them yet, and the viewport doesn't draw their light.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Light {
+    pub name: String,
+    pub kind: LightKind,
+    /// The light's colour (display RGB, 0..1 as Bryce stores it, though it may go higher).
+    pub color: [f32; 3],
+    /// Strength before distance falloff: Bryce's light intensity.
+    pub intensity: f32,
+    /// The light's own space to the world: its position, and for a spotlight the cone's
+    /// direction and shape (apex at y = 1, base of radius 1 at y = −1, light going down).
+    pub matrix: Mat4,
+    pub visible: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LightKind {
+    /// Shines in every direction (Bryce's radial light).
+    Point,
+    /// Shines within a cone; `falloff` is how it fades towards the cone's edge (0 = not at all,
+    /// 1 = linearly, else as that power).
+    Spot { falloff: f32 },
+}
+
+impl Light {
+    pub fn position(&self) -> Vec3 {
+        self.matrix.w_axis.truncate()
+    }
+}
+
+/// Light falls off with distance in Bryce units, which are this many vybe3d units: a Bryce
+/// unit-sized object is [`DEFAULT_OBJECT_SCALE`] across in vybe3d.
+pub const BRYCE_UNIT: f32 = DEFAULT_OBJECT_SCALE;
+
+#[derive(Clone, PartialEq)]
 pub struct Scene {
     pub objects: Vec<Object>,
     pub sky: Option<SceneSky>,
+    /// Lights besides the sun.
+    pub lights: Vec<Light>,
     pub selected: Option<ObjectId>,
+    /// Whether there's ground at y = 0 when no ground plane is: vybe3d's documents have one,
+    /// Bryce's don't (opened Bryce scenes without a ground plane show the sky all round).
+    pub default_ground: bool,
     /// The highest object id handed out so far.
     next_id: u64,
+}
+
+impl Default for Scene {
+    fn default() -> Self {
+        Self {
+            objects: Vec::new(),
+            sky: None,
+            lights: Vec::new(),
+            selected: None,
+            default_ground: true,
+            next_id: 0,
+        }
+    }
 }
 
 impl Scene {
@@ -289,7 +350,10 @@ impl Scene {
     /// Same objects and sky: what undo and "unsaved changes" compare. The selection isn't
     /// content.
     pub fn same_content(&self, other: &Scene) -> bool {
-        self.objects == other.objects && self.sky == other.sky
+        self.objects == other.objects
+            && self.sky == other.sky
+            && self.lights == other.lights
+            && self.default_ground == other.default_ground
     }
 
     pub fn index_of(&self, id: ObjectId) -> Option<usize> {
@@ -395,6 +459,11 @@ impl Scene {
         self.objects
             .iter()
             .any(|o| o.visible && o.plane_kind() == Some(PlaneKind::Ground))
+    }
+
+    /// Whether the default ground shows: the scene has one and no ground plane replaces it.
+    pub fn shows_default_ground(&self) -> bool {
+        self.default_ground && !self.has_ground_plane()
     }
 
     /// The box around every visible object, if there are any. Infinite planes have no box and
@@ -524,6 +593,16 @@ mod tests {
         assert!(s.has_ground_plane());
         s.get_mut(g).unwrap().visible = false;
         assert!(!s.has_ground_plane(), "a hidden ground plane doesn't count");
+        assert!(s.shows_default_ground());
+        s.default_ground = false;
+        assert!(
+            !s.shows_default_ground(),
+            "a Bryce scene has no default ground"
+        );
+        assert!(
+            !s.same_content(&Scene::default()),
+            "the ground setting is content"
+        );
     }
     use crate::mesh::Primitive;
 

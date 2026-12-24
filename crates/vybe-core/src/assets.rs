@@ -74,6 +74,16 @@ impl project::Assets for AssetCache {
         let Some(dir) = &self.data_dir else {
             crate::error::bail!("no Bryce library is set up");
         };
+        // A terrain inside a scene file: cached under the whole reference.
+        if let Some((file, id)) = crate::br3::terrain_reference(rel) {
+            let key = safe_join(dir, rel)?;
+            if let Some(m) = self.meshes.get(&key) {
+                return Ok(m.clone());
+            }
+            let m = crate::br3::read_terrain(&safe_join(dir, file)?, id)?;
+            self.meshes.insert(key, m.clone());
+            return Ok(m);
+        }
         let path = safe_join(dir, rel)?;
         self.load(&path)
     }
@@ -129,6 +139,8 @@ mod tests {
         assert!(Arc::ptr_eq(&c.load(&p).unwrap(), &a));
         assert!(c.library("../t.obj").is_err());
         assert!(c.library("cd/missing.obj").is_err());
+        assert!(c.library("cd/missing.br3#1").is_err());
+        assert!(c.library("../x.br3#1").is_err());
         let _ = std::fs::remove_dir_all(d);
     }
 

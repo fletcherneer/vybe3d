@@ -7,7 +7,7 @@ use std::sync::Arc;
 use glam::{Mat3, Mat4, Vec3};
 use vybe_core::material::ObjectMaterial;
 use vybe_core::mesh::Mesh;
-use vybe_core::scene::{Scene, SceneSky};
+use vybe_core::scene::{BRYCE_UNIT, Light, LightKind, Scene, SceneSky};
 use vybe_formats::material::{Material, TextureRef};
 use vybe_formats::texture::Texture;
 use vybe_materials::{Env, Sample, Tables, TextureEval};
@@ -83,8 +83,66 @@ pub struct RenderScene {
     /// it (a ground plane; water and clouds are passed through). Hit exactly, not as triangles.
     pub(crate) planes: Vec<(f32, u32, bool)>,
     pub lighting: Lighting,
+    /// Lights besides the sun.
+    pub(crate) lights: Vec<RenderLight>,
     pub background: Background,
     tables: Arc<Tables>,
+}
+
+/// A point or spotlight, ready to light points.
+#[derive(Debug, Clone)]
+pub(crate) struct RenderLight {
+    position: Vec3,
+    color: Vec3,
+    intensity: f32,
+    /// A spotlight: world to the light's own space, and its falloff towards the edge.
+    spot: Option<(Mat4, f32)>,
+}
+
+/// A spotlight's cone in its own space: apex at y = 1, base of radius 1 at y = −1, so its edge
+/// is at atan(1/2) from the axis. Bryce compares the cosine against this (@0x539bc0).
+const SPOT_EDGE_COS: f32 = 0.894_427_2;
+
+impl RenderLight {
+    fn new(l: &Light) -> Self {
+        Self {
+            position: l.position(),
+            color: Vec3::from_array(l.color),
+            intensity: l.intensity,
+            spot: match l.kind {
+                LightKind::Point => None,
+                LightKind::Spot { falloff } => Some((l.matrix.inverse(), falloff)),
+            },
+        }
+    }
+
+    /// The light reaching world point `p`: unit vector towards the light, colour, intensity
+    /// after the spotlight's cone and distance falloff (1/(d + 1), d in Bryce units, @0x5e2680),
+    /// and the distance. `None` where it doesn't shine.
+    pub(crate) fn at(&self, p: Vec3) -> Option<(Vec3, Vec3, f32, f32)> {
+        let mut intensity = self.intensity;
+        if let Some((to_local, falloff)) = self.spot {
+            let q = to_local.transform_point3(p);
+            if q.y > 1.0 {
+                return None;
+            }
+            let cos = -(q - Vec3::Y).normalize_or_zero().y;
+            if cos < SPOT_EDGE_COS {
+                return None;
+            }
+            let t = (cos - SPOT_EDGE_COS) / (1.0 - SPOT_EDGE_COS);
+            if falloff != 0.0 {
+                intensity *= if falloff == 1.0 { t } else { t.powf(falloff) };
+            }
+        }
+        let to = self.position - p;
+        let distance = to.length();
+        if distance <= 0.0 || intensity == 0.0 {
+            return None;
+        }
+        let falloff = 1.0 / (distance / BRYCE_UNIT + 1.0);
+        Some((to / distance, self.color, intensity * falloff, distance))
+    }
 }
 
 /// Finds the procedural texture `id` an object's material refers to (in its preset's library).
@@ -174,9 +232,15 @@ impl RenderScene {
             sources,
             objects,
             // A ground plane of the scene's own replaces the default one.
-            ground: (!scene.has_ground_plane()).then_some(ground),
+            ground: scene.shows_default_ground().then_some(ground),
             planes,
             lighting: Lighting::new(scene.sky.as_ref()),
+            lights: scene
+                .lights
+                .iter()
+                .filter(|l| l.visible)
+                .map(RenderLight::new)
+                .collect(),
             background: scene.sky.as_ref().map(Background::new).unwrap_or_default(),
             tables,
         }
@@ -285,6 +349,72 @@ mod tests {
 
     fn no_textures(_: &ObjectMaterial, _: u32) -> Option<Texture> {
         None
+    }
+
+    fn light(kind: LightKind, matrix: Mat4) -> Light {
+        Light {
+            name: "l".into(),
+            kind,
+            color: [1.0, 0.5, 0.25],
+            intensity: 10.0,
+            matrix,
+            visible: true,
+        }
+    }
+
+    #[test]
+    fn point_lights_fall_off_with_distance_in_bryce_units() {
+        let l = RenderLight::new(&light(
+            LightKind::Point,
+            Mat4::from_translation(Vec3::Y * 30.0),
+        ));
+        let (dir, color, intensity, distance) = l.at(Vec3::ZERO).unwrap();
+        assert_eq!(
+            (dir, color, distance),
+            (Vec3::Y, Vec3::new(1.0, 0.5, 0.25), 30.0)
+        );
+        // 30 units = 3 Bryce units: 10 / (3 + 1).
+        assert!((intensity - 2.5).abs() < 1e-5);
+        assert!(l.at(Vec3::Y * 30.0).is_none(), "at the light itself");
+    }
+
+    #[test]
+    fn spotlights_light_only_their_cone() {
+        // A cone 10 high (apex at y = 15, base radius 5 at y = 5), pointing down.
+        let m = Mat4::from_scale_rotation_translation(
+            Vec3::splat(5.0),
+            glam::Quat::IDENTITY,
+            Vec3::Y * 10.0,
+        );
+        let hard = RenderLight::new(&light(LightKind::Spot { falloff: 0.0 }, m));
+        let soft = RenderLight::new(&light(LightKind::Spot { falloff: 1.0 }, m));
+        let below = Vec3::ZERO;
+        let (_, _, full, _) = hard.at(below).unwrap();
+        assert!(
+            (full - 10.0 / 2.0).abs() < 1e-4,
+            "on the axis, 10 units away: {full}"
+        );
+        let (_, _, axis, _) = soft.at(below).unwrap();
+        assert!((axis - full).abs() < 1e-4, "the axis is the brightest part");
+        // Near the edge the soft light fades, the hard one doesn't.
+        let near_edge = Vec3::new(7.0, 0.0, 0.0);
+        let (_, _, h, _) = hard.at(near_edge).unwrap();
+        let (_, _, s, _) = soft.at(near_edge).unwrap();
+        assert!(s < h * 0.5, "{s} vs {h}");
+        // Outside the cone, and above its apex: nothing.
+        assert!(hard.at(Vec3::new(20.0, 0.0, 0.0)).is_none());
+        assert!(hard.at(Vec3::Y * 20.0).is_none());
+    }
+
+    #[test]
+    fn hidden_lights_dont_shine() {
+        let mut scene = Scene::default();
+        let mut l = light(LightKind::Point, Mat4::IDENTITY);
+        scene.lights.push(l.clone());
+        l.visible = false;
+        scene.lights.push(l);
+        let r = RenderScene::new(&scene, &no_textures, Arc::new(Tables::fallback()));
+        assert_eq!(r.lights.len(), 1);
     }
 
     #[test]

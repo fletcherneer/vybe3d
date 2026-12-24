@@ -351,6 +351,12 @@ pub fn fit_to_grid(map: &[f32], w: usize, h: usize, n: usize) -> Vec<f32> {
 /// (docs/formats/terrain.md): two flat triangles per cell, always split along the same diagonal,
 /// with smooth shading normals taken from the height grid. Missing values read as 0.
 pub fn terrain_mesh(grid: &[f32], n: usize) -> Arc<Mesh> {
+    terrain_mesh_where(grid, n, |_| true)
+}
+
+/// [`terrain_mesh`] without the triangles that have a corner whose height fails `keep`: how a
+/// terrain's clipping bracket cuts parts of it away.
+pub fn terrain_mesh_where(grid: &[f32], n: usize, keep: impl Fn(f32) -> bool) -> Arc<Mesh> {
     let n = n.max(2);
     let sample = |x: usize, z: usize| grid.get(z * n + x).copied().unwrap_or(0.0);
     let (mut pos, mut col) = (Vec::with_capacity(n * n), Vec::with_capacity(n * n));
@@ -366,7 +372,19 @@ pub fn terrain_mesh(grid: &[f32], n: usize) -> Arc<Mesh> {
         }
     }
     let normals = grid_normals(&pos, n);
-    Mesh::new(pos, Some(normals), Some(col), grid_triangles(n))
+    let mut triangles = grid_triangles(n);
+    let kept: Vec<bool> = (0..n * n).map(|i| keep(sample(i % n, i / n))).collect();
+    if kept.contains(&false) {
+        triangles = triangles
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .filter(|t| t.iter().all(|&i| kept[i as usize]))
+            .flatten()
+            .copied()
+            .collect();
+    }
+    Mesh::new(pos, Some(normals), Some(col), triangles)
 }
 
 /// Triangles for an `n` × `n` grid of vertices (row-major, x across, z down), two per cell.
@@ -541,6 +559,20 @@ mod tests {
             let [a, b, c] = [0, 1, 2].map(|k| mesh.positions[t[k] as usize]);
             assert!((b - a).cross(c - a).y > 0.0, "triangle {t:?} faces down");
         }
+    }
+
+    #[test]
+    fn clipped_corners_take_their_triangles_away() {
+        // A 3 × 3 grid with one low corner: only the one triangle that has it goes (the fixed
+        // diagonal leaves the cell's other triangle clear of it).
+        let mut h = vec![0.5; 9];
+        h[0] = 0.0;
+        let mesh = terrain_mesh_where(&h, 3, |v| v > 0.1);
+        assert_eq!(mesh.indices.len(), 7 * 3);
+        assert!(!mesh.indices.contains(&0));
+        // Nothing clipped: every triangle stays.
+        assert_eq!(terrain_mesh_where(&h, 3, |_| true).indices.len(), 4 * 6);
+        assert_eq!(terrain_mesh_where(&h, 3, |_| false).indices.len(), 0);
     }
 
     #[test]

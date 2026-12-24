@@ -106,9 +106,26 @@ pub fn bake(
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Key {
     mesh: u64,
-    preset: vybe_core::project::PresetRef,
+    source: TextureSource,
     texture: u32,
     size: [i32; 3],
+}
+
+/// Where a texture comes from: a library preset, or the material itself (a scene file's
+/// materials carry their textures), told apart by a fingerprint of the texture's settings so a
+/// different scene reusing the same resource id doesn't get a stale bake.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum TextureSource {
+    Preset(vybe_core::project::PresetRef),
+    Own(u64),
+}
+
+/// A fingerprint of a texture's settings.
+fn fingerprint(t: &vybe_formats::texture::Texture) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    format!("{t:?}").hash(&mut h);
+    h.finish()
 }
 
 /// Steps per doubling of an object's size between rebakes of a world-mapped texture.
@@ -181,17 +198,23 @@ impl TextureBakes {
         let mut used = HashSet::new();
         self.current.clear();
         for o in scene.objects.iter().filter(|o| o.visible) {
-            let (Some(preset), Some(usage)) = (&o.material.preset, o.material.texture_use()) else {
+            let Some(usage) = o.material.texture_use() else {
                 continue;
             };
-            let texture = || {
-                crate::library::find_preset(materials, preset)
-                    .and_then(|(l, i)| materials[l].presets[i].texture(usage.texture))
+            let (source, found) = if let Some(t) = o.material.texture(usage.texture) {
+                (TextureSource::Own(fingerprint(t)), Some(t))
+            } else if let Some(preset) = &o.material.preset {
+                let t = crate::library::find_preset(materials, preset)
+                    .and_then(|(l, i)| materials[l].presets[i].texture(usage.texture));
+                (TextureSource::Preset(preset.clone()), t)
+            } else {
+                continue;
             };
+            let texture = || found;
             let world = !o.is_infinite() && texture().is_some_and(|t| is_world_mapping(t.mapping));
             let key = Key {
                 mesh: o.mesh.id,
-                preset: preset.clone(),
+                source,
                 texture: usage.texture,
                 size: if world { size_key(o.scale) } else { [0; 3] },
             };

@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 
 use eframe::egui;
+use vybe_core::br3;
 use vybe_core::camera::Camera;
 use vybe_core::project::{self, Thumbnail};
 use vybe_core::scene::Scene;
@@ -75,6 +76,9 @@ pub struct PendingSave {
 pub struct FileState {
     /// Where the document lives; `None` until first saved.
     pub path: Option<PathBuf>,
+    /// The Bryce scene an unsaved document was opened from: it names the document until it's
+    /// saved as a project.
+    pub opened_from: Option<PathBuf>,
     /// The scene as last saved or opened; any other content counts as unsaved.
     pub saved: Scene,
     pub recent: Vec<PathBuf>,
@@ -97,9 +101,21 @@ impl FileState {
     pub fn display_name(&self) -> String {
         self.path
             .as_deref()
+            .or(self.opened_from.as_deref())
             .and_then(Path::file_name)
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Untitled".into())
+    }
+
+    /// The name Save As offers: the project's, or one made from the Bryce scene's.
+    fn save_name(&self) -> String {
+        match (&self.path, &self.opened_from) {
+            (Some(_), _) => self.display_name(),
+            (None, Some(p)) => with_extension(p.with_extension(""))
+                .file_name()
+                .map_or_else(|| "Untitled".into(), |n| n.to_string_lossy().into_owned()),
+            (None, None) => format!("Untitled.{}", project::EXTENSION),
+        }
     }
 
     /// A save is waiting for the viewport screenshot: draw the scene without overlays.
@@ -142,6 +158,37 @@ impl FileState {
         self.recent.truncate(MAX_RECENT);
         self.recent_thumbs.remove(&path);
     }
+}
+
+/// What a status line says about the objects a Bryce scene had that vybe3d can't show yet:
+/// "; not shown yet: 3 terrains, 1 light".
+fn skipped_note(skipped: &[(String, &'static str)]) -> String {
+    let mut counts: Vec<(&str, usize)> = Vec::new();
+    for (_, why) in skipped {
+        let kind = match *why {
+            w if w.starts_with("terrain") => "terrain",
+            w if w.starts_with("mesh") => "mesh",
+            w if w.starts_with("infinite slab") => "slab",
+            w if w.starts_with("light") => "light",
+            _ => "other object",
+        };
+        match counts.iter_mut().find(|(k, _)| *k == kind) {
+            Some((_, n)) => *n += 1,
+            None => counts.push((kind, 1)),
+        }
+    }
+    if counts.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<String> = counts
+        .iter()
+        .map(|(k, n)| match (n, *k) {
+            (1, k) => format!("1 {k}"),
+            (n, "mesh") => format!("{n} meshes"),
+            (n, k) => format!("{n} {k}s"),
+        })
+        .collect();
+    format!("; not shown yet: {}", parts.join(", "))
 }
 
 /// `path` with a `.vybe` extension (Save As accepts names typed without one).
@@ -260,12 +307,18 @@ impl App {
             |d: rfd::AsyncFileDialog| d.add_filter("vybe3d project", &[project::EXTENSION]);
         type Pick = std::pin::Pin<Box<dyn Future<Output = Option<rfd::FileHandle>> + Send>>;
         let task: Pick = match &purpose {
-            DialogPurpose::Open => Box::pin(project_filter(d).set_title("Open").pick_file()),
+            DialogPurpose::Open => Box::pin(
+                d.add_filter(
+                    "vybe3d project or Bryce scene",
+                    &[project::EXTENSION, br3::EXTENSION],
+                )
+                .add_filter("vybe3d project", &[project::EXTENSION])
+                .add_filter("Bryce scene", &[br3::EXTENSION])
+                .set_title("Open")
+                .pick_file(),
+            ),
             DialogPurpose::SaveAs(_) => {
-                let name = match &self.file.path {
-                    Some(_) => self.file.display_name(),
-                    None => format!("Untitled.{}", project::EXTENSION),
-                };
+                let name = self.file.save_name();
                 Box::pin(
                     project_filter(d)
                         .set_title("Save As")
@@ -428,11 +481,15 @@ impl App {
         self.doc.history.reset(&self.doc.scene);
         self.ui_state.sky_selected = false;
         self.file.path = None;
+        self.file.opened_from = None;
         self.mark_saved();
         self.ui_state.status = "New document".into();
     }
 
     pub(crate) fn open(&mut self, path: &Path) {
+        if br3::is_scene(path) {
+            return self.open_bryce_scene(path);
+        }
         let loaded = match project::load(path, &mut self.library.cache) {
             Ok(l) => l,
             Err(e) => {
@@ -454,10 +511,42 @@ impl App {
             .unwrap_or_default();
         self.ui_state.sky_selected = false;
         self.file.path = Some(path.to_path_buf());
+        self.file.opened_from = None;
         self.file.remember(path);
         self.mark_saved();
         self.file.missing = loaded.missing;
         self.ui_state.status = format!("Opened {}", self.file.display_name());
+    }
+
+    /// Opens a Bryce scene as a new, unsaved document (saving makes a project of it).
+    fn open_bryce_scene(&mut self, path: &Path) {
+        let mut opened = match br3::read_file(path) {
+            Ok(o) => o,
+            Err(e) => {
+                self.file.recent.retain(|p| p != path);
+                self.file.error = Some(format!(
+                    "Couldn't open \"{}\":\n{}",
+                    path.display(),
+                    e.chain()
+                ));
+                return;
+            }
+        };
+        opened.link_terrains(&self.library.cache.source_for(path));
+        self.doc.scene = opened.scene;
+        self.doc.history.reset(&self.doc.scene);
+        self.doc.camera = opened.camera.unwrap_or_default();
+        self.ui_state.sky_selected = false;
+        self.file.path = None;
+        self.file.opened_from = Some(path.to_path_buf());
+        self.file.remember(path);
+        self.mark_saved();
+        self.file.missing.clear();
+        self.ui_state.status = format!(
+            "Opened {}{}",
+            self.file.display_name(),
+            skipped_note(&opened.skipped)
+        );
     }
 
     // ------------------------------------------------------------ per frame
@@ -771,6 +860,39 @@ fn crop_thumbnail(img: &egui::ColorImage, rect: egui::Rect, ppp: f32) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skipped_objects_are_counted_by_kind() {
+        let s = |w: &'static str| ("x".to_string(), w);
+        assert_eq!(skipped_note(&[]), "");
+        assert_eq!(
+            skipped_note(&[
+                s("terrains in scenes aren't read yet"),
+                s("terrains in scenes aren't read yet"),
+                s("lights aren't supported yet"),
+                s("meshes in scenes aren't read yet"),
+                s("meshes in scenes aren't read yet"),
+            ]),
+            "; not shown yet: 2 terrains, 1 light, 2 meshes"
+        );
+    }
+
+    #[test]
+    fn documents_opened_from_bryce_scenes_are_named_after_them() {
+        let mut f = FileState::default();
+        assert_eq!(
+            (f.display_name(), f.save_name()),
+            ("Untitled".into(), "Untitled.vybe".into())
+        );
+        f.opened_from = Some("scenes/Lava lake.br3".into());
+        assert_eq!(f.display_name(), "Lava lake.br3");
+        assert_eq!(f.save_name(), "Lava lake.vybe");
+        f.path = Some("p/Mine.vybe".into());
+        assert_eq!(
+            (f.display_name(), f.save_name()),
+            ("Mine.vybe".into(), "Mine.vybe".into())
+        );
+    }
 
     #[test]
     fn extension_and_paths() {

@@ -178,14 +178,17 @@ impl App {
         app.doc.history.reset(&app.doc.scene);
         app.mark_saved();
         for f in library::startup_files() {
-            if is_project(&f) {
+            if is_document(&f) {
                 app.open(&f);
             } else {
                 app.add_file(&f);
             }
         }
-        // Frame imported files; an opened project keeps its saved camera.
-        if !app.doc.scene.objects.is_empty() && app.file.path.is_none() {
+        // Frame imported files; an opened project or Bryce scene keeps its camera.
+        if !app.doc.scene.objects.is_empty()
+            && app.file.path.is_none()
+            && app.file.opened_from.is_none()
+        {
             app.doc.scene.selected = None;
             app.frame_selected();
         }
@@ -459,7 +462,7 @@ impl eframe::App for App {
         }
         for f in ctx.input(|i| i.raw.dropped_files.clone()) {
             let p = f.path().to_path_buf();
-            if is_project(&p) {
+            if is_document(&p) {
                 self.command(document::Command::Intent(document::Intent::Open(Some(p))));
             } else {
                 self.add_file(&p);
@@ -572,9 +575,12 @@ fn place_beside(scene: &Scene, mut o: Object, at: Vec3) -> Vec3 {
     o.position
 }
 
-fn is_project(p: &Path) -> bool {
-    p.extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case(vybe_core::project::EXTENSION))
+/// A file that opens as a document (a project or a Bryce scene) rather than being added as a
+/// layer.
+fn is_document(p: &Path) -> bool {
+    vybe_core::br3::is_scene(p)
+        || p.extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case(vybe_core::project::EXTENSION))
 }
 
 #[cfg(test)]
@@ -593,6 +599,14 @@ mod tests {
         // Not in the library (it was removed): the name if it has one, else the library.
         assert_eq!(label(None, &r("Dusk")), "Dusk");
         assert_eq!(label(None, &r("Untitled Preset")), "Sky 10");
+    }
+
+    #[test]
+    fn projects_and_bryce_scenes_open_as_documents() {
+        assert!(is_document(Path::new("a/b.vybe")));
+        assert!(is_document(Path::new("a/Lava lake.BR3")));
+        assert!(!is_document(Path::new("a/model.obj")));
+        assert!(!is_document(Path::new("a/noext")));
     }
 
     #[test]

@@ -16,6 +16,38 @@ centred on zero. Grid x and z run from −n/2 to n/2 in whole steps. The lookups
 out-of-range indices to the edge (@0x555680 builds a vertex position this way, @0x555700
 returns a clamped height).
 
+## Storage
+In scene (`.br3`) and object library (`.obp`) files, a `C3dHeightField` payload is the 0x280-byte
+shape block (docs/formats/scene.md) followed by the grid block. Decoded from every terrain on the
+CD (127 grids in 22 files, both byte orders):
+
+| Off | Type | Field |
+|---|---|---|
+| 0x280 | u32 | version (1) |
+| 0x284 | u32 | 0 |
+| 0x288 | 6 × f64 | box in grid units: x, height, z minimum, then maximum (±(n/2 + 0.01), ±32767.51; ±65535.01 in height for a lattice) |
+| 0x2d0 | 2 × f64 | clipping bracket, lower and upper, as fractions of the full height (−0.0001 and 1.0001 when nothing is clipped) |
+| 0x2e0 | u32 | n, samples per side (64, 128, 256, 512 or 1024 on the CD) |
+| 0x2e4 | u32 | 1 for a symmetrical lattice (only in object libraries), else 0 |
+| 0x2e8 | u32 | packing: 0 = raw, or the tag 0x726c655f (bytes `_elr`) = run-length encoded |
+| 0x2ec | u32 | packed byte length (when packed) |
+| 0x384 | – | the grid, row by row |
+
+- **Raw:** n² unsigned 16-bit heights in the payload's byte order (payload size 0x384 + 2n²).
+- **Run-length encoded:** pairs of big-endian u16 (count, height), *big-endian even in
+  little-endian payloads*. The counts add up to exactly n² in every CD grid and the pairs fill
+  the packed length exactly. Terrains drawn on a black background (towels, lattice shapes)
+  pack small: a 256² grid in 1684 bytes.
+
+The origin matrix of a terrain scales grid units to a unit box: x and z by 1/n, height by
+1/65535 (1/256 and 1.5259e−5 for a 256² grid), so the object's placement then sizes it like
+any other shape. Evidence: Terrain1's terrain, placed this way, matches Bryce's render of the
+scene ridge for ridge.
+
+**Clipping:** samples whose height (as a fraction of 65535) falls outside the bracket are cut
+out of the render (the user guide's Clipping Bracket). vybe3d drops each triangle with a
+clipped corner. A tutorial towel (bracket 0.0117–1.0) keeps only its raised shape.
+
 ## Surface: two flat triangles per cell
 The ray–terrain test for one cell (@0x5dc8c0) intersects two planar triangles. With the cell
 spanning x₀..x₀+1 and z₀..z₀+1 (the constant −1.0 @0x62c7d8 is subtracted from x₀):
@@ -77,8 +109,8 @@ Two surfaces, chosen by `TerrainSurface` in `crates/vybe-core/src/import.rs`:
   sharp peaks.
 
 ## Open questions
-- **Storage.** In `.obp` libraries the grid is 256² or 512² 16-bit samples after a 900-byte
-  header, with an `rle_` marker, so it can be compressed. Not decoded yet.
+- **Lattices.** Decoded (flag at 0x2e4) and drawn as the surface mirrored below its base; not
+  checked against a Bryce render yet (none of the CD scenes has one).
 - **Orientation.** Grid rows run bottom-up through the picture, but how grid x and z map onto
   the world (and so which way the fixed diagonal runs relative to the picture) is not traced
   yet. vybe3d keeps the picture's top row at the back.

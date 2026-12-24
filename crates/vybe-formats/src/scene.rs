@@ -1,0 +1,982 @@
+//! Scene documents (`.br3`): the object tree, objects and their placement, cameras, plus the
+//! sky, sun, materials and textures they use. Layout: `docs/formats/scene.md`.
+
+use std::collections::HashMap;
+
+use vybe_ccmf::{CcmfFile, Resource};
+
+use crate::Result;
+use crate::material::Material;
+use crate::reader::{Error, OBJECT_HEADER, Payload};
+use crate::sky::{Sky, SunLight};
+use crate::texture::Texture;
+
+/// An affine transform as Bryce stores it: the x, y and z axes, then the translation. A point
+/// `p` maps to `p.x·m[0] + p.y·m[1] + p.z·m[2] + m[3]`.
+pub type Matrix = [[f64; 3]; 4];
+
+/// The identity transform.
+pub const IDENTITY: Matrix = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0; 3]];
+
+/// `a`, then `b`.
+pub fn compose(a: &Matrix, b: &Matrix) -> Matrix {
+    let mut out = [[0.0; 3]; 4];
+    for (i, row) in a.iter().enumerate() {
+        let v = transform_vector(b, *row);
+        out[i] = if i == 3 {
+            [v[0] + b[3][0], v[1] + b[3][1], v[2] + b[3][2]]
+        } else {
+            v
+        };
+    }
+    out
+}
+
+/// Where `m` takes the point `p`.
+pub fn transform_point(m: &Matrix, p: [f64; 3]) -> [f64; 3] {
+    let v = transform_vector(m, p);
+    [v[0] + m[3][0], v[1] + m[3][1], v[2] + m[3][2]]
+}
+
+/// Where `m` takes the direction `v` (no translation).
+pub fn transform_vector(m: &Matrix, v: [f64; 3]) -> [f64; 3] {
+    std::array::from_fn(|k| v[0] * m[0][k] + v[1] * m[1][k] + v[2] * m[2][k])
+}
+
+/// What kind of object a document object is, from its class.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Kind {
+    Cube,
+    Sphere,
+    /// An infinite plane (ground, water or cloud).
+    Plane,
+    /// An infinite slab.
+    Slab,
+    Terrain,
+    Cone,
+    Torus,
+    /// An imported triangle mesh.
+    Mesh,
+    Pyramid,
+    Cylinder,
+    /// A flat disc (`C3dCircle`).
+    Disc,
+    Square,
+    Group,
+    /// A camera placed in the object tree (linked to an object).
+    Camera,
+    /// A motion path for animation (not rendered).
+    Path,
+    /// A light other than the sun, by its class name (`C3dSphereLight`, …).
+    Light(String),
+    /// Any other class, by name.
+    Other(String),
+}
+
+impl Kind {
+    fn from_class(class: &str) -> Self {
+        match class {
+            "C3dCube" => Kind::Cube,
+            "C3dSphere" => Kind::Sphere,
+            "C3dPlane" => Kind::Plane,
+            "C3dSlab" => Kind::Slab,
+            "C3dHeightField" => Kind::Terrain,
+            "C3dCone" => Kind::Cone,
+            "C3dTorusType" => Kind::Torus,
+            "C3dTriMeshType2" => Kind::Mesh,
+            "C3dPyramid" => Kind::Pyramid,
+            "C3dCylinder" => Kind::Cylinder,
+            "C3dCircle" => Kind::Disc,
+            "C3dSquare" => Kind::Square,
+            "C3dGroupType" => Kind::Group,
+            "C3dBaseCamera" => Kind::Camera,
+            "C3dPath" => Kind::Path,
+            c if c.ends_with("Light") || c.ends_with("LightType") => Kind::Light(c.to_owned()),
+            c => Kind::Other(c.to_owned()),
+        }
+    }
+}
+
+/// One object in the scene: a shape, group, light or camera body.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Object {
+    pub id: u32,
+    pub name: String,
+    pub kind: Kind,
+    /// Flags at 0x10c (0x800 = on a path, 0x20000000 = the rendering camera).
+    pub flags: u32,
+    /// Flags at 0x110 (0x10000000 inside a group).
+    pub flags2: u32,
+    /// Resource id of the object's `C3dBaseMaterial`, if it has one.
+    pub material: Option<u32>,
+    /// Translation by the object's origin point (terrains also scale their grid here).
+    pub origin: Matrix,
+    /// Position, rotation, scale and shear at the document's current time, relative to the
+    /// parent group.
+    pub placement: Matrix,
+    /// Wireframe colour, 0x00RRGGBB.
+    pub wire_color: u32,
+    /// Resource ids of the object's animation tracks, by channel (0 = none).
+    pub tracks: [u32; 7],
+    /// A torus's tube and ring radii, in its own space (outer radius = their sum, 2 unless
+    /// the torus was reshaped in its editor).
+    pub torus: Option<[f64; 2]>,
+    /// A terrain's (or lattice's) height grid.
+    pub terrain: Option<HeightField>,
+    /// A light's settings.
+    pub light: Option<LightBlock>,
+    /// A group's members, or the objects linked to this one: both are placed relative to it.
+    pub children: Vec<Object>,
+}
+
+/// The light block every light class writes after the shape block (docs/formats/scene.md).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LightBlock {
+    /// `Light_C`.
+    pub color: crate::Rgb,
+    /// `Light_Int`: the light's strength before distance falloff.
+    pub intensity: f64,
+    /// `ConL_eFallOff` of a spotlight: how its light fades towards the cone's edge (0 = not at
+    /// all, 1 = linearly, else as that power).
+    pub cone_falloff: Option<f64>,
+}
+
+/// A terrain's height grid (docs/formats/terrain.md).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeightField {
+    /// Samples per side.
+    pub size: usize,
+    /// `size` × `size` heights, row by row: 0 is the lowest, 65535 the highest.
+    pub heights: Vec<u16>,
+    /// The clipping bracket, as fractions of the full height: samples outside it aren't
+    /// rendered. (−0.0001, 1.0001) when nothing is clipped.
+    pub clip: [f64; 2],
+    /// A symmetrical lattice (mirrored below its base) rather than a terrain.
+    pub lattice: bool,
+}
+
+impl HeightField {
+    /// The largest grid accepted (the Terrain Editor's largest is 1024).
+    pub const MAX_SIZE: usize = 4096;
+
+    /// Height as a fraction of the full range, 0..1.
+    pub fn height(&self, x: usize, z: usize) -> f32 {
+        f32::from(self.heights[z * self.size + x]) / f32::from(u16::MAX)
+    }
+
+    /// Whether a sample's height (0..1) is inside the clipping bracket.
+    pub fn kept(&self, h: f32) -> bool {
+        let h = f64::from(h);
+        h >= self.clip[0] && h <= self.clip[1]
+    }
+}
+
+impl Object {
+    /// The object's own space to its parent's: origin, then placement.
+    pub fn local(&self) -> Matrix {
+        compose(&self.origin, &self.placement)
+    }
+}
+
+/// A camera: its body places it (it looks along its own +z axis), plus the lens settings.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Camera {
+    pub body: Object,
+    /// Field of view, radians.
+    pub fov: f64,
+    /// Orientation angles, radians (`Cam_eCraOrient`).
+    pub orientation: [f64; 3],
+    pub bank: f64,
+    pub pan: [f64; 2],
+    pub zoom: [f64; 2],
+}
+
+impl Camera {
+    /// Bryce marks the camera it renders through with this flag.
+    pub const CURRENT: u32 = 0x2000_0000;
+    /// Set on the camera object, the orthographic views and saved views, clear on the
+    /// Director's view.
+    pub const NOT_DIRECTOR: u32 = 0x40;
+    /// The name Bryce gives the Director's view (saved views taken from it share it).
+    pub const DIRECTOR: &str = "director";
+
+    /// The camera's space to the world.
+    pub fn matrix(&self) -> Matrix {
+        self.body.local()
+    }
+    /// Eye position in the world.
+    pub fn eye(&self) -> [f64; 3] {
+        transform_point(&self.matrix(), [0.0; 3])
+    }
+    /// The direction the camera looks (its +z axis), not normalised.
+    pub fn forward(&self) -> [f64; 3] {
+        transform_vector(&self.matrix(), [0.0, 0.0, 1.0])
+    }
+    /// The camera's up direction (its +y axis), not normalised.
+    pub fn up(&self) -> [f64; 3] {
+        transform_vector(&self.matrix(), [0.0, 1.0, 0.0])
+    }
+}
+
+/// A decoded scene.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Scene {
+    /// The top-level objects, groups holding their members.
+    pub objects: Vec<Object>,
+    pub cameras: Vec<Camera>,
+    pub sky: Option<Sky>,
+    pub sun: Option<SunLight>,
+    /// Every material in the file, by resource id.
+    pub materials: Vec<(u32, Material)>,
+    /// Every procedural texture in the file, by resource id.
+    pub textures: Vec<(u32, Texture)>,
+}
+
+impl Scene {
+    /// The camera Bryce renders through: the camera object when it's flagged current, else
+    /// the Director's view (the first `director` without [`Camera::NOT_DIRECTOR`]), else the
+    /// first named `perspective`, else the first listed.
+    pub fn camera(&self) -> Option<&Camera> {
+        let all = || self.cameras.iter();
+        all()
+            .find(|c| c.body.flags & Camera::CURRENT != 0)
+            .or_else(|| {
+                all().find(|c| {
+                    c.body.name == Camera::DIRECTOR && c.body.flags & Camera::NOT_DIRECTOR == 0
+                })
+            })
+            .or_else(|| all().find(|c| c.body.name == "perspective"))
+            .or_else(|| self.cameras.first())
+    }
+    pub fn material(&self, id: u32) -> Option<&Material> {
+        self.materials
+            .iter()
+            .find(|(i, _)| *i == id)
+            .map(|(_, m)| m)
+    }
+    pub fn texture(&self, id: u32) -> Option<&Texture> {
+        self.textures.iter().find(|(i, _)| *i == id).map(|(_, t)| t)
+    }
+    /// Every object (group members included) with its object-to-world transform.
+    pub fn flatten(&self) -> Vec<(&Object, Matrix)> {
+        fn walk<'a>(objs: &'a [Object], parent: &Matrix, out: &mut Vec<(&'a Object, Matrix)>) {
+            for o in objs {
+                let m = compose(&o.local(), parent);
+                out.push((o, m));
+                walk(&o.children, &m, out);
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.objects, &IDENTITY, &mut out);
+        out
+    }
+}
+
+/// End of the object block (the last field is the u32 at 0x200).
+const OBJECT_LEN: usize = 0x204;
+const ORIGIN_MATRIX: usize = 0x11c;
+const PLACEMENT_MATRIX: usize = 0x17c;
+const TRACKS: usize = 0x1e4;
+/// The camera block follows the object block (0x108 + 0x178).
+const CAMERA_BLOCK: usize = 0x280;
+/// The height-field block that follows the shape block (docs/formats/terrain.md).
+const HEIGHT_BLOCK: usize = 0x280;
+const HEIGHT_CLIP: usize = 0x2d0;
+const HEIGHT_SIZE: usize = 0x2e0;
+const HEIGHT_KIND: usize = 0x2e4;
+const HEIGHT_PACKING: usize = 0x2e8;
+const HEIGHT_PACKED_LEN: usize = 0x2ec;
+const HEIGHT_DATA: usize = 0x384;
+/// The packing tag of run-length encoded grids (bytes `_elr` in the file).
+const RLE: u32 = 0x726c_655f;
+
+/// The light block that follows the shape block: version, colour (f32 × 3), intensity (f64),
+/// …, 0xc0 bytes in all; a cone light's own block (version, falloff f64) follows it.
+const LIGHT_BLOCK: usize = 0x280;
+const LIGHT_LEN: usize = 0x340;
+const CONE_LIGHT_LEN: usize = 0x34c;
+
+/// The torus block that follows the shape block: version, then tube and ring radii (f64).
+const TORUS_BLOCK: usize = 0x280;
+const TORUS_LEN: usize = 0x294;
+const CAMERA_LEN: usize = 0x328;
+/// Material class code `base` (C3dBaseMaterial), as read from the file.
+const BASE_MATERIAL: u32 = u32::from_be_bytes(*b"base");
+/// Groups nest; deeper than this means the file loops.
+const MAX_DEPTH: usize = 64;
+
+fn matrix(p: &Payload, o: usize) -> Matrix {
+    std::array::from_fn(|r| p.vec3d(o + r * 24))
+}
+
+/// Decodes an object payload of class `class`.
+pub fn decode_object(class: &str, id: u32, data: &[u8]) -> Result<Object> {
+    let p = Payload::new("object", data, OBJECT_LEN)?;
+    p.expect_version(OBJECT_HEADER, &[1])?;
+    let material_class = p.u32(0x114);
+    let material = (material_class == BASE_MATERIAL && p.u32(0x118) != 0).then(|| p.u32(0x118));
+    let kind = Kind::from_class(class);
+    let torus = if kind == Kind::Torus {
+        let t = Payload::new("C3dTorusType", data, TORUS_LEN)?;
+        t.expect_version(TORUS_BLOCK, &[1])?;
+        let radii = [t.f64(TORUS_BLOCK + 4), t.f64(TORUS_BLOCK + 12)];
+        if !radii.iter().all(|r| r.is_finite() && *r >= 0.0) {
+            return Err(Error::Scene(format!("torus radii {radii:?}")));
+        }
+        Some(radii)
+    } else {
+        None
+    };
+    let terrain = if kind == Kind::Terrain {
+        Some(decode_height_field(data)?)
+    } else {
+        None
+    };
+    let light = match &kind {
+        Kind::Light(class) => Some(decode_light(class == "C3dConeLight", data)?),
+        _ => None,
+    };
+    Ok(Object {
+        id,
+        name: p.object_name(),
+        kind,
+        flags: p.u32(0x10c),
+        flags2: p.u32(0x110),
+        material,
+        origin: matrix(&p, ORIGIN_MATRIX),
+        placement: matrix(&p, PLACEMENT_MATRIX),
+        wire_color: p.u32(0x1e0),
+        tracks: std::array::from_fn(|i| p.u32(TRACKS + 4 * i)),
+        torus,
+        terrain,
+        light,
+        children: Vec::new(),
+    })
+}
+
+/// Decodes a light's settings (sphere, cone and square lights share the first block).
+fn decode_light(cone: bool, data: &[u8]) -> Result<LightBlock> {
+    let p = Payload::new("light", data, if cone { CONE_LIGHT_LEN } else { LIGHT_LEN })?;
+    p.expect_version(LIGHT_BLOCK, &[1])?;
+    let cone_falloff = if cone {
+        p.expect_version(LIGHT_LEN, &[1])?;
+        Some(p.f64(LIGHT_LEN + 4))
+    } else {
+        None
+    };
+    let light = LightBlock {
+        color: p.rgb(LIGHT_BLOCK + 4),
+        intensity: p.f64(LIGHT_BLOCK + 0x10),
+        cone_falloff,
+    };
+    let finite = light.color.0.iter().all(|c| c.is_finite())
+        && light.intensity.is_finite()
+        && light.cone_falloff.is_none_or(f64::is_finite);
+    if !finite {
+        return Err(Error::Scene(format!("light settings {light:?}")));
+    }
+    Ok(light)
+}
+
+/// Decodes a `C3dHeightField`'s grid: raw 16-bit samples in the payload's byte order, or
+/// run-length encoded as big-endian (count, height) pairs.
+fn decode_height_field(data: &[u8]) -> Result<HeightField> {
+    let bad = |what: String| Error::Scene(format!("terrain: {what}"));
+    let p = Payload::new("C3dHeightField", data, HEIGHT_DATA)?;
+    p.expect_version(HEIGHT_BLOCK, &[1])?;
+    let size = p.u32(HEIGHT_SIZE) as usize;
+    if !(2..=HeightField::MAX_SIZE).contains(&size) {
+        return Err(bad(format!("grid size {size}")));
+    }
+    let count = size * size;
+    let body = &data[HEIGHT_DATA..];
+    let heights = match p.u32(HEIGHT_PACKING) {
+        0 => {
+            let raw = body
+                .get(..count * 2)
+                .ok_or_else(|| bad(format!("{} bytes for a {size}² grid", body.len())))?;
+            raw.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&b| {
+                    if p.big_endian() {
+                        u16::from_be_bytes(b)
+                    } else {
+                        u16::from_le_bytes(b)
+                    }
+                })
+                .collect()
+        }
+        RLE => {
+            let len = p.u32(HEIGHT_PACKED_LEN) as usize;
+            let packed = body
+                .get(..len)
+                .ok_or_else(|| bad(format!("packed length {len} past the end")))?;
+            let mut heights = Vec::with_capacity(count);
+            for &[c0, c1, h0, h1] in packed.as_chunks::<4>().0 {
+                let run = usize::from(u16::from_be_bytes([c0, c1]));
+                let h = u16::from_be_bytes([h0, h1]);
+                if heights.len() + run > count {
+                    return Err(bad("runs overflow the grid".into()));
+                }
+                heights.resize(heights.len() + run, h);
+            }
+            if heights.len() != count {
+                return Err(bad(format!(
+                    "runs fill {} of {count} samples",
+                    heights.len()
+                )));
+            }
+            heights
+        }
+        other => return Err(bad(format!("unknown packing {other:#x}"))),
+    };
+    let clip = [p.f64(HEIGHT_CLIP), p.f64(HEIGHT_CLIP + 8)];
+    if !clip.iter().all(|c| c.is_finite()) {
+        return Err(bad(format!("clipping bracket {clip:?}")));
+    }
+    Ok(HeightField {
+        size,
+        heights,
+        clip,
+        lattice: p.u32(HEIGHT_KIND) == 1,
+    })
+}
+
+/// Decodes a `C3dBaseCamera` payload.
+pub fn decode_camera(id: u32, data: &[u8]) -> Result<Camera> {
+    let body = decode_object("C3dBaseCamera", id, data)?;
+    let p = Payload::new("C3dBaseCamera", data, CAMERA_LEN)?;
+    p.expect_version(CAMERA_BLOCK, &[1])?;
+    Ok(Camera {
+        body,
+        orientation: p.vec3d(0x284),
+        bank: p.f64(0x2cc),
+        fov: p.f64(0x2d4),
+        pan: [p.f64(0x2ec), p.f64(0x2f4)],
+        zoom: [p.f64(0x2fc), p.f64(0x304)],
+    })
+}
+
+/// One entry of an object list: category code, class code, resource id, members list id.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Entry {
+    category: u32,
+    id: u32,
+    members: u32,
+}
+
+/// Category code of cameras in object lists (`camr`).
+const CAMERA_CATEGORY: u32 = u32::from_be_bytes(*b"camr");
+
+fn decode_list(data: &[u8]) -> Result<Vec<Entry>> {
+    let p = Payload::new("C3dObjList", data, 12)?;
+    let count = p.u32(8) as usize;
+    let need = count
+        .checked_mul(16)
+        .and_then(|n| n.checked_add(12))
+        .ok_or_else(|| Error::Scene(format!("object list count {count} is impossible")))?;
+    let p = Payload::new("C3dObjList", data, need)?;
+    Ok((0..count)
+        .map(|i| {
+            let o = 12 + 16 * i;
+            Entry {
+                category: p.u32(o),
+                id: p.u32(o + 8),
+                members: p.u32(o + 12),
+            }
+        })
+        .collect())
+}
+
+/// Reads a scene document.
+pub fn read(file: &CcmfFile) -> Result<Scene> {
+    let resources = file.resources()?;
+    // Object payloads by id; ids are unique across the document's objects.
+    let mut by_id: HashMap<u32, &Resource> = HashMap::new();
+    let mut lists: HashMap<u32, &Resource> = HashMap::new();
+    let mut root = None;
+    for r in &resources {
+        match r.type_name.as_str() {
+            "C3dRootObjList" => root = Some(r),
+            "C3dObjList" => {
+                lists.insert(r.id, r);
+            }
+            t if t.starts_with("C3d") => {
+                by_id.entry(r.id).or_insert(r);
+            }
+            _ => {}
+        }
+    }
+    let root = root.ok_or_else(|| Error::Scene("no C3dRootObjList".into()))?;
+
+    let mut cameras = Vec::new();
+    let mut objects = Vec::new();
+    for e in decode_list(&file.resource_data(root)?)? {
+        if e.category == CAMERA_CATEGORY {
+            let r = by_id
+                .get(&e.id)
+                .ok_or_else(|| Error::Scene(format!("camera {:#x} is missing", e.id)))?;
+            cameras.push(decode_camera(e.id, &file.resource_data(r)?)?);
+        } else {
+            objects.push(read_object(file, &by_id, &lists, e, 0)?);
+        }
+    }
+
+    let first = |ty: &str| resources.iter().find(|r| r.type_name == ty);
+    let sky = first("C3dBaseSky")
+        .map(|r| Sky::decode(&file.resource_data(r)?))
+        .transpose()?;
+    let sun = first("C3dSunLight")
+        .map(|r| SunLight::decode(&file.resource_data(r)?))
+        .transpose()?;
+    let mut materials = Vec::new();
+    let mut textures = Vec::new();
+    for r in &resources {
+        match r.type_name.as_str() {
+            "C3dBaseMaterial" => materials.push((r.id, Material::decode(&file.resource_data(r)?)?)),
+            "C3dTexture" => textures.push((r.id, Texture::decode(&file.resource_data(r)?)?)),
+            _ => {}
+        }
+    }
+    Ok(Scene {
+        objects,
+        cameras,
+        sky,
+        sun,
+        materials,
+        textures,
+    })
+}
+
+fn read_object(
+    file: &CcmfFile,
+    by_id: &HashMap<u32, &Resource>,
+    lists: &HashMap<u32, &Resource>,
+    e: Entry,
+    depth: usize,
+) -> Result<Object> {
+    if depth > MAX_DEPTH {
+        return Err(Error::Scene("groups nest too deep (a loop?)".into()));
+    }
+    let r = by_id
+        .get(&e.id)
+        .ok_or_else(|| Error::Scene(format!("object {:#x} is missing", e.id)))?;
+    let mut o = decode_object(&r.type_name, e.id, &file.resource_data(r)?)?;
+    if e.members != 0 {
+        let list = lists
+            .get(&e.members)
+            .ok_or_else(|| Error::Scene(format!("group list {:#x} is missing", e.members)))?;
+        for m in decode_list(&file.resource_data(list)?)? {
+            o.children
+                .push(read_object(file, by_id, lists, m, depth + 1)?);
+        }
+    }
+    Ok(o)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn approx(a: [f64; 3], b: [f64; 3]) -> bool {
+        a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-9)
+    }
+
+    /// An object payload in the given byte order.
+    fn object(big: bool, name: &str, origin: Matrix, placement: Matrix, flags: u32) -> Vec<u8> {
+        let mut b = vec![0u8; 0x280];
+        let put32 = |b: &mut Vec<u8>, o: usize, v: u32| {
+            b[o..o + 4].copy_from_slice(&if big {
+                v.to_be_bytes()
+            } else {
+                v.to_le_bytes()
+            })
+        };
+        let put64 = |b: &mut Vec<u8>, o: usize, v: f64| {
+            b[o..o + 8].copy_from_slice(&if big {
+                v.to_be_bytes()
+            } else {
+                v.to_le_bytes()
+            })
+        };
+        if !big {
+            put32(&mut b, 0, 1);
+        }
+        b[8..8 + name.len()].copy_from_slice(name.as_bytes());
+        put32(&mut b, 0x108, 1);
+        put32(&mut b, 0x10c, flags);
+        put32(&mut b, 0x114, BASE_MATERIAL);
+        put32(&mut b, 0x118, 0x42);
+        for (base, m) in [(ORIGIN_MATRIX, origin), (PLACEMENT_MATRIX, placement)] {
+            for (r, row) in m.iter().enumerate() {
+                for (c, v) in row.iter().enumerate() {
+                    put64(&mut b, base + r * 24 + c * 8, *v);
+                }
+            }
+        }
+        put32(&mut b, 0x1e0, 0x555555);
+        put32(&mut b, TRACKS + 8, 0x77);
+        b
+    }
+
+    fn translate(t: [f64; 3]) -> Matrix {
+        let mut m = IDENTITY;
+        m[3] = t;
+        m
+    }
+
+    #[test]
+    fn matrices_compose_in_order() {
+        // Scale by 2, then move by (1, 0, 0): the point (1, 0, 0) lands at (3, 0, 0).
+        let mut scale = IDENTITY;
+        for (i, row) in scale.iter_mut().take(3).enumerate() {
+            row[i] = 2.0;
+        }
+        let m = compose(&scale, &translate([1.0, 0.0, 0.0]));
+        assert!(approx(
+            transform_point(&m, [1.0, 0.0, 0.0]),
+            [3.0, 0.0, 0.0]
+        ));
+        // The other way round: (1, 0, 0) → (2, 0, 0) → (4, 0, 0).
+        let m = compose(&translate([1.0, 0.0, 0.0]), &scale);
+        assert!(approx(
+            transform_point(&m, [1.0, 0.0, 0.0]),
+            [4.0, 0.0, 0.0]
+        ));
+        assert!(approx(
+            transform_vector(&m, [0.0, 1.0, 0.0]),
+            [0.0, 2.0, 0.0]
+        ));
+    }
+
+    #[test]
+    fn objects_decode_in_both_byte_orders() {
+        for big in [false, true] {
+            let data = object(
+                big,
+                "Sphere 1",
+                translate([0.0, 3.0, -1.0]),
+                translate([0.0, 1.0, 0.0]),
+                0x40,
+            );
+            let o = decode_object("C3dSphere", 7, &data).unwrap();
+            assert_eq!(o.name, "Sphere 1");
+            assert_eq!(o.kind, Kind::Sphere);
+            assert_eq!(
+                (o.flags, o.material, o.wire_color),
+                (0x40, Some(0x42), 0x555555)
+            );
+            assert_eq!(o.tracks[2], 0x77, "position track");
+            // Origin first, then placement.
+            assert!(approx(
+                transform_point(&o.local(), [0.0; 3]),
+                [0.0, 4.0, -1.0]
+            ));
+        }
+    }
+
+    #[test]
+    fn classes_map_to_kinds() {
+        assert_eq!(Kind::from_class("C3dCircle"), Kind::Disc);
+        assert_eq!(Kind::from_class("C3dBaseCamera"), Kind::Camera);
+        assert_eq!(Kind::from_class("C3dPath"), Kind::Path);
+        assert_eq!(Kind::from_class("C3dHeightField"), Kind::Terrain);
+        assert_eq!(
+            Kind::from_class("C3dConeLight"),
+            Kind::Light("C3dConeLight".into())
+        );
+        assert_eq!(
+            Kind::from_class("C3dPyrLightType"),
+            Kind::Light("C3dPyrLightType".into())
+        );
+        assert_eq!(
+            Kind::from_class("C3dSomething"),
+            Kind::Other("C3dSomething".into())
+        );
+    }
+
+    #[test]
+    fn cameras_look_along_their_z_axis_from_their_origin() {
+        // Turned 45° about y and set back by its origin, like the random spheres camera.
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        let placement = [[s, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, s], [0.0; 3]];
+        let mut data = object(
+            true,
+            "perspective",
+            translate([0.0, 3.0, -14.142]),
+            placement,
+            Camera::CURRENT,
+        );
+        data.resize(CAMERA_LEN, 0);
+        data[CAMERA_BLOCK..CAMERA_BLOCK + 4].copy_from_slice(&1u32.to_be_bytes());
+        data[0x2d4..0x2dc].copy_from_slice(&1.047f64.to_be_bytes());
+        let c = decode_camera(1, &data).unwrap();
+        assert_eq!(c.fov, 1.047);
+        let e = c.eye();
+        assert!(
+            (e[0] - 10.0).abs() < 1e-3 && (e[1] - 3.0).abs() < 1e-9 && (e[2] + 10.0).abs() < 1e-3
+        );
+        assert!(approx(c.forward(), [-s, 0.0, s]));
+        assert!(approx(c.up(), [0.0, 1.0, 0.0]));
+    }
+
+    #[test]
+    fn the_rendering_camera_is_the_flagged_one_else_the_director() {
+        let cam = |name: &str, flags: u32| {
+            let mut data = object(false, name, IDENTITY, IDENTITY, flags);
+            data.resize(CAMERA_LEN, 0);
+            data[CAMERA_BLOCK..CAMERA_BLOCK + 4].copy_from_slice(&1u32.to_le_bytes());
+            decode_camera(1, &data).unwrap()
+        };
+        let mut s = Scene {
+            objects: Vec::new(),
+            cameras: vec![
+                cam("perspective", 0x801_0040),
+                cam("top", 0x800_0064),
+                // A saved view taken from the Director comes before it here.
+                cam("director", 0x802_2064),
+                cam("director", 0x802_2024),
+                cam("dot0", 0x800_0060),
+            ],
+            sky: None,
+            sun: None,
+            materials: Vec::new(),
+            textures: Vec::new(),
+        };
+        let pick = |s: &Scene| {
+            s.cameras
+                .iter()
+                .position(|c| std::ptr::eq(c, s.camera().unwrap()))
+        };
+        assert_eq!(pick(&s), Some(3), "the Director");
+        s.cameras[0].body.flags |= Camera::CURRENT;
+        assert_eq!(pick(&s), Some(0), "the camera object, flagged current");
+        s.cameras[0].body.flags &= !Camera::CURRENT;
+        s.cameras.remove(3);
+        assert_eq!(pick(&s), Some(0), "no Director: the camera object");
+        s.cameras.clear();
+        assert!(s.camera().is_none());
+    }
+
+    #[test]
+    fn tori_carry_their_radii() {
+        for big in [false, true] {
+            let mut data = object(big, "Torus 1", IDENTITY, IDENTITY, 0);
+            data.resize(TORUS_LEN, 0);
+            let put = |d: &mut Vec<u8>, o: usize, b: &[u8]| d[o..o + b.len()].copy_from_slice(b);
+            let (one, tube, ring) = if big {
+                (
+                    1u32.to_be_bytes(),
+                    0.5f64.to_be_bytes(),
+                    1.5f64.to_be_bytes(),
+                )
+            } else {
+                (
+                    1u32.to_le_bytes(),
+                    0.5f64.to_le_bytes(),
+                    1.5f64.to_le_bytes(),
+                )
+            };
+            put(&mut data, TORUS_BLOCK, &one);
+            put(&mut data, TORUS_BLOCK + 4, &tube);
+            put(&mut data, TORUS_BLOCK + 12, &ring);
+            let o = decode_object("C3dTorusType", 1, &data).unwrap();
+            assert_eq!(o.torus, Some([0.5, 1.5]));
+            assert!(
+                decode_object("C3dTorusType", 1, &data[..0x290]).is_err(),
+                "truncated"
+            );
+            put(
+                &mut data,
+                TORUS_BLOCK + 4,
+                &if big {
+                    (-1f64).to_be_bytes()
+                } else {
+                    (-1f64).to_le_bytes()
+                },
+            );
+            assert!(
+                decode_object("C3dTorusType", 1, &data).is_err(),
+                "negative radius"
+            );
+        }
+        let sphere =
+            decode_object("C3dSphere", 1, &object(false, "s", IDENTITY, IDENTITY, 0)).unwrap();
+        assert_eq!(sphere.torus, None);
+    }
+
+    /// A height-field payload with the given grid block body.
+    fn height_field(big: bool, size: u32, packing: u32, body: &[u8]) -> Vec<u8> {
+        let mut data = object(big, "Terrain", IDENTITY, IDENTITY, 0);
+        data.resize(HEIGHT_DATA, 0);
+        let u32b = |v: u32| {
+            if big {
+                v.to_be_bytes()
+            } else {
+                v.to_le_bytes()
+            }
+        };
+        let f64b = |v: f64| {
+            if big {
+                v.to_be_bytes()
+            } else {
+                v.to_le_bytes()
+            }
+        };
+        data[HEIGHT_BLOCK..HEIGHT_BLOCK + 4].copy_from_slice(&u32b(1));
+        data[HEIGHT_CLIP..HEIGHT_CLIP + 8].copy_from_slice(&f64b(0.25));
+        data[HEIGHT_CLIP + 8..HEIGHT_CLIP + 16].copy_from_slice(&f64b(1.0001));
+        data[HEIGHT_SIZE..HEIGHT_SIZE + 4].copy_from_slice(&u32b(size));
+        data[HEIGHT_PACKING..HEIGHT_PACKING + 4].copy_from_slice(&u32b(packing));
+        data[HEIGHT_PACKED_LEN..HEIGHT_PACKED_LEN + 4].copy_from_slice(&u32b(body.len() as u32));
+        data.extend_from_slice(body);
+        data
+    }
+
+    #[test]
+    fn terrain_grids_decode_raw_and_packed() {
+        // Raw samples follow the payload's byte order.
+        for big in [false, true] {
+            let samples: Vec<u8> = [0u16, 100, 65535, 7]
+                .iter()
+                .flat_map(|v| {
+                    if big {
+                        v.to_be_bytes()
+                    } else {
+                        v.to_le_bytes()
+                    }
+                })
+                .collect();
+            let o = decode_object("C3dHeightField", 1, &height_field(big, 2, 0, &samples)).unwrap();
+            let t = o.terrain.unwrap();
+            assert_eq!(
+                (t.size, t.heights.as_slice()),
+                (2, [0, 100, 65535, 7].as_slice())
+            );
+            assert_eq!(t.clip, [0.25, 1.0001]);
+            assert!(!t.lattice);
+            assert_eq!(t.height(0, 1), 1.0);
+            assert!(
+                !t.kept(t.height(0, 0)) && t.kept(t.height(0, 1)),
+                "clipped below 0.25"
+            );
+        }
+        // Runs are big-endian (count, height) pairs even in a little-endian payload.
+        let runs = [0, 3, 0, 9, 0, 1, 1, 0];
+        let o = decode_object("C3dHeightField", 1, &height_field(false, 2, RLE, &runs)).unwrap();
+        assert_eq!(o.terrain.unwrap().heights, [9, 9, 9, 256]);
+    }
+
+    #[test]
+    fn bad_terrain_grids_are_errors() {
+        let err = |d: Vec<u8>| decode_object("C3dHeightField", 1, &d).is_err();
+        assert!(
+            err(height_field(false, 2, 0, &[0; 6])),
+            "raw grid cut short"
+        );
+        assert!(err(height_field(false, 1, 0, &[0; 2])), "grid too small");
+        assert!(err(height_field(false, 5000, 0, &[])), "grid too big");
+        assert!(
+            err(height_field(false, 2, RLE, &[0, 5, 0, 0])),
+            "runs overflow"
+        );
+        assert!(
+            err(height_field(false, 2, RLE, &[0, 3, 0, 0])),
+            "runs fall short"
+        );
+        assert!(
+            err(height_field(false, 2, 0x1234, &[0; 8])),
+            "unknown packing"
+        );
+        let mut long = height_field(false, 2, RLE, &[0, 4, 0, 0]);
+        long[HEIGHT_PACKED_LEN..HEIGHT_PACKED_LEN + 4].copy_from_slice(&100u32.to_le_bytes());
+        assert!(err(long), "packed length past the end");
+        assert!(
+            err(height_field(false, 2, 0, &[0; 8])[..HEIGHT_DATA - 1].to_vec()),
+            "header cut"
+        );
+    }
+
+    #[test]
+    fn lights_decode_with_their_colour_intensity_and_cone_falloff() {
+        for big in [false, true] {
+            let mut data = object(big, "Spotlight 1", IDENTITY, IDENTITY, 0x40);
+            data.resize(CONE_LIGHT_LEN, 0);
+            let put = |d: &mut Vec<u8>, o: usize, b: &[u8]| d[o..o + b.len()].copy_from_slice(b);
+            let w = |v: u32| {
+                if big {
+                    v.to_be_bytes()
+                } else {
+                    v.to_le_bytes()
+                }
+            };
+            let f = |v: f32| {
+                if big {
+                    v.to_be_bytes()
+                } else {
+                    v.to_le_bytes()
+                }
+            };
+            let d = |v: f64| {
+                if big {
+                    v.to_be_bytes()
+                } else {
+                    v.to_le_bytes()
+                }
+            };
+            put(&mut data, LIGHT_BLOCK, &w(1));
+            put(&mut data, LIGHT_BLOCK + 4, &f(1.0));
+            put(&mut data, LIGHT_BLOCK + 8, &f(0.5));
+            put(&mut data, LIGHT_BLOCK + 12, &f(0.25));
+            put(&mut data, LIGHT_BLOCK + 0x10, &d(20.0));
+            put(&mut data, LIGHT_LEN, &w(1));
+            put(&mut data, LIGHT_LEN + 4, &d(1.55));
+            let l = decode_object("C3dConeLight", 1, &data)
+                .unwrap()
+                .light
+                .unwrap();
+            assert_eq!(l.color, crate::Rgb([1.0, 0.5, 0.25]));
+            assert_eq!((l.intensity, l.cone_falloff), (20.0, Some(1.55)));
+            // A sphere light has no cone block.
+            let s = decode_object("C3dSphereLight", 1, &data[..LIGHT_LEN]).unwrap();
+            assert_eq!(s.light.unwrap().cone_falloff, None);
+            assert!(
+                decode_object("C3dConeLight", 1, &data[..LIGHT_LEN]).is_err(),
+                "cut short"
+            );
+            put(&mut data, LIGHT_BLOCK + 0x10, &d(f64::NAN));
+            assert!(
+                decode_object("C3dConeLight", 1, &data).is_err(),
+                "not a number"
+            );
+        }
+    }
+
+    #[test]
+    fn bad_payloads_are_errors() {
+        let data = object(false, "x", IDENTITY, IDENTITY, 0);
+        assert!(
+            decode_object("C3dCube", 1, &data[..0x200]).is_err(),
+            "truncated"
+        );
+        let mut v2 = data.clone();
+        v2[0x108..0x10c].copy_from_slice(&2u32.to_le_bytes());
+        assert!(decode_object("C3dCube", 1, &v2).is_err(), "unknown version");
+        // A camera needs its camera block.
+        assert!(decode_camera(1, &data).is_err());
+        // A list claiming more entries than it holds, or an absurd count.
+        let mut list = vec![1, 0, 0, 0, 1, 0, 0, 0];
+        list.extend(5u32.to_le_bytes());
+        assert!(decode_list(&list).is_err());
+        list[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_list(&list).is_err());
+    }
+
+    #[test]
+    fn materials_without_the_base_class_are_none() {
+        let mut data = object(false, "x", IDENTITY, IDENTITY, 0);
+        data[0x114..0x118].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(decode_object("C3dCube", 1, &data).unwrap().material, None);
+    }
+}

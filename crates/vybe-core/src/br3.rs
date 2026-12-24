@@ -1,0 +1,721 @@
+//! Opening Bryce scene documents (`.br3`, decoded by `vybe_formats::scene`) as vybe3d scenes.
+//!
+//! Shapes, infinite planes, materials (with the textures the scene carries), the sky, the sun and
+//! the rendering camera come across. Objects vybe3d can't show yet (terrains, meshes, slabs,
+//! lights) are listed in [`Opened::skipped`].
+
+use std::sync::Arc;
+
+use glam::{EulerRot, Mat3, Mat4, Vec3};
+use vybe_formats::scene::{self as bryce, Kind, Matrix, transform_point};
+
+use crate::camera::Camera;
+use crate::material::ObjectMaterial;
+use crate::mesh::{Mesh, Primitive};
+use crate::plane::PlaneKind;
+use crate::scene::{
+    DEFAULT_OBJECT_SCALE, Light, LightKind, Object, ObjectId, Scene, SceneSky, Source,
+};
+
+/// vybe3d units per Bryce unit: Bryce's new objects are unit-sized (a sphere of radius 1), and
+/// vybe3d's are [`DEFAULT_OBJECT_SCALE`].
+pub const UNIT: f32 = DEFAULT_OBJECT_SCALE;
+
+/// The shape Bryce's documents have unless set otherwise (640 × 480).
+pub const ASPECT: f32 = 4.0 / 3.0;
+
+/// Bryce's torus radii, in its own space, to the radii of our torus mesh (whose other
+/// primitives match Bryce's unit size).
+const TORUS_SCALE: f32 = 1.0;
+
+/// A plane higher than this many Bryce units is taken for a cloud layer when its name doesn't
+/// say what it is.
+const CLOUD_HEIGHT: f32 = 5.0;
+
+/// A Bryce scene, opened.
+pub struct Opened {
+    pub scene: Scene,
+    /// The view Bryce renders through, if the scene has one.
+    pub camera: Option<Camera>,
+    /// Objects left out, with why.
+    pub skipped: Vec<(String, &'static str)>,
+    /// The terrains: each one's object in `scene` and its id in the file.
+    terrains: Vec<(ObjectId, u32)>,
+}
+
+impl Opened {
+    /// Makes the terrains refer to the scene file instead of carrying their geometry, when
+    /// `file` says it's in the library: projects never copy CD data. A scene from anywhere
+    /// else is the user's own, and its terrains stay embedded, as imported models do.
+    pub fn link_terrains(&mut self, file: &Source) {
+        let Source::Library(rel) = file else {
+            return;
+        };
+        for &(object, id) in &self.terrains {
+            if let Some(o) = self.scene.get_mut(object) {
+                o.source = Source::Library(format!("{rel}#{id}"));
+            }
+        }
+    }
+}
+
+/// Splits a reference made by [`Opened::link_terrains`] into the scene file and the terrain's
+/// id. `None` for any other path.
+pub fn terrain_reference(rel: &str) -> Option<(&str, u32)> {
+    let (file, id) = rel.rsplit_once('#')?;
+    Some((file, id.parse().ok()?)).filter(|(f, _)| is_scene(std::path::Path::new(f)))
+}
+
+/// The geometry of the terrain with `id` in the scene file at `path`.
+pub fn read_terrain(path: &std::path::Path, id: u32) -> crate::Result<Arc<Mesh>> {
+    let scene = decode_file(path)?;
+    let field = scene
+        .flatten()
+        .into_iter()
+        .find(|(o, _)| o.id == id)
+        .and_then(|(o, _)| o.terrain.as_ref());
+    match field {
+        Some(t) => Ok(terrain_mesh(t)),
+        None => crate::error::bail!("{} has no terrain {id}", path.display()),
+    }
+}
+
+/// The file extension of Bryce scenes.
+pub const EXTENSION: &str = "br3";
+
+/// Whether `path` names a Bryce scene, by its extension.
+pub fn is_scene(path: &std::path::Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case(EXTENSION))
+}
+
+/// Reads and opens a Bryce scene file.
+pub fn read_file(path: &std::path::Path) -> crate::Result<Opened> {
+    Ok(open(&decode_file(path)?))
+}
+
+fn decode_file(path: &std::path::Path) -> crate::Result<bryce::Scene> {
+    use crate::Context;
+    let what = || format!("can't open {}", path.display());
+    let data = std::fs::read(path).with_context(what)?;
+    let file = vybe_ccmf::CcmfFile::parse(data)
+        .map_err(vybe_formats::Error::from)
+        .with_context(what)?;
+    bryce::read(&file).with_context(what)
+}
+
+/// Converts a decoded Bryce scene.
+pub fn open(b: &bryce::Scene) -> Opened {
+    let sky = b.sky.clone().map(|s| SceneSky::new(None, s, b.sun.clone()));
+    let mut scene = Scene::default();
+    scene.sky = sky;
+    scene.default_ground = false;
+    let mut skipped = Vec::new();
+    let mut terrains = Vec::new();
+    for (o, m) in b.flatten() {
+        let primitive = match &o.kind {
+            Kind::Cube => Primitive::Cube,
+            Kind::Sphere => Primitive::Sphere,
+            Kind::Cone => Primitive::Cone,
+            Kind::Cylinder => Primitive::Cylinder,
+            Kind::Torus => Primitive::Torus,
+            Kind::Pyramid => Primitive::Pyramid,
+            Kind::Disc => Primitive::Disc,
+            Kind::Square => Primitive::Square,
+            Kind::Plane | Kind::Slab => {
+                // A slab is a thick plane (y −1..1 in its own space): seen from above, the
+                // plane at its top. They're water on the CD unless named otherwise.
+                let (height, kind) = if o.kind == Kind::Slab {
+                    let top = transform_point(&m, [0.0, 1.0, 0.0])[1] as f32;
+                    let kind = match plane_kind(&o.name, top) {
+                        PlaneKind::Ground if !is_ground_name(&o.name) => PlaneKind::Water,
+                        k => k,
+                    };
+                    (top, kind)
+                } else {
+                    let y = m[3][1] as f32;
+                    (y, plane_kind(&o.name, y))
+                };
+                let mut p = Object::plane(kind);
+                p.name = o.name.clone();
+                p.position.y = height * UNIT;
+                if let Some(mat) = material(b, o) {
+                    p.material = mat;
+                }
+                scene.add(p);
+                continue;
+            }
+            // Containers and helpers: their members are already in the walk.
+            Kind::Group | Kind::Camera | Kind::Path => continue,
+            Kind::Terrain => {
+                let Some(t) = &o.terrain else { continue };
+                let mut obj = Object::new(o.name.clone(), terrain_mesh(t), 1.0);
+                obj.source = crate::scene::Source::Embedded;
+                place(&mut obj, &bryce::compose(&terrain_frame(t), &m));
+                if let Some(mat) = material(b, o) {
+                    obj.material = mat;
+                }
+                terrains.push((scene.add(obj), o.id));
+                continue;
+            }
+            Kind::Mesh => {
+                skipped.push((o.name.clone(), "meshes in scenes aren't read yet"));
+                continue;
+            }
+            Kind::Light(class) => {
+                let kind = match (class.as_str(), &o.light) {
+                    ("C3dSphereLight", Some(_)) => LightKind::Point,
+                    ("C3dConeLight", Some(l)) => LightKind::Spot {
+                        falloff: l.cone_falloff.unwrap_or(0.0) as f32,
+                    },
+                    _ => {
+                        skipped.push((o.name.clone(), "lights of this shape aren't supported yet"));
+                        continue;
+                    }
+                };
+                let l = o.light.as_ref().expect("matched above");
+                // Bryce tints the light by its object's diffuse colour (when it has no gel).
+                let tint = b
+                    .material(o.material.unwrap_or(0))
+                    .map_or([1.0; 3], |m| m.diffuse_color.color.0);
+                scene.lights.push(Light {
+                    name: o.name.clone(),
+                    kind,
+                    color: std::array::from_fn(|i| l.color.0[i] * tint[i]),
+                    intensity: l.intensity as f32,
+                    matrix: world_matrix(&m),
+                    visible: true,
+                });
+                continue;
+            }
+            Kind::Other(_) => {
+                skipped.push((o.name.clone(), "unknown kind of object"));
+                continue;
+            }
+        };
+        let mut obj = match o.torus {
+            // A reshaped torus has geometry of its own (kept in the project when saved).
+            Some([tube, ring]) => {
+                let mesh = crate::mesh::torus(ring as f32 * TORUS_SCALE, tube as f32 * TORUS_SCALE);
+                let mut t = Object::new(o.name.clone(), mesh, 1.0);
+                t.source = crate::scene::Source::Embedded;
+                t
+            }
+            None => {
+                let mut p = Object::new(o.name.clone(), primitive.mesh(), 1.0);
+                p.source = crate::scene::Source::Primitive(primitive);
+                p
+            }
+        };
+        place(&mut obj, &m);
+        if let Some(mat) = material(b, o) {
+            obj.material = mat;
+        }
+        scene.add(obj);
+    }
+    Opened {
+        scene,
+        camera: b.camera().map(camera),
+        skipped,
+        terrains,
+    }
+}
+
+/// A terrain's mesh: the grid at its own resolution, as Bryce renders it (flat triangles, fixed
+/// split), less the parts outside its clipping bracket. Lattices are mirrored below their base.
+/// Rows go in reverse, last first, because vybe3d's z runs the other way ([`FLIP`]); that keeps
+/// the object's transform unmirrored, though each cell's split diagonal runs the other way
+/// across Bryce's grid.
+fn terrain_mesh(t: &bryce::HeightField) -> Arc<Mesh> {
+    let n = t.size;
+    let grid: Vec<f32> = (0..n * n).map(|i| t.height(i % n, n - 1 - i / n)).collect();
+    let top = crate::import::terrain_mesh_where(&grid, n, |h| t.kept(h));
+    if !t.lattice {
+        return top;
+    }
+    // The underside: the same surface reflected through y = −1 (the mesh's base), facing down.
+    let mut pos = top.positions.clone();
+    let mut nrm = top.normals.clone();
+    let mut col = top.colors.clone();
+    let mut idx = top.indices.clone();
+    let base = pos.len() as u32;
+    pos.extend(
+        top.positions
+            .iter()
+            .map(|p| Vec3::new(p.x, -2.0 - p.y, p.z)),
+    );
+    nrm.extend(top.normals.iter().map(|v| Vec3::new(v.x, -v.y, v.z)));
+    col.extend(top.colors.iter().copied());
+    idx.extend(
+        top.indices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|&[a, b, c]| [a + base, c + base, b + base]),
+    );
+    Mesh::new(pos, Some(nrm), Some(col), idx)
+}
+
+/// Maps a terrain mesh (x and z over −1..1, height −1..1; a lattice's underside down to −3) onto
+/// the terrain's grid units, the space its origin matrix expects: x and z from −n/2 in whole
+/// steps, heights centred on 0 (u16 − 32767.5). Written for a mesh in vybe3d's frame, which
+/// [`place`] flips on both sides: with the rows reversed, z needs no flip of its own.
+fn terrain_frame(t: &bryce::HeightField) -> Matrix {
+    let half = (t.size as f64 - 1.0) / 2.0;
+    let rise = f64::from(u16::MAX) / 2.0;
+    // A lattice spans twice the height, centred on its base: the mesh's −3..1 to −1..1.
+    let (sy, ty) = if t.lattice {
+        (rise / 2.0, rise / 2.0)
+    } else {
+        (rise, 0.0)
+    };
+    [
+        [half, 0.0, 0.0],
+        [0.0, sy, 0.0],
+        [0.0, 0.0, half],
+        [-0.5, ty, -0.5],
+    ]
+}
+
+/// Which kind of infinite plane a Bryce plane is: by its name, else by its height (in Bryce
+/// units). Bryce has one plane class; its library picks the material that makes it ground,
+/// water or cloud.
+fn plane_kind(name: &str, height: f32) -> PlaneKind {
+    let n = name.to_lowercase();
+    if n.contains("water") || n.contains("sea") || n.contains("ocean") || n.contains("lake") {
+        PlaneKind::Water
+    } else if n.contains("cloud") || n.contains("fog") || n.contains("sky") || height > CLOUD_HEIGHT
+    {
+        PlaneKind::Cloud
+    } else {
+        PlaneKind::Ground
+    }
+}
+
+/// Whether a name says the object is ground.
+fn is_ground_name(name: &str) -> bool {
+    let n = name.to_lowercase();
+    ["ground", "land", "floor", "earth", "sand", "desert"]
+        .iter()
+        .any(|w| n.contains(w))
+}
+
+/// The object's material and the textures it uses, from the scene.
+fn material(b: &bryce::Scene, o: &bryce::Object) -> Option<ObjectMaterial> {
+    let m = b.material(o.material?)?.clone();
+    let textures = m
+        .textures()
+        .filter_map(|t| match t {
+            vybe_formats::material::TextureRef::Procedural(id) => {
+                b.texture(id).map(|t| (id, t.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    Some(
+        ObjectMaterial {
+            preset: None,
+            material: m,
+            preview_color: None,
+            textures,
+        }
+        .sanitized(),
+    )
+}
+
+/// Bryce's object-to-world matrix as vybe3d's position, rotation, scale and skew.
+fn place(obj: &mut Object, m: &Matrix) {
+    // Bryce's rows are the images of the axes: glam's columns. Both ends of the map change
+    // frame (F·M·F), so shapes keep their handedness.
+    let col = |r: usize| Vec3::new(m[r][0] as f32, m[r][1] as f32, m[r][2] as f32);
+    let flip = Mat3::from_diagonal(FLIP);
+    let linear = flip * Mat3::from_cols(col(0), col(1), col(2)) * flip;
+    let (rotation, scale, skew) = decompose(linear);
+    obj.position = point(m[3]) * UNIT;
+    let (y, x, z) = rotation.to_euler(EulerRot::YXZ);
+    obj.rotation = Vec3::new(x, y, z).map(f32::to_degrees);
+    obj.scale = scale * UNIT;
+    obj.skew = skew;
+}
+
+/// Bryce's frame is left-handed (x right, y up, z away from the viewer) and vybe3d's
+/// right-handed, so z changes sign between them.
+const FLIP: Vec3 = Vec3::new(1.0, 1.0, -1.0);
+
+/// A Bryce point or direction in vybe3d's frame (in Bryce units).
+fn point(a: [f64; 3]) -> Vec3 {
+    Vec3::new(a[0] as f32, a[1] as f32, a[2] as f32) * FLIP
+}
+
+/// Bryce's object-to-world matrix as a vybe3d one: z flipped on both sides, in vybe3d units.
+fn world_matrix(m: &Matrix) -> Mat4 {
+    let col = |r: usize| Vec3::new(m[r][0] as f32, m[r][1] as f32, m[r][2] as f32);
+    let flip = Mat3::from_diagonal(FLIP);
+    let linear = flip * Mat3::from_cols(col(0), col(1), col(2)) * flip * UNIT;
+    Mat4::from_cols(
+        linear.x_axis.extend(0.0),
+        linear.y_axis.extend(0.0),
+        linear.z_axis.extend(0.0),
+        (point(m[3]) * UNIT).extend(1.0),
+    )
+}
+
+/// Splits a linear map into rotation × scale × skew, with the skew identity whenever the map is
+/// a rotation and a scale along the object's axes. A mirroring map gets a negative x scale.
+pub fn decompose(m: Mat3) -> (glam::Quat, Vec3, Mat3) {
+    // Mirror on x first if need be, so the rest is a proper rotation; the mirror goes back into
+    // the scale at the end.
+    let flip = Mat3::from_diagonal(Vec3::new(m.determinant().signum(), 1.0, 1.0));
+    let mf = m * flip;
+    // Polar decomposition mf = R·P, by averaging R with its inverse transpose.
+    let mut r = mf;
+    for _ in 0..30 {
+        if r.determinant().abs() < 1e-12 {
+            break;
+        }
+        let next = (r + r.inverse().transpose()) * 0.5;
+        let done = (next - r).to_cols_array().iter().all(|d| d.abs() < 1e-7);
+        r = next;
+        if done {
+            break;
+        }
+    }
+    if !r.is_finite() || (r.determinant() - 1.0).abs() > 1e-3 {
+        // Flattened to nothing: no rotation, the whole map as skew.
+        return (glam::Quat::IDENTITY, Vec3::ONE, m);
+    }
+    let pf = r.transpose() * mf * flip;
+    let scale = Vec3::new(pf.x_axis.x, pf.y_axis.y, pf.z_axis.z);
+    let safe = scale.map(|s| if s.abs() > 1e-9 { s } else { 1.0 });
+    let skew = Mat3::from_diagonal(safe.recip()) * pf;
+    (glam::Quat::from_mat3(&r).normalize(), scale, skew)
+}
+
+/// Bryce's camera as an orbit camera looking the same way from the same place.
+pub fn camera(c: &bryce::Camera) -> Camera {
+    let eye = point(c.eye()) * UNIT;
+    let forward = point(c.forward()).normalize_or(Vec3::NEG_Z);
+    // Orbit cameras sit at target + (sin yaw cos pitch, sin pitch, cos yaw cos pitch) · distance.
+    let back = -forward;
+    let pitch = back.y.clamp(-1.0, 1.0).asin();
+    let yaw = back.x.atan2(back.z);
+    // Aim at the ground ahead when looking down, else at a middle distance.
+    let distance = if forward.y < -0.05 {
+        eye.y / -forward.y
+    } else {
+        Camera::default().distance
+    }
+    .clamp(Camera::MIN_FRAME_DISTANCE, Camera::MAX_FRAME_DISTANCE);
+    // Bryce's field of view spans the picture's diagonal; vybe3d's is vertical.
+    let half_diagonal = (c.fov as f32 * 0.5).tan();
+    let vertical = 2.0 * (half_diagonal / (1.0 + ASPECT * ASPECT).sqrt()).atan();
+    Camera {
+        yaw,
+        pitch: pitch.clamp(Camera::MIN_PITCH, Camera::MAX_PITCH),
+        distance,
+        target: eye + forward * distance,
+        fov_deg: vertical
+            .to_degrees()
+            .clamp(Camera::MIN_FOV, Camera::MAX_FOV),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn close(a: Mat3, b: Mat3) -> bool {
+        (a - b).to_cols_array().iter().all(|d| d.abs() < 1e-4)
+    }
+
+    fn recompose((r, s, k): (glam::Quat, Vec3, Mat3)) -> Mat3 {
+        Mat3::from_quat(r) * Mat3::from_diagonal(s) * k
+    }
+
+    #[test]
+    fn rotation_and_scale_decompose_without_skew() {
+        let m = Mat3::from_quat(glam::Quat::from_euler(EulerRot::YXZ, 0.7, -0.3, 0.2))
+            * Mat3::from_diagonal(Vec3::new(2.0, 0.5, 3.0));
+        let d = decompose(m);
+        assert!(close(d.2, Mat3::IDENTITY), "{:?}", d.2);
+        assert!((d.1 - Vec3::new(2.0, 0.5, 3.0)).abs().max_element() < 1e-4);
+        assert!(close(recompose(d), m));
+    }
+
+    #[test]
+    fn shear_and_mirrors_survive() {
+        let shear = Mat3::from_cols(Vec3::X, Vec3::new(0.6, 1.0, 0.0), Vec3::Z);
+        let m = Mat3::from_rotation_y(1.1) * shear * Mat3::from_diagonal(Vec3::new(1.0, 2.0, 1.0));
+        let d = decompose(m);
+        assert!(!close(d.2, Mat3::IDENTITY));
+        assert!(close(recompose(d), m));
+        let mirrored = Mat3::from_diagonal(Vec3::new(-1.0, 1.0, 1.0)) * Mat3::from_rotation_x(0.4);
+        let d = decompose(mirrored);
+        assert!(d.1.x < 0.0, "mirrored on x: {:?}", d.1);
+        assert!(close(recompose(d), mirrored));
+    }
+
+    #[test]
+    fn flattened_maps_dont_break() {
+        let flat = Mat3::from_diagonal(Vec3::new(1.0, 0.0, 1.0));
+        let d = decompose(flat);
+        assert!(close(recompose(d), flat));
+        assert!(d.0.is_finite() && d.1.is_finite() && d.2.is_finite());
+    }
+
+    #[test]
+    fn placement_changes_frame_without_mirroring_shapes() {
+        // Turned 30° about y, scaled 2, at (1, 2, 3) in Bryce's frame.
+        let (s, c) = 30f64.to_radians().sin_cos();
+        let m: Matrix = [
+            [2.0 * c, 0.0, -2.0 * s],
+            [0.0, 2.0, 0.0],
+            [2.0 * s, 0.0, 2.0 * c],
+            [1.0, 2.0, 3.0],
+        ];
+        let mut o = Object::new("x", Primitive::Cube.mesh(), 1.0);
+        place(&mut o, &m);
+        assert!((o.position - Vec3::new(10.0, 20.0, -30.0)).length() < 1e-4);
+        assert!((o.scale - Vec3::splat(20.0)).length() < 1e-4, "{}", o.scale);
+        assert!(close(o.skew, Mat3::IDENTITY));
+        // A Bryce point on the object lands at the flipped point.
+        let local = [0.5, 0.0, 0.0];
+        let bryce = vybe_formats::scene::transform_point(&m, local);
+        let ours = o.matrix().transform_point3(Vec3::new(0.5, 0.0, 0.0) * FLIP);
+        assert!(
+            (ours - point(bryce) * UNIT).length() < 1e-3,
+            "{ours} vs {:?}",
+            bryce
+        );
+        assert!(o.matrix().determinant() > 0.0, "not mirrored");
+    }
+
+    #[test]
+    fn terrain_samples_land_where_bryce_puts_them() {
+        // A 4 × 4 grid, all at the base except one raised sample at row 1, column 2. Bryce's
+        // origin matrix scales grid units to a unit box (1/n across, 1/65535 up).
+        let n = 4;
+        let mut heights = vec![0u16; n * n];
+        heights[n + 2] = 65535;
+        let t = bryce::HeightField {
+            size: n,
+            heights,
+            clip: [-0.0001, 1.0001],
+            lattice: false,
+        };
+        let mut origin = bryce::IDENTITY;
+        origin[0][0] = 1.0 / n as f64;
+        origin[1][1] = 1.0 / 65535.0;
+        origin[2][2] = 1.0 / n as f64;
+        let m = bryce::compose(&origin, &bryce::IDENTITY);
+        let mesh = terrain_mesh(&t);
+        let mut o = Object::new("t", mesh.clone(), 1.0);
+        place(&mut o, &bryce::compose(&terrain_frame(&t), &m));
+        // The highest vertex, in the world.
+        let top = mesh
+            .positions
+            .iter()
+            .map(|p| o.matrix().transform_point3(*p))
+            .max_by(|a, b| a.y.total_cmp(&b.y))
+            .unwrap();
+        // Bryce: grid (x 2 − n/2, z 1 − n/2) = (0, −1), height 32767.5, through the origin
+        // matrix: (0, 0.5, −0.25). In vybe3d's frame z flips, in vybe3d units ×10.
+        let want = point(transform_point(&m, [0.0, 32767.5, -1.0])) * UNIT;
+        assert!((top - want).length() < 1e-3, "{top} vs {want}");
+        assert!((want - Vec3::new(0.0, 5.0, 2.5)).length() < 1e-4);
+        assert!(o.matrix().determinant() > 0.0, "not mirrored");
+    }
+
+    #[test]
+    fn slabs_become_planes_at_their_top() {
+        let mut slab = bryce_camera([0.0; 3], Vec3::Z, 1.0).body;
+        slab.kind = Kind::Slab;
+        slab.name = "OCEAN".into();
+        slab.placement = [
+            [0.4, 0.0, 0.0],
+            [0.0, 0.25, 0.0],
+            [0.0, 0.0, 0.4],
+            [0.0, 0.5, 0.0],
+        ];
+        let mut ground = slab.clone();
+        ground.name = "Sand slab".into();
+        let b = bryce::Scene {
+            objects: vec![slab, ground],
+            cameras: Vec::new(),
+            sky: None,
+            sun: None,
+            materials: Vec::new(),
+            textures: Vec::new(),
+        };
+        let o = open(&b);
+        assert!(o.skipped.is_empty());
+        let planes: Vec<_> = o
+            .scene
+            .objects
+            .iter()
+            .map(|p| (p.plane_kind(), p.position.y))
+            .collect();
+        assert_eq!(
+            planes,
+            [
+                (Some(PlaneKind::Water), 7.5),
+                (Some(PlaneKind::Ground), 7.5)
+            ]
+        );
+    }
+
+    #[test]
+    fn lights_come_across_tinted_by_their_material() {
+        let mut light = bryce_camera([0.0; 3], Vec3::Z, 1.0).body;
+        light.name = "Spotlight 1".into();
+        light.kind = Kind::Light("C3dConeLight".into());
+        light.placement[3] = [1.0, 4.0, 2.0];
+        light.material = Some(7);
+        light.light = Some(bryce::LightBlock {
+            color: vybe_formats::Rgb([1.0, 1.0, 0.5]),
+            intensity: 20.0,
+            cone_falloff: Some(1.5),
+        });
+        let mut square = light.clone();
+        square.name = "Square Light".into();
+        square.kind = Kind::Light("C3dCubeLight".into());
+        let mut material = vybe_formats::material::Material::default();
+        material.diffuse_color.color = vybe_formats::Rgb([0.5, 1.0, 1.0]);
+        let b = bryce::Scene {
+            objects: vec![light, square],
+            cameras: Vec::new(),
+            sky: None,
+            sun: None,
+            materials: vec![(7, material)],
+            textures: Vec::new(),
+        };
+        let o = open(&b);
+        assert_eq!(o.scene.lights.len(), 1);
+        let l = &o.scene.lights[0];
+        assert_eq!(l.kind, LightKind::Spot { falloff: 1.5 });
+        assert_eq!((l.color, l.intensity), ([0.5, 1.0, 0.5], 20.0));
+        assert!((l.position() - Vec3::new(10.0, 40.0, -20.0)).length() < 1e-4);
+        assert_eq!(o.skipped.len(), 1, "the square light");
+    }
+
+    #[test]
+    fn planes_are_named_or_placed() {
+        assert_eq!(plane_kind("Water Plane 1", 1.0), PlaneKind::Water);
+        assert_eq!(plane_kind("OCEAN", 0.0), PlaneKind::Water);
+        assert_eq!(plane_kind("Cloud plane", 1.0), PlaneKind::Cloud);
+        assert_eq!(plane_kind("Plane 1", 0.0), PlaneKind::Ground);
+        assert_eq!(plane_kind("Plane 2", 20.0), PlaneKind::Cloud);
+    }
+
+    fn bryce_camera(eye: [f64; 3], forward: Vec3, fov: f64) -> bryce::Camera {
+        // A camera matrix whose z row is `forward`, placed at `eye`.
+        let f = forward.normalize();
+        let right = Vec3::Y.cross(f).normalize();
+        let up = f.cross(right);
+        let row = |v: Vec3| [v.x as f64, v.y as f64, v.z as f64];
+        let body = bryce::Object {
+            id: 1,
+            name: "perspective".into(),
+            kind: Kind::Camera,
+            flags: 0,
+            flags2: 0,
+            material: None,
+            origin: bryce::IDENTITY,
+            placement: [row(right), row(up), row(f), eye],
+            wire_color: 0,
+            tracks: [0; 7],
+            torus: None,
+            terrain: None,
+            light: None,
+            children: Vec::new(),
+        };
+        bryce::Camera {
+            body,
+            fov,
+            orientation: [0.0; 3],
+            bank: 0.0,
+            pan: [0.0; 2],
+            zoom: [1.0; 2],
+        }
+    }
+
+    #[test]
+    fn cameras_keep_their_eye_and_direction() {
+        let f = Vec3::new(-1.0, -0.2, 1.0).normalize();
+        let c = camera(&bryce_camera([10.0, 3.0, -10.0], f, 1.047));
+        // In vybe3d's frame z changes sign.
+        assert!(
+            (c.position() - Vec3::new(100.0, 30.0, 100.0)).length() < 0.01,
+            "{}",
+            c.position()
+        );
+        assert!(((c.target - c.position()).normalize() - f * FLIP).length() < 1e-4);
+        // 60° across the diagonal of a 4:3 picture is about 38° vertically.
+        assert!((c.fov_deg - 38.2).abs() < 0.2, "{}", c.fov_deg);
+    }
+
+    #[test]
+    fn files_that_arent_scenes_are_errors() {
+        assert!(is_scene(std::path::Path::new("a/B.BR3")));
+        assert!(!is_scene(std::path::Path::new("a/b.vybe")));
+        let dir = std::env::temp_dir().join(format!("vybe-br3-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("junk.br3");
+        std::fs::write(&p, b"not a scene").unwrap();
+        let e = read_file(&p).err().expect("junk is an error");
+        assert!(e.chain().contains("junk.br3"), "{}", e.chain());
+        assert!(read_file(&dir.join("missing.br3")).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn terrain_references_name_a_scene_and_an_id() {
+        assert_eq!(
+            terrain_reference("cd/a #1/x.BR3#42"),
+            Some(("cd/a #1/x.BR3", 42))
+        );
+        for other in [
+            "cd/x.br3",
+            "cd/x.obj#4",
+            "cd/x.br3#",
+            "cd/x.br3#-1",
+            "cd/x#1.tif",
+        ] {
+            assert_eq!(terrain_reference(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn only_library_scenes_link_their_terrains() {
+        let mut o = Opened {
+            scene: Scene::default(),
+            camera: None,
+            skipped: Vec::new(),
+            terrains: Vec::new(),
+        };
+        let mut t = Object::new("t", Primitive::Cube.mesh(), 1.0);
+        t.source = Source::Embedded;
+        o.terrains.push((o.scene.add(t), 7));
+        o.link_terrains(&Source::Embedded);
+        assert_eq!(o.scene.objects[0].source, Source::Embedded);
+        o.link_terrains(&Source::Library("cd/s.br3".into()));
+        assert_eq!(
+            o.scene.objects[0].source,
+            Source::Library("cd/s.br3#7".into())
+        );
+    }
+
+    #[test]
+    fn an_empty_scene_opens() {
+        let b = bryce::Scene {
+            objects: Vec::new(),
+            cameras: Vec::new(),
+            sky: None,
+            sun: None,
+            materials: Vec::new(),
+            textures: Vec::new(),
+        };
+        let o = open(&b);
+        assert!(o.scene.objects.is_empty() && o.camera.is_none() && o.skipped.is_empty());
+    }
+}

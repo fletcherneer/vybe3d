@@ -189,10 +189,10 @@ impl App {
                 if view.grid { 1.0 } else { 0.0 },
                 if view.shadows { 1.0 } else { 0.0 },
                 // The default ground shows unless the scene has a ground plane of its own.
-                if self.doc.scene.has_ground_plane() {
-                    0.0
-                } else {
+                if self.doc.scene.shows_default_ground() {
                     1.0
+                } else {
+                    0.0
                 },
             ],
             light: [1.0; 4],

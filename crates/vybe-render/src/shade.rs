@@ -82,7 +82,12 @@ fn plane_hit(origin: Vec3, dir: Vec3, height: f32, limit: f32, solid: bool) -> O
 impl RenderScene {
     /// The nearest surface along the ray.
     fn hit(&self, origin: Vec3, dir: Vec3) -> Option<SurfaceHit<'_>> {
-        let mut limit = f32::MAX;
+        self.hit_within(origin, dir, f32::MAX)
+    }
+
+    /// The nearest surface along the ray closer than `limit`.
+    fn hit_within(&self, origin: Vec3, dir: Vec3, limit: f32) -> Option<SurfaceHit<'_>> {
+        let mut limit = limit;
         let mut best: Option<SurfaceHit> = None;
         if let Some(Hit { t, triangle, u, v }) = self.bvh.intersect(origin, dir, limit) {
             let src = self.sources[triangle as usize];
@@ -250,16 +255,49 @@ impl RenderScene {
         self.background.atmosphere(c, h.t, h.point.y)
     }
 
-    /// Bryce's lighting at a point (@0x5e2680): the sun, then ambient and sky light. `n` faces
-    /// the viewer, `v` points to it; `p` is already lifted off the surface.
+    /// Bryce's lighting at a point (@0x5e2680): the sun and the other lights, then ambient and
+    /// sky light. `n` faces the viewer, `v` points to it; `p` is already lifted off the surface.
     fn light(&self, s: &Surface, p: Vec3, n: Vec3, v: Vec3, settings: &Settings) -> Vec3 {
         let l = &self.lighting;
         let mut c = Vec3::ZERO;
         if s.diffusion > 0.0 || s.specularity > 0.0 {
-            let dir = l.sun_dir;
+            let sun = (l.sun_dir, l.sun_color, l.sun_intensity, f32::MAX);
+            for (dir, color, intensity, distance) in
+                std::iter::once(sun).chain(self.lights.iter().filter_map(|light| light.at(p)))
+            {
+                c += self.light_from(s, p, n, v, settings, dir, color, intensity, distance);
+            }
+        }
+        c += l.ambient * s.ambient * s.ambience;
+        if let Some(sky) = l.sky_light
+            && n.y > 0.0
+        {
+            c += sky * (0.5 * n.y * (s.diffusion + s.ambience)) * s.diffuse;
+        }
+        c
+    }
+
+    /// What one light adds: unit vector `dir` towards it, its colour and intensity at the point,
+    /// and how far away it is (for the shadow test).
+    #[allow(clippy::too_many_arguments)]
+    fn light_from(
+        &self,
+        s: &Surface,
+        p: Vec3,
+        n: Vec3,
+        v: Vec3,
+        settings: &Settings,
+        dir: Vec3,
+        color: Vec3,
+        intensity: f32,
+        distance: f32,
+    ) -> Vec3 {
+        let l = &self.lighting;
+        let mut c = Vec3::ZERO;
+        {
             let mut cos = n.dot(dir);
-            let mut intensity = l.sun_intensity;
-            let mut color = l.sun_color;
+            let mut intensity = intensity;
+            let mut color = color;
             let back = cos < 0.0;
             let lit = if back {
                 // From behind, light only counts through a transparent surface.
@@ -270,7 +308,7 @@ impl RenderScene {
                 true
             };
             if lit && settings.shadows && l.shadow_intensity > 0.0 {
-                let (shade, amount) = self.shadow(p, dir, settings);
+                let (shade, amount) = self.shadow(p, dir, distance, settings);
                 let keep = 1.0 - l.shadow_intensity;
                 intensity *= amount + keep * (1.0 - amount);
                 color *= shade + keep * (Vec3::ONE - shade);
@@ -295,23 +333,18 @@ impl RenderScene {
                 c += (diffuse + specular) * color * intensity;
             }
         }
-        c += l.ambient * s.ambient * s.ambience;
-        if let Some(sky) = l.sky_light
-            && n.y > 0.0
-        {
-            c += sky * (0.5 * n.y * (s.diffusion + s.ambience)) * s.diffuse;
-        }
         c
     }
 
-    /// What reaches `p` from the sun along `dir`: its colour and amount after passing through
-    /// whatever is in the way (zero behind anything opaque).
-    fn shadow(&self, p: Vec3, dir: Vec3, settings: &Settings) -> (Vec3, f32) {
+    /// What reaches `p` from a light along `dir`, `distance` away: its colour and amount after
+    /// passing through whatever is in the way (zero behind anything opaque).
+    fn shadow(&self, p: Vec3, dir: Vec3, distance: f32, settings: &Settings) -> (Vec3, f32) {
         let mut origin = p;
         let mut color = Vec3::ONE;
         let mut amount = 1.0;
         for _ in 0..MAX_SHADOW_LAYERS {
-            let Some(h) = self.hit(origin, dir) else {
+            let left = distance - (origin - p).length();
+            let Some(h) = self.hit_within(origin, dir, left) else {
                 return (color, amount);
             };
             let (s, n) = self.surface(&h, settings);
@@ -427,14 +460,29 @@ mod tests {
         let open = with(vec![]);
         let sun = open.lighting.sun_dir;
         let p = Vec3::new(0.0, 1e-3, 0.0);
-        assert_eq!(open.shadow(p, sun, &s).1, 1.0);
+        assert_eq!(open.shadow(p, sun, f32::MAX, &s).1, 1.0);
         let cloudy = with(vec![Object::plane(PlaneKind::Cloud)]);
-        let (_, through) = cloudy.shadow(p, sun, &s);
+        let (_, through) = cloudy.shadow(p, sun, f32::MAX, &s);
         assert!(through > 0.0 && through < 1.0, "{through}");
         // An opaque plane overhead blocks it all.
         let mut lid = Object::plane(PlaneKind::Cloud);
         lid.material.material.transparency.value = 0.0;
-        assert_eq!(with(vec![lid]).shadow(p, sun, &s).1, 0.0);
+        assert_eq!(with(vec![lid]).shadow(p, sun, f32::MAX, &s).1, 0.0);
+    }
+
+    #[test]
+    fn shadows_stop_at_the_light() {
+        use vybe_core::plane::PlaneKind;
+        use vybe_core::scene::Object;
+        let s = Settings::default();
+        let mut lid = Object::plane(PlaneKind::Cloud);
+        lid.position.y = 50.0;
+        lid.material.material.transparency.value = 0.0;
+        let rs = with(vec![lid]);
+        let p = Vec3::new(0.0, 1e-3, 0.0);
+        // An opaque plane at 50 shadows a light at 80, but not one at 20 below it.
+        assert_eq!(rs.shadow(p, Vec3::Y, 80.0, &s).1, 0.0);
+        assert_eq!(rs.shadow(p, Vec3::Y, 20.0, &s).1, 1.0);
     }
 
     #[test]

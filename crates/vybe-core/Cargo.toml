@@ -9,6 +9,7 @@ license.workspace = true
 thiserror.workspace = true
 glam = "0.34"
 tobj = "4"
+vybe-ccmf = { path = "../vybe-ccmf" }
 vybe-formats = { path = "../vybe-formats", features = ["serde"] }
 zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 serde = { version = "1.0.230", features = ["derive"] }

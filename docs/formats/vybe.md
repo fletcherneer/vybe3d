@@ -9,14 +9,14 @@ A standard zip archive (deflate) with the extension `.vybe`. Any zip tool can op
 
 | Entry            | Required | Contents                                                       |
 |------------------|----------|----------------------------------------------------------------|
-| `manifest.json`  | yes      | `{"format": "vybe3d project", "version": 3, "generator": "vybe3d 0.1.0"}` |
+| `manifest.json`  | yes      | `{"format": "vybe3d project", "version": 4, "generator": "vybe3d 0.1.0"}` |
 | `scene.json`     | yes      | the scene (below)                                              |
 | `thumbnail.png`  | no       | RGBA/RGB PNG of the viewport at save time, ≤ 320 px wide (Open Recent shows it) |
 | `meshes/<n>.mesh`| no       | geometry for `embedded` objects (below)                        |
 
 Readers refuse a `format` other than `"vybe3d project"`. They also refuse a `version` newer
 than the one they write, with a "made by a newer vybe3d" message. Version 2 added object
-materials; version 1 files still load (below). Version 3 added infinite planes. Entries they don't know are
+materials; version 1 files still load (below). Version 3 added infinite planes, version 4 object skew, `ground` and lights. Entries they don't know are
 ignored. Size caps: JSON 64 MiB, a mesh 1 GiB, the thumbnail 8 MiB.
 
 Saving is atomic. The writer writes `<file>.saving` next to the target and then renames it over
@@ -38,17 +38,31 @@ the target, so a crash never leaves a half-written project.
   "sky": { "preset": { "library": "Sky Presets", "name": "Caribbean Clear" },
            "sky": { /* vybe_formats::sky::Sky fields */ },
            "sun": { /* vybe_formats::sky::SunLight fields */ } },
-  "camera": { "yaw": 0.6, "pitch": 0.2, "distance": 110, "target": [0, 8, 0], "fov_deg": 55 }
+  "camera": { "yaw": 0.6, "pitch": 0.2, "distance": 110, "target": [0, 8, 0], "fov_deg": 55 },
+  "ground": false,
+  "lights": [
+    { "name": "Spotlight 1", "kind": "spot", "falloff": 1.5, "color": [1, 1, 1],
+      "intensity": 20, "matrix": [[5,0,0,0],[0,5,0,0],[0,0,5,0],[10,40,0,1]], "visible": true }
+  ]
 }
 ```
 
 - `source.kind` is `primitive` (by shape name), `library` (`path` relative to the imported
-  library), `embedded` (`mesh`, an entry in the zip) or `plane` (`name`: `Ground plane`,
+  library; a terrain inside a scene file there is `<scene>.br3#<object id>`), `embedded` (`mesh`, an entry in the zip) or `plane` (`name`: `Ground plane`,
   `Water plane` or `Cloud plane`). A plane's geometry is implied and only `position[1]`, its
   height, counts: its rotation and scale are kept but ignored.
 - `id` stays the same across saves and duplicates never reuse one. On load, `0` and clashing
   ids are renumbered.
+- `lights` (optional, version 4): lights besides the sun, from Bryce scenes. `kind` is
+  `point` or `spot`; `matrix` (four columns) places the light, and for a spotlight shapes its
+  cone (apex at y = 1, base of radius 1 at y = −1, shining down); `falloff` is how a spotlight
+  fades towards its edge. Unknown kinds and numbers that aren't finite are refused.
+- `ground` (optional, version 4): `false` when there's no ground at y = 0 unless a ground plane
+  is added, as in Bryce's scenes. Absent means the usual vybe3d ground.
 - `rotation` is in degrees, applied Y, then X, then Z.
+- `skew` (optional, version 4) is a 3×3 matrix as three columns, applied in the object's own
+  space before `scale`: shear from a Bryce scene that rotation and scale can't express. Absent
+  means none.
 - `material.material` holds every field of the decoded Bryce material (docs/formats/material.md):
   colour channels as `{"color": [r, g, b], "source": …, "textures": […]}`, value channels with
   `"value"` instead of `"color"`. Colours are display RGB 0..1, as Bryce stores them. Missing

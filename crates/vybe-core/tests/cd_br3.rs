@@ -1,0 +1,109 @@
+//! Opens every scene on the CD as a vybe3d scene. Skips without `re/extracted`.
+
+use std::path::{Path, PathBuf};
+
+use vybe_core::assets::AssetCache;
+use vybe_core::scene::Source;
+use vybe_core::{br3, project};
+
+fn scenes() -> Vec<PathBuf> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../re/extracted/cd");
+    let mut out = Vec::new();
+    let mut dirs = vec![root];
+    while let Some(d) = dirs.pop() {
+        for p in std::fs::read_dir(&d)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+        {
+            if p.is_dir() {
+                dirs.push(p);
+            } else if br3::is_scene(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn projects_link_to_cd_terrains_instead_of_copying_them() {
+    let Some(path) = scenes()
+        .into_iter()
+        .find(|p| p.file_name().is_some_and(|n| n == "Terrain1.br3"))
+    else {
+        eprintln!("skipping: no extracted CD");
+        return;
+    };
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../re/extracted");
+    let mut cache = AssetCache::new(Some(data));
+    let mut o = br3::read_file(&path).unwrap();
+    o.link_terrains(&cache.source_for(&path));
+    let terrain = o
+        .scene
+        .objects
+        .iter()
+        .find(|x| matches!(&x.source, Source::Library(r) if br3::terrain_reference(r).is_some()))
+        .expect("a linked terrain")
+        .clone();
+
+    let dir = std::env::temp_dir().join(format!("vybe-br3-link-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("t.vybe");
+    project::save(
+        &file,
+        &project::Project {
+            scene: &o.scene,
+            camera: None,
+            thumbnail: None,
+        },
+    )
+    .unwrap();
+    // The whole project is far smaller than the terrain's heights alone would be.
+    assert!(std::fs::metadata(&file).unwrap().len() < 100_000);
+    let loaded = project::load(&file, &mut cache).unwrap();
+    assert!(loaded.missing.is_empty(), "{:?}", loaded.missing);
+    let back = loaded.scene.get(terrain.id).unwrap();
+    assert_eq!(back.mesh.positions, terrain.mesh.positions);
+    assert_eq!(back.mesh.indices, terrain.mesh.indices);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn every_cd_scene_opens() {
+    let scenes = scenes();
+    if scenes.is_empty() {
+        eprintln!("skipping: no extracted CD");
+        return;
+    }
+    assert_eq!(scenes.len(), 54);
+    let (mut objects, mut tori, mut skipped) = (0, 0, 0);
+    for path in &scenes {
+        let o =
+            br3::read_file(path).unwrap_or_else(|e| panic!("{}: {}", path.display(), e.chain()));
+        let name = path.file_name().unwrap().to_string_lossy();
+        let c = o.camera.unwrap_or_else(|| panic!("{name}: no camera"));
+        assert!(
+            c.position().is_finite() && c.target.is_finite(),
+            "{name}: camera"
+        );
+        assert!(o.scene.sky.is_some(), "{name}: sky");
+        assert!(
+            !o.scene.default_ground,
+            "{name}: Bryce scenes have no implicit ground"
+        );
+        for obj in &o.scene.objects {
+            assert!(obj.matrix().is_finite(), "{name}: {} placement", obj.name);
+            if obj.source == vybe_core::scene::Source::Embedded {
+                tori += 1;
+            }
+        }
+        objects += o.scene.objects.len();
+        skipped += o.skipped.len();
+    }
+    println!("{objects} objects ({tori} tori), {skipped} skipped");
+    assert!(objects > 600, "{objects} objects");
+    assert!(tori >= 35, "{tori} tori");
+}

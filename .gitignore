@@ -11,3 +11,9 @@
 # Project files can carry sky settings and previews made from CD content; keep test projects
 # out of the repository.
 *.vybe
+# A private Wine prefix holding the user's own Bryce install (for comparing renders): never commit it.
+/re/wine/
+
+# Editor settings and local reverse-engineering scratch scripts.
+/.vscode/
+/re/notes/

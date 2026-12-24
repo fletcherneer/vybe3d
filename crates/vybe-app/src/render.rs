@@ -18,6 +18,9 @@ const BAND: u32 = 16;
 
 /// The texture a material refers to, from its preset's library.
 pub fn find_texture(materials: &[MaterialLibrary], m: &ObjectMaterial, id: u32) -> Option<Texture> {
+    if let Some(t) = m.texture(id) {
+        return Some(t.clone());
+    }
     let p = m.preset.as_ref()?;
     let (l, i) = find_preset(materials, p)?;
     materials[l].presets[i].texture(id).cloned()
@@ -201,6 +204,32 @@ mod tests {
         assert!(find_texture(&libs, &m, 7).is_some());
         assert!(find_texture(&libs, &m, 8).is_none());
         assert!(find_texture(&libs, &ObjectMaterial::default(), 7).is_none());
+    }
+
+    #[test]
+    fn a_materials_own_textures_come_first() {
+        let own = Texture {
+            name: "own".into(),
+            ..Default::default()
+        };
+        let preset = MaterialPreset {
+            id: 1,
+            name: "P".into(),
+            material: Material::default(),
+            preview: None,
+            textures: vec![(7, Texture::default())],
+        };
+        let libs = vec![MaterialLibrary {
+            name: "L".into(),
+            presets: vec![preset.clone()],
+        }];
+        let mut m = ObjectMaterial::from_preset("L", &preset);
+        m.textures = vec![(7, own.clone())];
+        assert_eq!(find_texture(&libs, &m, 7), Some(own.clone()));
+        // Without a preset at all (a scene file's material).
+        m.preset = None;
+        assert_eq!(find_texture(&libs, &m, 7), Some(own));
+        assert!(find_texture(&libs, &m, 8).is_none());
     }
 
     #[test]

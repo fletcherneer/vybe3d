@@ -62,8 +62,9 @@ intensity *I* at the point, unit vector **l** towards it:
   the light colour counts twice in highlights). Bryce also multiplies the metallicity by |n·v|
   raised to a material field that is always 0, that is by 1.
 - The light adds (diffuse + specular) · **L** · *I*, divided by (*d* + 1) for a point light at
-  distance *d* (or (*d* + 1)² with the light's flag 0x80000000). Lights with flag 0x400, like
-  the sun, have no falloff.
+  distance *d* in Bryce units (or (*d* + 1)² with the light's flag 0x80000000). Lights with flag
+  0x400, like the sun, have no falloff. **L** and *I* come from each light (scene.md, Lights):
+  spotlights shape *I* by their cone.
 
 Then two terms that don't depend on the lights:
 - **Ambient** = the sky's ambient colour × ambient intensity × ambient colour × ambience (the

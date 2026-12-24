@@ -20,6 +20,9 @@ pub enum Error {
     Preview(&'static str),
     #[error("{class}: unknown byte-order marker {marker:#x}")]
     ByteOrder { class: &'static str, marker: u32 },
+    /// A scene's structure doesn't hold together (missing tree, group cycle, …).
+    #[error("scene: {0}")]
+    Scene(String),
 }
 
 /// Bounds-checked view over one payload. Offsets are absolute in the payload.
@@ -68,6 +71,10 @@ impl<'a> Payload<'a> {
         self.data[o..o + N]
             .try_into()
             .expect("length checked in Payload::new")
+    }
+    /// Whether fields are big-endian (a Mac file).
+    pub fn big_endian(&self) -> bool {
+        self.big_endian
     }
     pub fn u32(&self, o: usize) -> u32 {
         let b = self.bytes(o);

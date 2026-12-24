@@ -4,6 +4,7 @@
 //! project files ([`project`]), and loading models and terrains ([`import`], [`assets`]).
 
 pub mod assets;
+pub mod br3;
 pub mod camera;
 pub mod error;
 pub mod import;
