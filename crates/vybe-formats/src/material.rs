@@ -1,6 +1,7 @@
 //! `C3dBaseMaterial` (surface materials) and `.mat` preset libraries.
 //! Layout and evidence: `docs/formats/material.md`.
 
+use crate::picture::{self, Picture};
 use crate::preview::{self, Preview};
 use crate::reader::{OBJECT_HEADER, Payload};
 use crate::texture::Texture;
@@ -278,6 +279,8 @@ pub struct MaterialPreset {
     pub preview: Option<Preview>,
     /// The procedural textures the material's channels use, by resource id.
     pub textures: Vec<(u32, Texture)>,
+    /// The picture textures they use, likewise.
+    pub pictures: Vec<(u32, Picture)>,
 }
 
 impl MaterialPreset {
@@ -326,7 +329,22 @@ pub fn read_library(file: &CcmfFile) -> Result<Vec<MaterialPreset>> {
                 textures.push((id, Texture::decode(&file.resource_data(res)?)?));
             }
         }
+        let mut pictures: Vec<(u32, Picture)> = Vec::new();
+        for t in material.textures() {
+            let TextureRef::Picture(id) = t else {
+                continue;
+            };
+            if pictures.iter().any(|(i, _)| *i == id) {
+                continue;
+            }
+            if let Some(res) = find("CPictTexture", id)
+                && let Some(p) = picture::load(file, &resources, res)?
+            {
+                pictures.push((id, p));
+            }
+        }
         out.push(MaterialPreset {
+            pictures,
             id: r.id,
             name,
             material,

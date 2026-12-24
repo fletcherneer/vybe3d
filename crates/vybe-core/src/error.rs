@@ -31,6 +31,8 @@ pub enum Error {
     #[error(transparent)]
     Bryce(#[from] vybe_formats::Error),
     #[error(transparent)]
+    Image(#[from] image::ImageError),
+    #[error(transparent)]
     PngDecode(#[from] png::DecodingError),
     #[error(transparent)]
     PngEncode(#[from] png::EncodingError),

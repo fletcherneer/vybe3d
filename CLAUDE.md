@@ -37,7 +37,7 @@ crates/
                palette/grey/RGB(A), the tiff crate can't do palette); dxf (3DFACE meshes); scene (.br3:
                object tree, placement matrices, cameras + which one renders, torus radii, embedded
                materials/textures/sky, docs/formats/scene.md); picture (CPictTexture + C3dCImage images with
-               alpha, docs/formats/texture.md; drawn by the ray tracer only). Planned: terrain/mesh/light payloads
+               alpha, docs/formats/texture.md). Planned: terrain/mesh/light payloads
   vybe-noise   Bryce-compatible noise tables + lattice hashes (docs/formats/noise.md)
   vybe-import  builds the user's private asset library from THEIR OWN CD: image file, raw device or mounted
                folder; verifies it's the Bryce CD (data.1 holds "Bryce 3D.exe"), skips third-party installers,
@@ -66,7 +66,8 @@ crates/
                (material + flags + textured channels → Surface), shade (trace: lighting, shadows through
                transparent layers, reflection, refraction), scene (RenderScene from a vybe-core Scene),
                sky (Background, shared `palette` with the viewport), mapping (texture spaces per Bryce
-               mapping mode, `mapping_scale`), preview (Bryce's material preview scene, measured).
+               mapping mode, `mapping_scale`; `PictureFrame` = how pictures wrap, mirrored by
+               scene.wgsl's `picture_uv`: change both together), preview (Bryce's material preview scene, measured).
                tests/cd_material_previews.rs renders every standard material preset against Bryce's
                thumbnails (`VYBE_MATERIAL_SHEET=<file.ppm>` writes a comparison sheet);
                tests/cd_scenes.rs renders every CD scene against Bryce's own renders of it in

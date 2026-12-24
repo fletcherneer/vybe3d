@@ -3,6 +3,7 @@
 //! the ray tracer.
 
 use glam::Vec3;
+use vybe_core::material::PICTURE_REPEATS_PER_SCALE;
 use vybe_core::mesh::Primitive;
 use vybe_core::scene::DEFAULT_OBJECT_SCALE;
 
@@ -18,10 +19,6 @@ pub mod mapping_scale {
     pub const WORLD: f64 = 1.0;
     /// Parametric, drawn in object space (a volume has no surface coordinates).
     pub const PARAMETRIC: f64 = 0.2;
-    /// Pictures: repeats of the image, per unit of the texture's scale, across one half width
-    /// of the object (or of a default-sized object, in world mappings). A whole surface is two
-    /// half widths. Measured on AnimateTutor's umbrella and CameraScene's towel.
-    pub const PICTURE: f64 = 12.5;
 }
 
 /// Bryce's mapping modes (the texture's base block) that are measured in world units.
@@ -68,36 +65,149 @@ pub fn bounds(points: &[Vec3]) -> (Vec3, Vec3) {
     it.fold((first, first), |(lo, hi), p| (lo.min(p), hi.max(p)))
 }
 
-/// Where an object-space point falls on the surface of `shape`, for Parametric picture
-/// textures: `u` goes once around (the y axis) and `v` from bottom to top, both 0..1. A cube
-/// is mapped face by face, and flat shapes across their own x and z. Other meshes are wrapped
-/// like a cylinder.
-pub fn surface_point(shape: Option<Primitive>, (min, max): (Vec3, Vec3), p: Vec3) -> (f64, f64) {
-    let half = ((max - min) * 0.5).max(Vec3::splat(1e-6));
-    let n = (p - (min + max) * 0.5) / half;
-    // Starts a quarter turn round, which puts the Earth scene's continents where Bryce has them.
-    let around = (n.x.atan2(n.z) / std::f32::consts::TAU + 0.75).fract();
-    let unit = |v: f32| (v + 1.0) * 0.5;
-    let (u, v) = match shape {
-        Some(Primitive::Sphere) => {
-            let flat = n.x.hypot(n.z);
-            (around, n.y.atan2(flat) / std::f32::consts::PI + 0.5)
-        }
-        Some(Primitive::Cube) => {
-            let a = n.abs();
-            if a.y >= a.x && a.y >= a.z {
-                (unit(n.x), unit(n.z))
-            } else if a.x >= a.z {
-                (unit(n.z), unit(n.y))
-            } else {
-                (unit(n.x), unit(n.y))
-            }
-        }
-        Some(Primitive::Disc | Primitive::Square) => (unit(n.x), unit(n.z)),
-        _ => (around, unit(n.y)),
-    };
-    (f64::from(u), f64::from(v))
+/// How a picture lies on an object: which way it's wrapped or projected, and how many times it
+/// repeats. The ray tracer evaluates [`PictureFrame::uv`]; the viewport's shader does the same
+/// from these fields (scene.wgsl, `picture_uv`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PictureFrame {
+    pub kind: PictureWrap,
+    /// An object-space point becomes `n = (p − center) · inverse_half`.
+    pub center: Vec3,
+    pub inverse_half: Vec3,
+    /// For projections: the image coordinate is `n · 0.5 + offset`.
+    pub offset: f32,
+    /// Images across (u) and up (v).
+    pub repeats: [f32; 2],
 }
+
+/// Parametric pictures wrap the shape's surface; other mappings project from one side. The
+/// numbers are the shader's codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PictureWrap {
+    /// Longitude and latitude.
+    Sphere = 0,
+    /// Around the y axis and up it (cylinders, cones, tori and other meshes).
+    Cylinder = 1,
+    /// The whole image on each face.
+    Cube = 2,
+    /// Across a flat shape's x and z.
+    Flat = 3,
+    /// Projected along z.
+    Front = 4,
+    /// Projected from above, for flat objects.
+    Top = 5,
+}
+
+/// An object flatter than this (height over width) is projected on from above.
+const FLAT_OBJECT: f32 = 1e-3;
+
+impl PictureFrame {
+    /// For a picture with Bryce `mapping` mode and `scale` on an object of this `shape` (`None`:
+    /// not a basic shape) with these object-space bounds and object scale. `plane` marks an
+    /// infinite plane, which tiles the picture over the world.
+    pub fn new(
+        mapping: u32,
+        scale: [f64; 3],
+        shape: Option<Primitive>,
+        (min, max): (Vec3, Vec3),
+        object_scale: Vec3,
+        plane: bool,
+    ) -> Self {
+        let center = (min + max) * 0.5;
+        let half = ((max - min) * 0.5).max(Vec3::splat(1e-6));
+        // A zero scale shows the image once.
+        let repeats = [scale[0], scale[1]].map(|s| match s {
+            s if s.is_finite() && s != 0.0 => (s * PICTURE_REPEATS_PER_SCALE) as f32,
+            _ => 1.0,
+        });
+        if plane || is_world_mapping(mapping) {
+            // In the world's units: half a default-sized object's width each way per repeat.
+            let units = MappingSpace::new(1, (min, max), object_scale).units;
+            return Self {
+                kind: if plane {
+                    PictureWrap::Top
+                } else {
+                    PictureWrap::Front
+                },
+                center: Vec3::ZERO,
+                inverse_half: if plane {
+                    Vec3::splat(1.0 / DEFAULT_OBJECT_SCALE)
+                } else {
+                    units
+                },
+                offset: 0.0,
+                repeats,
+            };
+        }
+        if matches!(mapping, 2 | 3) {
+            let kind = match shape {
+                Some(Primitive::Sphere) => PictureWrap::Sphere,
+                Some(Primitive::Cube) => PictureWrap::Cube,
+                Some(Primitive::Disc | Primitive::Square) => PictureWrap::Flat,
+                _ => PictureWrap::Cylinder,
+            };
+            return Self {
+                kind,
+                center,
+                inverse_half: half.recip(),
+                offset: 0.5,
+                repeats,
+            };
+        }
+        Self {
+            kind: if half.y < half.x.max(half.z) * FLAT_OBJECT {
+                PictureWrap::Top
+            } else {
+                PictureWrap::Front
+            },
+            center,
+            inverse_half: Vec3::splat(1.0 / half.max_element()),
+            offset: 0.5,
+            repeats,
+        }
+    }
+
+    /// Where object-space point `p` falls, in images: `u` to the right, `v` upwards.
+    pub fn uv(&self, p: Vec3) -> (f64, f64) {
+        let n = (p - self.center) * self.inverse_half;
+        // Starts a quarter turn round, which puts the Earth scene's continents where Bryce has
+        // them.
+        let around = (n.x.atan2(n.z) / std::f32::consts::TAU + 0.75).fract();
+        let unit = |v: f32| (v + 1.0) * 0.5;
+        // Caps and the top of a torus sit exactly on the image's edge, where filtering would
+        // blend it with the opposite edge.
+        let inside = |v: f32| v.clamp(PICTURE_EDGE, 1.0 - PICTURE_EDGE);
+        let (u, v) = match self.kind {
+            PictureWrap::Sphere => (
+                around,
+                inside(n.y.atan2(n.x.hypot(n.z)) / std::f32::consts::PI + 0.5),
+            ),
+            PictureWrap::Cylinder => (around, inside(unit(n.y))),
+            // Each face reads the right way round seen from outside; the top with its back
+            // edge (−z) up.
+            PictureWrap::Cube => {
+                let a = n.abs();
+                if a.y >= a.x && a.y >= a.z {
+                    (unit(n.x), unit(-n.z * n.y.signum()))
+                } else if a.x >= a.z {
+                    (unit(-n.z * n.x.signum()), unit(n.y))
+                } else {
+                    (unit(n.x * n.z.signum()), unit(n.y))
+                }
+            }
+            PictureWrap::Flat => (unit(n.x), unit(-n.z)),
+            PictureWrap::Front => (n.x * 0.5 + self.offset, n.y * 0.5 + self.offset),
+            PictureWrap::Top => (n.x * 0.5 + self.offset, -n.z * 0.5 + self.offset),
+        };
+        (
+            f64::from(u * self.repeats[0]),
+            f64::from(v * self.repeats[1]),
+        )
+    }
+}
+
+/// How far inside the image's top and bottom edges wrapped pictures stay.
+const PICTURE_EDGE: f32 = 1.0 / 512.0;
 
 /// Where an object-space point falls in texture space: into mapping space, then scaled by the
 /// texture's base-block scale.
@@ -147,37 +257,84 @@ mod tests {
         assert_eq!(MappingSpace::new(99, b, Vec3::ONE), space);
     }
 
+    fn close(a: (f64, f64), b: (f64, f64)) -> bool {
+        (a.0 - b.0).abs() < 1e-5 && (a.1 - b.1).abs() < 1e-5
+    }
+
     #[test]
-    fn surfaces_wrap_by_shape() {
+    fn parametric_pictures_wrap_by_shape() {
         let b = (Vec3::splat(-1.0), Vec3::splat(1.0));
-        let at = |shape, p| surface_point(Some(shape), b, p);
-        let close =
-            |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6;
+        // One image across the surface.
+        let one = [1.0 / PICTURE_REPEATS_PER_SCALE; 3];
+        let at = |shape, p| PictureFrame::new(2, one, Some(shape), b, Vec3::ONE, false).uv(p);
         // Around a sphere or cone, a quarter turn in at +x; up from the bottom.
         assert!(close(at(Primitive::Sphere, Vec3::Z), (0.75, 0.5)));
-        assert!(close(at(Primitive::Sphere, Vec3::Y), (0.75, 1.0)));
+        let edge = f64::from(PICTURE_EDGE);
+        assert!(close(at(Primitive::Sphere, Vec3::Y), (0.75, 1.0 - edge)));
         let rim = Vec3::new(-1.0, -1.0, 0.0);
-        assert!(close(at(Primitive::Cone, rim), (0.5, 0.0)));
-        // A cube's faces each take the whole image.
-        assert!(close(
-            at(Primitive::Cube, Vec3::new(0.0, 0.0, 1.0)),
-            (0.5, 0.5)
-        ));
-        assert!(close(
-            at(Primitive::Cube, Vec3::new(1.0, 0.5, -0.5)),
-            (0.25, 0.75)
-        ));
-        assert!(close(
-            at(Primitive::Cube, Vec3::new(0.5, 1.0, -0.5)),
-            (0.75, 0.25)
-        ));
-        assert!(close(
-            at(Primitive::Square, Vec3::new(1.0, 0.0, -1.0)),
-            (1.0, 0.0)
-        ));
-        // A flat box doesn't divide by zero.
-        let flat = surface_point(None, (Vec3::ZERO, Vec3::ZERO), Vec3::ZERO);
-        assert!(flat.0.is_finite() && flat.1.is_finite());
+        assert!(close(at(Primitive::Cone, rim), (0.5, edge)));
+        // A cube's faces each take the whole image, reading the right way from outside: a
+        // point right of and above the middle of each face, as seen facing it.
+        for (p, face) in [
+            (Vec3::new(0.5, 0.5, 1.0), "front"),
+            (Vec3::new(1.0, 0.5, -0.5), "right"),
+            (Vec3::new(-0.5, 0.5, -1.0), "back"),
+            (Vec3::new(-1.0, 0.5, 0.5), "left"),
+            (Vec3::new(0.5, 1.0, -0.5), "top"),
+            (Vec3::new(0.5, -1.0, 0.5), "bottom"),
+        ] {
+            assert!(close(at(Primitive::Cube, p), (0.75, 0.75)), "{face}");
+        }
+        // A flat square, seen from above with its back edge up.
+        let corner = Vec3::new(1.0, 0.0, -1.0);
+        assert!(close(at(Primitive::Square, corner), (1.0, 1.0)));
+    }
+
+    #[test]
+    fn wrapped_pictures_stay_off_the_top_and_bottom_edges() {
+        for shape in [Primitive::Sphere, Primitive::Cylinder] {
+            let frame = PictureFrame::new(
+                2,
+                [0.04; 3],
+                Some(shape),
+                (-Vec3::ONE, Vec3::ONE),
+                Vec3::ONE,
+                false,
+            );
+            for y in [-1.0, 1.0] {
+                let v = frame.uv(Vec3::new(0.0, y, 0.0)).1;
+                assert!(v > 0.0 && v < 1.0, "{shape:?} at {y}: {v}");
+            }
+        }
+    }
+
+    #[test]
+    fn projected_pictures_fill_the_object_once_or_more() {
+        let b = (Vec3::splat(-1.0), Vec3::splat(1.0));
+        let scale = [2.0 / PICTURE_REPEATS_PER_SCALE, 0.0, 0.0];
+        let front = PictureFrame::new(0, scale, None, b, Vec3::ONE, false);
+        assert_eq!(
+            (front.kind, front.repeats),
+            (PictureWrap::Front, [2.0, 1.0])
+        );
+        assert!(close(front.uv(Vec3::new(-1.0, -1.0, 0.3)), (0.0, 0.0)));
+        assert!(close(front.uv(Vec3::new(1.0, 1.0, -0.3)), (2.0, 1.0)));
+        // A flat object is covered from above.
+        let flat = (Vec3::new(-1.0, 0.0, -1.0), Vec3::new(1.0, 0.0, 1.0));
+        let top = PictureFrame::new(0, scale, None, flat, Vec3::ONE, false);
+        assert_eq!(top.kind, PictureWrap::Top);
+        assert!(close(top.uv(Vec3::new(1.0, 0.0, -1.0)), (2.0, 1.0)));
+        // World mappings and planes keep their size in the world.
+        let small = PictureFrame::new(1, scale, None, b, Vec3::splat(10.0), false);
+        let big = PictureFrame::new(1, scale, None, b, Vec3::splat(20.0), false);
+        assert!(close(big.uv(Vec3::X), (2.0 * small.uv(Vec3::X).0, 0.0)));
+        let plane = PictureFrame::new(2, scale, None, b, Vec3::ONE, true);
+        assert_eq!(plane.kind, PictureWrap::Top);
+        assert!(close(plane.uv(Vec3::new(10.0, 0.0, -20.0)), (1.0, 1.0)));
+        // A box with no size doesn't divide by zero.
+        let none = (Vec3::ZERO, Vec3::ZERO);
+        let (u, v) = PictureFrame::new(0, scale, None, none, Vec3::ONE, false).uv(Vec3::ZERO);
+        assert!(u.is_finite() && v.is_finite());
     }
 
     #[test]

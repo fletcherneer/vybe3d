@@ -1150,6 +1150,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -2810,6 +2812,7 @@ name = "vybe-core"
 version = "0.1.0"
 dependencies = [
  "glam",
+ "image",
  "png",
  "serde",
  "serde_json",

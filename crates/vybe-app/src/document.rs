@@ -10,10 +10,12 @@ use std::sync::mpsc::{Receiver, channel};
 use eframe::egui;
 use vybe_core::br3;
 use vybe_core::camera::Camera;
+use vybe_core::import::{PICTURE_EXTENSIONS, load_picture};
 use vybe_core::project::{self, Thumbnail};
-use vybe_core::scene::Scene;
+use vybe_core::scene::{ObjectId, Scene};
 
 use crate::app::App;
+use crate::library;
 use crate::task::{Status, Task};
 use crate::ui::theme;
 
@@ -46,6 +48,8 @@ pub enum Command {
     PickDiscImage,
     /// Pick a mounted Bryce 3D disc (or a copy of it) to import.
     PickDiscFolder,
+    /// Pick an image to put on the selected object.
+    PickPicture,
 }
 
 enum DialogPurpose {
@@ -55,6 +59,8 @@ enum DialogPurpose {
     ExportImage,
     DiscImage,
     DiscFolder,
+    /// The image goes on the object that was selected when it was asked for.
+    Picture(ObjectId),
 }
 
 /// A native file dialog running on its own thread, so the window keeps painting meanwhile.
@@ -239,6 +245,11 @@ impl App {
             Command::ExportImage => self.open_dialog(ctx, frame, DialogPurpose::ExportImage),
             Command::PickDiscImage => self.open_dialog(ctx, frame, DialogPurpose::DiscImage),
             Command::PickDiscFolder => self.open_dialog(ctx, frame, DialogPurpose::DiscFolder),
+            Command::PickPicture => {
+                if let Some(id) = self.doc.scene.selected {
+                    self.open_dialog(ctx, frame, DialogPurpose::Picture(id));
+                }
+            }
         }
     }
 
@@ -355,6 +366,11 @@ impl App {
             DialogPurpose::DiscFolder => {
                 Box::pin(d.set_title("Choose your Bryce 3D disc").pick_folder())
             }
+            DialogPurpose::Picture(_) => Box::pin(
+                d.set_title("Choose a picture")
+                    .add_filter("Images", &PICTURE_EXTENSIONS)
+                    .pick_file(),
+            ),
         };
         let result = Task::run(ctx, move || {
             pollster::block_on(task).map(|h| h.path().to_path_buf())
@@ -383,6 +399,7 @@ impl App {
             DialogPurpose::SaveAs(then) => self.begin_save(ctx, with_extension(path), then),
             DialogPurpose::Import => self.add_file(&path),
             DialogPurpose::ExportImage => self.export_image_to(ctx, frame, path),
+            DialogPurpose::Picture(id) => self.put_picture(id, &path),
             DialogPurpose::DiscImage => {
                 self.start_disc_import(ctx, vybe_import::Source::Image(path));
             }
@@ -503,6 +520,7 @@ impl App {
             }
         };
         self.doc.scene = loaded.scene;
+        library::restore_pictures(&mut self.doc.scene, &self.library.materials);
         self.doc.history.reset(&self.doc.scene);
         self.doc.camera = loaded
             .camera
@@ -516,6 +534,22 @@ impl App {
         self.mark_saved();
         self.file.missing = loaded.missing;
         self.ui_state.status = format!("Opened {}", self.file.display_name());
+    }
+
+    /// Puts the image in `path` on the object `id`.
+    pub(crate) fn put_picture(&mut self, id: ObjectId, path: &Path) {
+        let picture = match load_picture(path) {
+            Ok(p) => p,
+            Err(e) => {
+                self.file.error = Some(e.chain());
+                return;
+            }
+        };
+        let Some(o) = self.doc.scene.get_mut(id).filter(|o| !o.locked) else {
+            return;
+        };
+        self.ui_state.status = format!("{} now shows {}", o.name, picture.texture.name);
+        o.material.set_picture(picture);
     }
 
     /// Opens a Bryce scene as a new, unsaved document (saving makes a project of it).

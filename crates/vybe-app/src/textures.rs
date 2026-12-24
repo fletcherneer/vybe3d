@@ -320,6 +320,7 @@ mod tests {
         m.diffuse_color.source = Source::Column(0);
         m.diffuse_color.textures[0] = Some(TextureRef::Procedural(7));
         let preset = MaterialPreset {
+            pictures: Vec::new(),
             id: 1,
             name: "Stripes".into(),
             material: m,
@@ -371,6 +372,7 @@ mod tests {
         m.diffuse_color.source = Source::Column(0);
         m.diffuse_color.textures[0] = Some(TextureRef::Procedural(7));
         let preset = MaterialPreset {
+            pictures: Vec::new(),
             id: 1,
             name: "World".into(),
             material: m,
@@ -418,6 +420,7 @@ mod tests {
         m.transparency.source = Source::Column(0);
         m.transparency.textures[0] = Some(TextureRef::Procedural(3));
         let preset = MaterialPreset {
+            pictures: Vec::new(),
             id: 1,
             name: "Clouds".into(),
             material: m,
@@ -454,6 +457,7 @@ mod tests {
         m.diffuse_color.source = Source::Column(0);
         m.diffuse_color.textures[0] = Some(TextureRef::Procedural(3));
         let preset = MaterialPreset {
+            pictures: Vec::new(),
             id: 1,
             name: "Slow".into(),
             material: m,

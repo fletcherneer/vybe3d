@@ -41,11 +41,17 @@ struct Object {
     tex_min: vec4<f32>,     // texture volume corner (object space); w = TEX_* flags
     tex_scale: vec4<f32>,   // 1 / texture volume size; w = ambience
     shine: vec4<f32>,       // x = highlight exponent (Bryce's 255·(1 − halo)), y = carries the grid, z = infinite plane, w = refraction index
+    picture_center: vec4<f32>, // w = wrap code (mapping.rs, PictureWrap)
+    picture_half: vec4<f32>,   // inverse half size; w = offset
+    picture: vec4<f32>,        // xy = repeats, z = TEX_* flags
 };
 @group(1) @binding(0) var<uniform> obj: Object;
 // The material's procedural texture, baked over the object's bounds (renderer.rs, textures.rs).
 @group(2) @binding(0) var volume: texture_3d<f32>;
 @group(2) @binding(1) var volume_sampler: sampler;
+// The material's picture, repeating in both directions.
+@group(3) @binding(0) var picture: texture_2d<f32>;
+@group(3) @binding(1) var picture_sampler: sampler;
 const TEX_DIFFUSE: u32 = 1u;
 const TEX_AMBIENT: u32 = 2u;
 const TEX_TRANSPARENCY: u32 = 4u;
@@ -282,6 +288,36 @@ fn mesh_vs(v: VIn) -> MeshOut {
     return o;
 }
 
+// Where object-space point p falls on the picture, u rightwards and v upwards, in images.
+// The same as PictureFrame::uv in vybe-render's mapping.rs.
+fn picture_uv(p: vec3<f32>) -> vec2<f32> {
+    let n = (p - obj.picture_center.xyz) * obj.picture_half.xyz;
+    let kind = u32(obj.picture_center.w + 0.5);
+    let around = fract(atan2(n.x, n.z) / 6.2831853 + 0.75);
+    // Kept inside the top and bottom edges (PICTURE_EDGE).
+    let edge = 1.0 / 512.0;
+    var uv = vec2<f32>(around, clamp((n.y + 1.0) * 0.5, edge, 1.0 - edge));
+    if (kind == 0u) {
+        uv.y = clamp(atan2(n.y, length(n.xz)) / 3.14159265 + 0.5, edge, 1.0 - edge);
+    } else if (kind == 2u) {
+        let a = abs(n);
+        if (a.y >= a.x && a.y >= a.z) {
+            uv = (vec2<f32>(n.x, -n.z * sign(n.y)) + 1.0) * 0.5;
+        } else if (a.x >= a.z) {
+            uv = (vec2<f32>(-n.z * sign(n.x), n.y) + 1.0) * 0.5;
+        } else {
+            uv = (vec2<f32>(n.x * sign(n.z), n.y) + 1.0) * 0.5;
+        }
+    } else if (kind == 3u) {
+        uv = (vec2<f32>(n.x, -n.z) + 1.0) * 0.5;
+    } else if (kind == 4u) {
+        uv = n.xy * 0.5 + obj.picture_half.w;
+    } else if (kind == 5u) {
+        uv = vec2<f32>(n.x, -n.z) * 0.5 + obj.picture_half.w;
+    }
+    return uv * obj.picture.xy;
+}
+
 @fragment
 fn mesh_fs(in: MeshOut) -> @location(0) vec4<f32> {
     // Imported models often have inconsistent winding, so light both sides.
@@ -327,11 +363,26 @@ fn mesh_fs(in: MeshOut) -> @location(0) vec4<f32> {
     if ((flags & TEX_AMBIENT) != 0u) {
         ambient = tex.rgb * obj.tex_scale.w;
     }
+    // A picture wins over the procedural texture on the channels it takes. Its rows run
+    // downwards; v runs upwards. Sampled at the finest level, so the wrap's seam stays sharp.
+    let pic_uv = picture_uv(in.local);
+    let pic = textureSampleLevel(picture, picture_sampler, vec2<f32>(pic_uv.x, -pic_uv.y), 0.0);
+    let pic_flags = u32(obj.picture.z + 0.5);
+    if ((pic_flags & TEX_DIFFUSE) != 0u) {
+        base = pic.rgb;
+    }
+    if ((pic_flags & TEX_AMBIENT) != 0u) {
+        ambient = pic.rgb * obj.tex_scale.w;
+    }
     // A texture-driven transparency cuts the surface away for real (alpha-to-coverage over the
     // 4× MSAA samples): high values are solid (a cloud's dense parts), low ones see-through.
     var coverage = 1.0;
     if ((flags & TEX_TRANSPARENCY) != 0u) {
         coverage = tex.a;
+        transparency = 0.0;
+    }
+    if ((pic_flags & TEX_TRANSPARENCY) != 0u) {
+        coverage = pic.a;
         transparency = 0.0;
     }
     // Ambience is light the surface gives off in its ambient colour, tinted by the sky's ambient.

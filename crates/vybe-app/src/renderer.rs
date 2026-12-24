@@ -14,6 +14,8 @@ use vybe_core::material::{Shading, TextureUse};
 use vybe_core::mesh::Mesh;
 
 use crate::textures::Volume;
+use vybe_formats::preview::Preview;
+use vybe_render::mapping::PictureFrame;
 
 const SAMPLES: u32 = 4;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -72,6 +74,22 @@ struct ObjectUniform {
     /// x = the highlight's exponent, y = 1 to draw the ground grid on it (a ground plane),
     /// z = 1 for an infinite plane, w = refraction index.
     shine: [f32; 4],
+    /// The picture's frame: centre (w = wrap code), see `PictureFrame`.
+    picture_center: [f32; 4],
+    /// Its inverse half size; w = offset.
+    picture_half: [f32; 4],
+    /// x, y = repeats across and up; z = the channels it supplies (`TEX_*`, 0 = no picture).
+    picture: [f32; 4],
+}
+
+/// A picture on an object, as the viewport draws it.
+#[derive(Clone)]
+pub struct DrawPicture {
+    pub image: Arc<Preview>,
+    pub frame: PictureFrame,
+    pub diffuse: bool,
+    pub ambient: bool,
+    pub transparency: bool,
 }
 
 /// Which channels the object's texture volume supplies (bits of `tex_min.w`; see scene.wgsl).
@@ -91,6 +109,8 @@ pub struct Draw {
     pub selected: bool,
     /// The material's baked texture and the channels that take it.
     pub texture: Option<(Arc<Volume>, TextureUse)>,
+    /// The material's picture, which wins over the volume on the channels it takes.
+    pub picture: Option<DrawPicture>,
     /// An infinite plane: left out of the shadow map (a cloud plane would shadow everything,
     /// as the shadow map doesn't see through textures), and selected with an even tint.
     pub infinite: bool,
@@ -138,6 +158,22 @@ fn object_uniform(d: &Draw) -> ObjectUniform {
             None => [1.0, 1.0, 1.0, s.ambience],
         },
         shine: [s.shininess, flag(d.grid), flag(d.infinite), s.refraction],
+        picture_center: d.picture.as_ref().map_or([0.0; 4], |p| {
+            let c = p.frame.center;
+            [c.x, c.y, c.z, p.frame.kind as u32 as f32]
+        }),
+        picture_half: d.picture.as_ref().map_or([0.0; 4], |p| {
+            let h = p.frame.inverse_half;
+            [h.x, h.y, h.z, p.frame.offset]
+        }),
+        picture: d.picture.as_ref().map_or([0.0; 4], |p| {
+            let bit = |on: bool, b: u32| if on { b } else { 0 };
+            let flags = bit(p.diffuse, TEX_DIFFUSE)
+                | bit(p.ambient, TEX_AMBIENT)
+                | bit(p.transparency, TEX_TRANSPARENCY);
+            let [u, v] = p.frame.repeats;
+            [u, v, flags as f32, 0.0]
+        }),
     }
 }
 
@@ -179,6 +215,11 @@ struct Gpu {
     no_volume: wgpu::BindGroup,
     /// Texture volumes on the GPU, by `Volume::id`.
     volumes: HashMap<u64, wgpu::BindGroup>,
+    picture_bgl: wgpu::BindGroupLayout,
+    /// Bound for objects without a picture.
+    no_picture: wgpu::BindGroup,
+    /// Pictures on the GPU, by the image's address; the image is kept so no other can take it.
+    pictures: HashMap<usize, (Arc<Preview>, wgpu::BindGroup)>,
     targets: Option<Targets>,
 }
 
@@ -311,6 +352,27 @@ pub fn init(rs: &egui_wgpu::RenderState) {
             },
         ],
     });
+    let picture_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("picture"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    });
     let layout = |bgls: &[Option<&wgpu::BindGroupLayout>]| {
         device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
@@ -319,7 +381,12 @@ pub fn init(rs: &egui_wgpu::RenderState) {
         })
     };
     let scene_layout = layout(&[Some(&scene_bgl)]);
-    let mesh_layout = layout(&[Some(&scene_bgl), Some(&object_bgl), Some(&volume_bgl)]);
+    let mesh_layout = layout(&[
+        Some(&scene_bgl),
+        Some(&object_bgl),
+        Some(&volume_bgl),
+        Some(&picture_bgl),
+    ]);
     let shadow_layout = layout(&[Some(&globals_bgl), Some(&object_bgl)]);
     let blit_layout = layout(&[Some(&blit_bgl)]);
 
@@ -492,6 +559,13 @@ pub fn init(rs: &egui_wgpu::RenderState) {
         }],
     });
     let no_volume = volume_bind_group(device, &rs.queue, &volume_bgl, 1, &[255; 4], false);
+    let white = Preview {
+        width: 1,
+        height: 1,
+        rgb: vec![[255; 3]],
+        mask: vec![255],
+    };
+    let no_picture = picture_bind_group(device, &rs.queue, &picture_bgl, &white);
     let object_capacity = 64;
     let (objects, objects_bg) = objects_buffer(device, &object_bgl, object_capacity);
     rs.renderer.write().callback_resources.insert(Gpu {
@@ -514,8 +588,68 @@ pub fn init(rs: &egui_wgpu::RenderState) {
         volume_bgl,
         no_volume,
         volumes: HashMap::new(),
+        picture_bgl,
+        no_picture,
+        pictures: HashMap::new(),
         targets: None,
     });
+}
+
+/// Uploads a picture (colour and alpha), repeating and linearly filtered.
+fn picture_bind_group(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    image: &Preview,
+) -> wgpu::BindGroup {
+    let rgba: Vec<u8> = image
+        .rgb
+        .iter()
+        .zip(&image.mask)
+        .flat_map(|(&[r, g, b], &a)| [r, g, b, a])
+        .collect();
+    let texture = device.create_texture_with_data(
+        queue,
+        &wgpu::TextureDescriptor {
+            label: Some("picture"),
+            size: wgpu::Extent3d {
+                width: image.width as u32,
+                height: image.height as u32,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        },
+        wgpu::util::TextureDataOrder::LayerMajor,
+        &rgba,
+    );
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("picture"),
+        address_mode_u: wgpu::AddressMode::Repeat,
+        address_mode_v: wgpu::AddressMode::Repeat,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    });
+    let view = texture.create_view(&Default::default());
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("picture"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(&sampler),
+            },
+        ],
+    })
 }
 
 /// Uploads a `size³` RGBA volume and binds it with a linearly filtered sampler: clamped at
@@ -684,6 +818,19 @@ impl Gpu {
         }
     }
 
+    fn upload_pictures(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, draws: &[Draw]) {
+        let key = |p: &DrawPicture| Arc::as_ptr(&p.image) as usize;
+        let used: Vec<&DrawPicture> = draws.iter().filter_map(|d| d.picture.as_ref()).collect();
+        self.pictures
+            .retain(|k, _| used.iter().any(|p| key(p) == *k));
+        for p in used {
+            self.pictures.entry(key(p)).or_insert_with(|| {
+                let bg = picture_bind_group(device, queue, &self.picture_bgl, &p.image);
+                (p.image.clone(), bg)
+            });
+        }
+    }
+
     fn upload_volumes(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, draws: &[Draw]) {
         let ids = |d: &Draw| d.texture.as_ref().map(|(v, _)| v.id);
         self.volumes
@@ -714,6 +861,11 @@ impl Gpu {
                     .as_ref()
                     .and_then(|(v, _)| self.volumes.get(&v.id));
                 pass.set_bind_group(2, volume.unwrap_or(&self.no_volume), &[]);
+                let picture = d
+                    .picture
+                    .as_ref()
+                    .and_then(|p| self.pictures.get(&(Arc::as_ptr(&p.image) as usize)));
+                pass.set_bind_group(3, picture.map_or(&self.no_picture, |(_, bg)| bg), &[]);
             }
             pass.set_vertex_buffer(0, m.vertices.slice(..));
             pass.set_index_buffer(m.indices.slice(..), wgpu::IndexFormat::Uint32);
@@ -731,6 +883,7 @@ impl Gpu {
         self.targets(device, f.size);
         self.upload_meshes(device, &f.draws);
         self.upload_volumes(device, queue, &f.draws);
+        self.upload_pictures(device, queue, &f.draws);
         let needed = f.draws.len().max(1) as u64;
         if needed > self.object_capacity {
             self.object_capacity = needed.next_power_of_two();
@@ -1023,6 +1176,7 @@ mod tests {
             shading: m.shading(),
             selected: false,
             texture: Some((v, u)),
+            picture: None,
             infinite: false,
             grid: false,
         };
@@ -1037,8 +1191,54 @@ mod tests {
             ]
         );
         assert_eq!(o.tex_scale, [0.5, 0.25, 0.125, m.material.ambience.value]);
+        assert_eq!(o.picture, [0.0; 4], "no picture");
         let plain = object_uniform(&Draw { texture: None, ..d });
         assert_eq!(plain.tex_min[3], 0.0, "no texture, no flags");
+        let frame = PictureFrame::new(
+            2,
+            [0.08; 3],
+            Some(vybe_core::mesh::Primitive::Sphere),
+            (-glam::Vec3::ONE, glam::Vec3::ONE),
+            glam::Vec3::ONE,
+            false,
+        );
+        let pictured = object_uniform(&Draw {
+            picture: Some(DrawPicture {
+                image: Arc::new(Preview {
+                    width: 1,
+                    height: 1,
+                    rgb: vec![[0; 3]],
+                    mask: vec![0],
+                }),
+                frame,
+                diffuse: true,
+                ambient: false,
+                transparency: true,
+            }),
+            ..plain_draw()
+        });
+        assert_eq!(
+            pictured.picture_center, [0.0; 4],
+            "centred, wrapped as a sphere"
+        );
+        assert_eq!(pictured.picture_half, [1.0, 1.0, 1.0, 0.5]);
+        assert_eq!(
+            pictured.picture,
+            [2.0, 2.0, (TEX_DIFFUSE | TEX_TRANSPARENCY) as f32, 0.0]
+        );
+    }
+
+    fn plain_draw() -> Draw {
+        Draw {
+            mesh: vybe_core::mesh::Primitive::Cube.mesh(),
+            model: Mat4::IDENTITY,
+            shading: vybe_core::material::ObjectMaterial::default().shading(),
+            selected: false,
+            texture: None,
+            picture: None,
+            infinite: false,
+            grid: false,
+        }
     }
 
     #[test]
@@ -1055,6 +1255,7 @@ mod tests {
             shading: m.shading(),
             selected: true,
             texture: None,
+            picture: None,
             infinite: false,
             grid: true,
         };

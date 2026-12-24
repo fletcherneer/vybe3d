@@ -18,7 +18,12 @@ use std::io::{Read, Seek, Write};
 use std::path::Path;
 use std::sync::Arc;
 
+use vybe_formats::picture::{Picture, PictureTexture};
+use vybe_formats::preview::Preview;
+
 use crate::error::{Context, Result, bail, ensure};
+use crate::import::MAX_PICTURE_SIDE;
+use crate::material::OWN_PICTURE;
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 use vybe_formats::material::Material;
@@ -36,7 +41,7 @@ const FORMAT: &str = "vybe3d project";
 /// 3 added infinite planes (`"kind": "plane"` sources), which older readers can't show.
 /// 4 added object skew (shear from scene files), `ground: false` and lights, which older
 /// readers would drop.
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 
 const MANIFEST: &str = "manifest.json";
 const SCENE: &str = "scene.json";
@@ -46,6 +51,7 @@ const THUMBNAIL: &str = "thumbnail.png";
 const MAX_JSON: u64 = 64 << 20;
 const MAX_MESH: u64 = 1 << 30;
 const MAX_THUMBNAIL: u64 = 8 << 20;
+const MAX_PICTURE: u64 = 64 << 20;
 
 // ------------------------------------------------------------------ schema
 
@@ -217,6 +223,18 @@ struct MaterialDoc {
     material: Material,
     #[serde(default)]
     preview_color: Option<[f32; 3]>,
+    /// Version 5: the user's own picture. Pictures from Bryce files are never stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    picture: Option<PictureDoc>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct PictureDoc {
+    name: String,
+    mapping: u32,
+    scale: [f64; 3],
+    /// The entry holding the image, a PNG with alpha.
+    image: String,
 }
 
 impl From<&ObjectMaterial> for MaterialDoc {
@@ -225,6 +243,7 @@ impl From<&ObjectMaterial> for MaterialDoc {
             preset: m.preset.clone(),
             material: m.material.clone(),
             preview_color: m.preview_color,
+            picture: None,
         }
     }
 }
@@ -337,7 +356,29 @@ fn write_zip<W: Write + Seek>(w: W, project: &Project<'_>) -> Result<W> {
     // Embedded meshes, written once even when several objects share one.
     let mut embedded: Vec<(*const Mesh, String)> = Vec::new();
     let mut objects = Vec::with_capacity(project.scene.objects.len());
+    // The user's pictures, likewise written once each.
+    let mut images: Vec<(*const Preview, String)> = Vec::new();
     for o in &project.scene.objects {
+        let mut material = MaterialDoc::from(&o.material);
+        if let Some(p) = o.material.own_picture() {
+            let key = Arc::as_ptr(&p.image);
+            let entry = match images.iter().find(|(k, _)| *k == key) {
+                Some((_, n)) => n.clone(),
+                None => {
+                    let n = format!("pictures/{}.png", images.len());
+                    zip.start_file(n.as_str(), stored)?;
+                    zip.write_all(&encode_picture(&p.image)?)?;
+                    images.push((key, n.clone()));
+                    n
+                }
+            };
+            material.picture = Some(PictureDoc {
+                name: p.texture.name.clone(),
+                mapping: p.texture.mapping,
+                scale: p.texture.scale,
+                image: entry,
+            });
+        }
         let source = match &o.source {
             Source::Primitive(p) => SourceDoc::Primitive {
                 name: p.name().into(),
@@ -369,7 +410,7 @@ fn write_zip<W: Write + Seek>(w: W, project: &Project<'_>) -> Result<W> {
             rotation: o.rotation.to_array(),
             scale: o.scale.to_array(),
             skew: (o.skew != glam::Mat3::IDENTITY).then(|| o.skew.to_cols_array_2d()),
-            material: Some(MaterialDoc::from(&o.material)),
+            material: Some(material),
             color: None,
             visible: o.visible,
             locked: o.locked,
@@ -419,7 +460,37 @@ fn read_zip<R: Read + Seek>(r: R, assets: &mut dyn Assets) -> Result<Loaded> {
     let mut library: HashMap<String, Option<Arc<Mesh>>> = HashMap::new();
     let mut missing = Vec::new();
     let mut objects = Vec::with_capacity(doc.objects.len());
-    for d in doc.objects {
+    let mut images: HashMap<String, Arc<Preview>> = HashMap::new();
+    for mut d in doc.objects {
+        let picture = match d.material.as_mut().and_then(|m| m.picture.take()) {
+            Some(p) => {
+                ensure!(
+                    p.scale.iter().all(|v| v.is_finite()),
+                    "object \"{}\" has an invalid picture",
+                    d.name
+                );
+                let image = match images.get(&p.image) {
+                    Some(i) => i.clone(),
+                    None => {
+                        let bytes = read_entry(&mut zip, &p.image, MAX_PICTURE)?;
+                        let i = decode_picture(&bytes)
+                            .with_context(|| format!("damaged {}", p.image))?;
+                        images.insert(p.image.clone(), i.clone());
+                        i
+                    }
+                };
+                Some(Picture {
+                    texture: PictureTexture {
+                        name: p.name,
+                        mapping: p.mapping,
+                        scale: p.scale,
+                        image: 0,
+                    },
+                    image,
+                })
+            }
+            None => None,
+        };
         let (source, mesh) = match d.source {
             SourceDoc::Primitive { name } => {
                 let p = Primitive::from_name(&name)
@@ -484,6 +555,10 @@ fn read_zip<R: Read + Seek>(r: R, assets: &mut dyn Assets) -> Result<Loaded> {
             // Neither: keep the material a new object of this geometry gets.
             (None, None) => {}
         }
+        if let Some(p) = picture {
+            // The channels that show it are already in the material.
+            o.material.pictures.push((OWN_PICTURE, p));
+        }
         o.visible = d.visible;
         o.locked = d.locked;
         objects.push(o);
@@ -527,6 +602,49 @@ fn read_entry<R: Read + Seek>(
 }
 
 // ------------------------------------------------------------------ meshes
+
+fn encode_picture(image: &Preview) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut enc = png::Encoder::new(&mut out, image.width as u32, image.height as u32);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let rgba: Vec<u8> = image
+        .rgb
+        .iter()
+        .zip(&image.mask)
+        .flat_map(|(&[r, g, b], &a)| [r, g, b, a])
+        .collect();
+    let mut writer = enc.write_header().context("can't encode a picture")?;
+    writer
+        .write_image_data(&rgba)
+        .context("can't encode a picture")?;
+    writer.finish().context("can't encode a picture")?;
+    Ok(out)
+}
+
+/// Reads a picture as [`encode_picture`] writes them.
+fn decode_picture(bytes: &[u8]) -> Result<Arc<Preview>> {
+    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut reader = decoder.read_info().context("not a PNG")?;
+    let info = reader.info();
+    let (width, height) = (info.width, info.height);
+    ensure!(
+        info.color_type == png::ColorType::Rgba
+            && info.bit_depth == png::BitDepth::Eight
+            && (1..=MAX_PICTURE_SIDE).contains(&width)
+            && (1..=MAX_PICTURE_SIDE).contains(&height),
+        "unexpected picture format"
+    );
+    let mut rgba = vec![0; width as usize * height as usize * 4];
+    reader.next_frame(&mut rgba).context("cut short")?;
+    let pixels = rgba.as_chunks::<4>().0;
+    Ok(Arc::new(Preview {
+        width: width as usize,
+        height: height as usize,
+        rgb: pixels.iter().map(|&[r, g, b, _]| [r, g, b]).collect(),
+        mask: pixels.iter().map(|p| p[3]).collect(),
+    }))
+}
 
 const MESH_MAGIC: &[u8; 8] = b"VYMESH\x00\x01";
 
@@ -680,6 +798,7 @@ mod tests {
         a.material = ObjectMaterial::from_preset(
             "Metals",
             &vybe_formats::material::MaterialPreset {
+                pictures: Vec::new(),
                 id: 3,
                 name: "Polished Gold".into(),
                 material: Material {
@@ -930,6 +1049,56 @@ mod tests {
         assert!(read_zip(Cursor::new(&huge), &mut TestAssets { known: vec![] }).is_err());
     }
 
+    #[test]
+    fn the_users_pictures_are_stored_and_bryces_are_not() {
+        let image = Arc::new(Preview {
+            width: 2,
+            height: 1,
+            rgb: vec![[9, 8, 7], [6, 5, 4]],
+            mask: vec![255, 0],
+        });
+        let picture = Picture {
+            texture: PictureTexture {
+                name: "label".into(),
+                mapping: 2,
+                scale: [0.08, 0.04, 0.08],
+                image: 0,
+            },
+            image: image.clone(),
+        };
+        let mut sc = scene(&sample());
+        sc.objects[0].material.set_picture(picture.clone());
+        sc.objects[0].material.set_picture_see_through(true);
+        // One that came from a scene file, on another object.
+        sc.objects[1].material.pictures = vec![(7, picture.clone())];
+        let p = Project {
+            scene: &sc,
+            camera: None,
+            thumbnail: None,
+        };
+        let bytes = write_zip(Cursor::new(Vec::new()), &p).unwrap().into_inner();
+        let z = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
+        let stored: Vec<String> = z
+            .file_names()
+            .filter_map(|n| n.ok())
+            .map(|n| n.into_owned())
+            .filter(|n| n.starts_with("pictures/"))
+            .collect();
+        assert_eq!(stored, ["pictures/0.png"], "only the user's own");
+        let assets = &mut TestAssets {
+            known: vec!["cd/OBJ Models/oldtree.obj"],
+        };
+        let l = read_zip(Cursor::new(&bytes), assets).unwrap();
+        let m = &l.scene.objects[0].material;
+        assert_eq!(m.own_picture(), Some(&picture));
+        assert!(m.picture_sees_through());
+        assert!(l.scene.objects[1].material.pictures.is_empty());
+
+        assert!(decode_picture(b"junk").is_err());
+        let png = encode_picture(&image).unwrap();
+        assert!(decode_picture(&png[..png.len() / 2]).is_err());
+    }
+
     /// Writes a scene.json by hand, as an older or damaged file would have it.
     fn with_scene_json(version: u32, objects: &str) -> Vec<u8> {
         let mut buf = Cursor::new(Vec::new());
@@ -988,7 +1157,7 @@ mod tests {
         assert_eq!(ball["material"]["preset"]["id"], 3);
         let m: Manifest =
             serde_json::from_slice(&read_entry(&mut zip, MANIFEST, MAX_JSON).unwrap()).unwrap();
-        assert_eq!(m.version, 4);
+        assert_eq!(m.version, 5);
     }
 
     #[test]

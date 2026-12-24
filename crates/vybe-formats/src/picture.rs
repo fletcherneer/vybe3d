@@ -3,6 +3,8 @@
 
 use std::sync::Arc;
 
+use vybe_ccmf::{CcmfFile, Resource};
+
 use crate::preview::Preview;
 use crate::reader::Payload;
 use crate::{Error, Result};
@@ -75,6 +77,27 @@ impl PictureTexture {
             image: p.u32(IMAGE_ID),
         })
     }
+}
+
+/// The picture texture stored as resource `r` of `file`, with its image. `None` when the image
+/// is missing or damaged, so that the rest of the file still opens.
+pub(crate) fn load(
+    file: &CcmfFile,
+    resources: &[Resource],
+    r: &Resource,
+) -> Result<Option<Picture>> {
+    let texture = PictureTexture::decode(&file.resource_data(r)?)?;
+    let Some(image) = resources
+        .iter()
+        .find(|i| i.type_name == "C3dCImage" && i.id == texture.image)
+    else {
+        return Ok(None);
+    };
+    let image = decode_image(&file.resource_data(image)?, &file.entry(image.aux_entry)?);
+    Ok(image.ok().map(|image| Picture {
+        texture,
+        image: Arc::new(image),
+    }))
 }
 
 /// Decodes a `C3dCImage`: `header` is the resource's second entry (always big-endian), `data`

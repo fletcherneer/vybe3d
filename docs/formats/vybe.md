@@ -9,15 +9,17 @@ A standard zip archive (deflate) with the extension `.vybe`. Any zip tool can op
 
 | Entry            | Required | Contents                                                       |
 |------------------|----------|----------------------------------------------------------------|
-| `manifest.json`  | yes      | `{"format": "vybe3d project", "version": 4, "generator": "vybe3d 0.1.0"}` |
+| `manifest.json`  | yes      | `{"format": "vybe3d project", "version": 5, "generator": "vybe3d 0.1.0"}` |
 | `scene.json`     | yes      | the scene (below)                                              |
 | `thumbnail.png`  | no       | RGBA/RGB PNG of the viewport at save time, ≤ 320 px wide (Open Recent shows it) |
 | `meshes/<n>.mesh`| no       | geometry for `embedded` objects (below)                        |
+| `pictures/<n>.png`| no      | the user's own pictures (8-bit RGBA, at most 2048 px a side)   |
 
 Readers refuse a `format` other than `"vybe3d project"`. They also refuse a `version` newer
 than the one they write, with a "made by a newer vybe3d" message. Version 2 added object
-materials; version 1 files still load (below). Version 3 added infinite planes, version 4 object skew, `ground` and lights. Entries they don't know are
-ignored. Size caps: JSON 64 MiB, a mesh 1 GiB, the thumbnail 8 MiB.
+materials; version 1 files still load (below). Version 3 added infinite planes, version 4 object skew, `ground` and lights, version 5 pictures. Entries they don't know are
+ignored. Size caps: JSON 64 MiB, a mesh 1 GiB, the thumbnail 8 MiB,
+a picture 64 MiB.
 
 Saving is atomic. The writer writes `<file>.saving` next to the target and then renames it over
 the target, so a crash never leaves a half-written project.
@@ -76,6 +78,13 @@ the target, so a crash never leaves a half-written project.
   library is missing.
   Texture references are resource ids in the preset's library: the textures themselves are
   never stored in the project.
+- `material.picture` (optional, version 5) is the picture the user put on the object:
+  `{"name": "label", "mapping": 2, "scale": [0.04, 0.04, 0.04], "image": "pictures/0.png"}`.
+  `mapping` is 2 (around the shape) or 0 (flat), and `scale` × 25 is the number of repeats
+  across and up. The channels that show it are in `material.material`, as texture references
+  with id 4294967295. Objects showing the same image share one entry. Pictures that came from
+  Bryce files are never written; those of a library preset are read from the library again
+  after opening.
 - Version 1 objects have `"color": [r, g, b]` instead of `material`. They load as Bryce's default
   material in that colour. An object with neither gets the default for its geometry.
 - `visible` defaults to `true` and `locked` to `false`.
@@ -97,7 +106,7 @@ Library assets are **referenced, never embedded**: project files contain no Bryc
 they can be shared freely. A reader resolves the path against its own data directory and
 accepts only plain path components (no `..`, no root). If the asset is missing, the object
 loads as a placeholder box and keeps its `library` source, so saving again doesn't lose the link.
-Files imported from outside the library are embedded. Objects that share one mesh share one
+Files imported from outside the library are embedded, as are the user's own pictures. Objects that share one mesh share one
 entry.
 
 ## `.mesh` blob (little-endian)

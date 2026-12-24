@@ -181,13 +181,16 @@ size, big-endian in every file: the tag `imgeiv32`, then at 0x08 channels (4), 0
 the texture-space point. It repeats every 1, v runs upwards (row = (1 − v) × height), the four
 nearest pixels are blended, and the fourth byte is the texture's value (alpha).
 
-**How the point is made** is not decoded; vybe3d's version is measured against Bryce's renders
-of the CD scenes. Parametric modes (2, 3) wrap the surface: u once around the y axis, starting a
-quarter turn from our atan2(x, z) (Earth's continents), v from bottom to top; cubes take the
-whole image on each face. A surface is two half widths, and each half width holds 12.5 × scale
-repeats (AnimateTutor's umbrella; CameraScene's towel, a World Space mapping, gives the same
-constant). A zero scale shows the image once. Other modes project the point along z. Still off:
-where the beach ball's shell sits, and modes 6, 9 and 10 aren't checked.
+**How the point is made** is not decoded; vybe3d's version (`vybe_render::mapping::PictureFrame`,
+mirrored in `scene.wgsl`) is measured against Bryce's renders of the CD scenes. Parametric modes
+(2, 3) wrap by shape: round spheres, cylinders, cones and the rest once around the y axis,
+starting a quarter turn from atan2(x, z) (Earth's continents), v from bottom to top; flat shapes
+from above. A surface is two half widths, and each half width holds 12.5 × scale repeats
+(AnimateTutor's umbrella; CameraScene's towel, a World Space mapping, gives the same constant).
+A zero scale shows the image once. Other modes project the point along z (from above on flat
+objects). The layout on cube faces, and keeping v just inside the top and bottom edges, are
+vybe3d's own choices, not measured. Still off: where the beach ball's shell sits, and modes 6, 9
+and 10 aren't checked.
 
 ## Enumerations (from the editor UI resources in `prog/Data/dteditors.dat`, `menu` resources)
 - **Noise type**: as in the kernel table above.

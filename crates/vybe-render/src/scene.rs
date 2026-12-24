@@ -16,9 +16,7 @@ use vybe_formats::texture::Texture;
 use vybe_materials::{Env, Sample, Tables, TextureEval};
 
 use crate::bvh::{Bvh, Triangle};
-use crate::mapping::{
-    MappingSpace, bounds, is_world_mapping, mapping_scale, surface_point, texture_point,
-};
+use crate::mapping::{MappingSpace, PictureFrame, bounds, texture_point};
 use crate::sky::Background;
 
 /// Sky flag: the sky's colour also lights surfaces from above (`docs/formats/sky.md`).
@@ -55,6 +53,8 @@ pub(crate) struct RenderObject {
     shape: Option<Primitive>,
     /// The object's scale, for world mappings of pictures.
     scale: Vec3,
+    /// An infinite plane, which tiles pictures.
+    plane: bool,
     /// The object's own bounds (object space), for texture altitude.
     pub local_min: Vec3,
     pub local_max: Vec3,
@@ -188,6 +188,7 @@ impl RenderScene {
                         texture,
                     ),
                     pictures: object_pictures(&o.material),
+                    plane: true,
                     shape: Some(Primitive::Square),
                     scale: Vec3::ONE,
                     material: o.material.material.clone(),
@@ -229,6 +230,7 @@ impl RenderScene {
                     texture,
                 ),
                 pictures: object_pictures(&o.material),
+                plane: false,
                 shape: match o.source {
                     Source::Primitive(p) => Some(p),
                     _ => None,
@@ -312,30 +314,15 @@ impl RenderScene {
 /// What a picture texture gives at object-space point `p`. Its alpha is the value channel.
 fn picture_sample(picture: &Picture, object: &RenderObject, p: Vec3) -> Sample {
     let t = &picture.texture;
-    let bounds = (object.local_min, object.local_max);
-    // A zero scale shows the image once across the surface.
-    let repeats = |i: usize, halves: f64| match t.scale[i] {
-        s if s.is_finite() && s != 0.0 => s * mapping_scale::PICTURE * halves,
-        _ => 1.0,
-    };
-    // Parametric and Parametric Scaled follow the surface; the rest project along z.
-    let (u, v) = if matches!(t.mapping, 2 | 3) {
-        let (u, v) = surface_point(object.shape, bounds, p);
-        (u * repeats(0, 2.0), v * repeats(1, 2.0))
-    } else {
-        // In half widths: the world's for world mappings, else the object's own.
-        let m = if is_world_mapping(t.mapping) {
-            let space = MappingSpace::new(t.mapping, bounds, object.scale);
-            (p - space.origin) * space.units
-        } else {
-            let half = ((bounds.1 - bounds.0).max_element() * 0.5).max(1e-6);
-            (p - (bounds.0 + bounds.1) * 0.5) / half
-        };
-        (
-            f64::from(m.x) * repeats(0, 1.0),
-            f64::from(m.y) * repeats(1, 1.0),
-        )
-    };
+    let frame = PictureFrame::new(
+        t.mapping,
+        t.scale,
+        object.shape,
+        (object.local_min, object.local_max),
+        object.scale,
+        object.plane,
+    );
+    let (u, v) = frame.uv(p);
     let [r, g, b, a] = picture.sample(u, v);
     Sample {
         color: [r, g, b].map(|c| (c * 255.0).round() as u8),

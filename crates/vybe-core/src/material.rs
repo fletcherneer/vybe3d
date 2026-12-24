@@ -9,6 +9,33 @@ use vybe_formats::texture::Texture;
 
 use crate::project::PresetRef;
 
+/// The id of the picture the user put on an object themselves (see
+/// [`ObjectMaterial::set_picture`]). Pictures from Bryce files have other ids; only the user's
+/// own is saved in projects.
+pub const OWN_PICTURE: u32 = u32::MAX;
+
+/// Bryce's material flag for "channels may read textures".
+const FLAG_TEXTURED: u32 = 0x40;
+
+/// How many times a picture repeats across an object per unit of its texture's scale
+/// (measured against Bryce's renders: docs/formats/texture.md).
+pub const PICTURE_REPEATS_PER_SCALE: f64 = 25.0;
+
+/// Mapping mode that wraps a picture around the shape (Bryce's Parametric).
+pub const PICTURE_WRAP: u32 = 2;
+/// Mapping mode that lays a picture flat on the object from one side (Object Space).
+pub const PICTURE_FLAT: u32 = 0;
+
+/// Which channels a material's picture drives.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PictureUse<'a> {
+    pub picture: &'a Picture,
+    pub diffuse: bool,
+    pub ambient: bool,
+    /// The image's transparent parts are see-through.
+    pub transparency: bool,
+}
+
 /// The material on one object.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ObjectMaterial {
@@ -52,7 +79,7 @@ impl ObjectMaterial {
             material: p.material.clone(),
             preview_color: p.preview.as_ref().map(preview_color),
             textures: Vec::new(),
-            pictures: Vec::new(),
+            pictures: p.pictures.clone(),
         }
     }
 
@@ -64,6 +91,97 @@ impl ObjectMaterial {
     /// A picture that came with the material (see [`ObjectMaterial::pictures`]).
     pub fn picture(&self, id: u32) -> Option<&Picture> {
         self.pictures.iter().find(|(i, _)| *i == id).map(|(_, p)| p)
+    }
+
+    /// The user's own picture, if they put one on.
+    pub fn own_picture(&self) -> Option<&Picture> {
+        self.picture(OWN_PICTURE)
+    }
+
+    pub fn own_picture_mut(&mut self) -> Option<&mut Picture> {
+        self.pictures
+            .iter_mut()
+            .find(|(i, _)| *i == OWN_PICTURE)
+            .map(|(_, p)| p)
+    }
+
+    /// Covers the object with `picture`, replacing the one it had: its colours give the diffuse
+    /// and ambient colours.
+    pub fn set_picture(&mut self, picture: Picture) {
+        let see_through = self.picture_sees_through();
+        self.remove_picture();
+        self.pictures.push((OWN_PICTURE, picture));
+        let m = &mut self.material;
+        for c in [&mut m.diffuse_color, &mut m.ambient_color] {
+            c.source = Source::Column(0);
+            c.textures = [Some(TextureRef::Picture(OWN_PICTURE)), None, None];
+        }
+        m.flags |= FLAG_TEXTURED;
+        if see_through {
+            self.set_picture_see_through(true);
+        }
+    }
+
+    /// Whether the user's picture cuts the surface away where the image is transparent.
+    pub fn picture_sees_through(&self) -> bool {
+        let t = &self.material.transparency;
+        t.source.is_textured() && t.textures[0] == Some(TextureRef::Picture(OWN_PICTURE))
+    }
+
+    pub fn set_picture_see_through(&mut self, on: bool) {
+        if on == self.picture_sees_through() || self.own_picture().is_none() {
+            return;
+        }
+        let t = &mut self.material.transparency;
+        if on {
+            t.source = Source::Column(0);
+            t.textures = [Some(TextureRef::Picture(OWN_PICTURE)), None, None];
+            // The image alone decides what shows.
+            t.value = 0.0;
+        } else {
+            t.source = Source::Own;
+            t.textures = [None; 3];
+        }
+    }
+
+    /// Takes the user's picture off: the channels it drove go back to their own settings.
+    pub fn remove_picture(&mut self) {
+        self.pictures.retain(|(i, _)| *i != OWN_PICTURE);
+        let own = Some(TextureRef::Picture(OWN_PICTURE));
+        let m = &mut self.material;
+        for c in [&mut m.diffuse_color, &mut m.ambient_color] {
+            if c.textures[0] == own {
+                c.source = Source::Own;
+                c.textures = [None; 3];
+            }
+        }
+        if m.transparency.textures[0] == own {
+            m.transparency.source = Source::Own;
+            m.transparency.textures = [None; 3];
+        }
+    }
+
+    /// The picture the viewport draws and the channels that take it: the diffuse colour's, else
+    /// the ambient colour's, else the transparency's.
+    pub fn picture_use(&self) -> Option<PictureUse<'_>> {
+        let m = &self.material;
+        let of = |source: Source, slots: &vybe_formats::material::Slots| match slots[0] {
+            Some(TextureRef::Picture(id)) if source.is_textured() => Some(id),
+            _ => None,
+        };
+        let channels = [
+            of(m.diffuse_color.source, &m.diffuse_color.textures),
+            of(m.ambient_color.source, &m.ambient_color.textures),
+            of(m.transparency.source, &m.transparency.textures),
+        ];
+        let id = channels.iter().flatten().next().copied()?;
+        let [diffuse, ambient, transparency] = channels.map(|c| c == Some(id));
+        Some(PictureUse {
+            picture: self.picture(id)?,
+            diffuse,
+            ambient,
+            transparency,
+        })
     }
 
     /// The material a new object starts with: Bryce's default, except that geometry with colours
@@ -320,6 +438,7 @@ mod tests {
 
     fn preset(name: &str, m: Material, p: Option<Preview>) -> MaterialPreset {
         MaterialPreset {
+            pictures: Vec::new(),
             id: 1,
             name: name.into(),
             material: m,
@@ -374,6 +493,49 @@ mod tests {
         // Without a preview the stored colour is all there is.
         let bare = ObjectMaterial::from_preset("Rocks", &preset("Rock", m, None));
         assert_eq!(bare.base_color(), [1.0; 3]);
+    }
+
+    #[test]
+    fn a_users_picture_goes_on_and_comes_off() {
+        let picture = |name: &str| Picture {
+            texture: vybe_formats::picture::PictureTexture {
+                name: name.into(),
+                mapping: PICTURE_WRAP,
+                scale: [0.04; 3],
+                image: 0,
+            },
+            image: std::sync::Arc::new(Preview {
+                width: 1,
+                height: 1,
+                rgb: vec![[1, 2, 3]],
+                mask: vec![0],
+            }),
+        };
+        let mut m = ObjectMaterial::default();
+        let before = m.clone();
+        assert_eq!(m.picture_use(), None);
+        m.set_picture_see_through(true);
+        assert_eq!(m, before, "nothing to see through without a picture");
+
+        m.set_picture(picture("a"));
+        let u = m.picture_use().unwrap();
+        assert!(u.diffuse && u.ambient && !u.transparency);
+        assert!(m.material.flags & FLAG_TEXTURED != 0);
+        m.set_picture_see_through(true);
+        assert!(m.picture_use().unwrap().transparency);
+        // Replacing keeps one picture, and the see-through choice.
+        m.set_picture(picture("b"));
+        assert_eq!(m.pictures.len(), 1);
+        assert_eq!(m.own_picture().unwrap().texture.name, "b");
+        assert!(m.picture_sees_through());
+        m.set_picture_see_through(false);
+        assert!(!m.picture_use().unwrap().transparency);
+
+        m.remove_picture();
+        assert_eq!(m.picture_use(), None);
+        assert!(m.pictures.is_empty());
+        assert_eq!(m.material.diffuse_color.source, Source::Own);
+        assert_eq!(m.material.textures().count(), 0);
     }
 
     #[test]

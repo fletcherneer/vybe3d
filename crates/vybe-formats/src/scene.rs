@@ -2,13 +2,12 @@
 //! sky, sun, materials and textures they use. Layout: `docs/formats/scene.md`.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use vybe_ccmf::{CcmfFile, Resource};
 
 use crate::Result;
 use crate::material::Material;
-use crate::picture::{Picture, PictureTexture, decode_image};
+use crate::picture::{self, Picture};
 use crate::reader::{Error, OBJECT_HEADER, Payload};
 use crate::sky::{Sky, SunLight};
 use crate::texture::Texture;
@@ -553,20 +552,10 @@ pub fn read(file: &CcmfFile) -> Result<Scene> {
         .map(|r| file.entry(r.aux_entry))
         .transpose()?
         .and_then(|d| decode_document_size(&d));
-    // A picture whose image is missing or damaged is left out: the rest still opens.
     let mut pictures = Vec::new();
     for r in resources.iter().filter(|r| r.type_name == "CPictTexture") {
-        let texture = PictureTexture::decode(&file.resource_data(r)?)?;
-        let Some(image) = resources
-            .iter()
-            .find(|i| i.type_name == "C3dCImage" && i.id == texture.image)
-        else {
-            continue;
-        };
-        if let Ok(image) = decode_image(&file.resource_data(image)?, &file.entry(image.aux_entry)?)
-        {
-            let image = Arc::new(image);
-            pictures.push((r.id, Picture { texture, image }));
+        if let Some(p) = picture::load(file, &resources, r)? {
+            pictures.push((r.id, p));
         }
     }
     Ok(Scene {

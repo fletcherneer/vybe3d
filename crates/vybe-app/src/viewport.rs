@@ -9,6 +9,8 @@ use vybe_formats::Rgb;
 use vybe_formats::sky::SkyMode;
 
 use crate::app::App;
+use vybe_render::mapping::PictureFrame;
+
 use crate::renderer;
 use crate::ui::theme;
 
@@ -102,6 +104,31 @@ impl Grab {
         let hit = o + d * t;
         Vec3::new(hit.x + self.offset.x, pos.y, hit.z + self.offset.z)
     }
+}
+
+/// The object's picture and how it lies on it, as the viewport draws it.
+fn draw_picture(o: &vybe_core::scene::Object) -> Option<renderer::DrawPicture> {
+    let u = o.material.picture_use()?;
+    let t = &u.picture.texture;
+    let shape = match o.source {
+        vybe_core::scene::Source::Primitive(p) => Some(p),
+        _ => None,
+    };
+    let frame = PictureFrame::new(
+        t.mapping,
+        t.scale,
+        shape,
+        (o.mesh.min, o.mesh.max),
+        o.scale,
+        o.is_infinite(),
+    );
+    Some(renderer::DrawPicture {
+        image: u.picture.image.clone(),
+        frame,
+        diffuse: u.diffuse,
+        ambient: u.ambient,
+        transparency: u.transparency,
+    })
 }
 
 /// A point of the viewport in normalised device coordinates (x, y in -1..1, y up), and the
@@ -246,6 +273,7 @@ impl App {
                     .volume(o.id)
                     .cloned()
                     .zip(o.material.texture_use()),
+                picture: draw_picture(o),
                 infinite: o.is_infinite(),
                 grid: o.plane_kind() == Some(vybe_core::plane::PlaneKind::Ground),
             })

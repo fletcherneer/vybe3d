@@ -4,8 +4,9 @@ use eframe::egui::{self, Sense, vec2};
 
 use super::*;
 use crate::app::Library;
-use vybe_core::material::ObjectMaterial;
-use vybe_formats::material::Source;
+use crate::document::Command;
+use vybe_core::material::{ObjectMaterial, PICTURE_FLAT, PICTURE_REPEATS_PER_SCALE, PICTURE_WRAP};
+use vybe_formats::material::{Source, TextureRef};
 
 impl App {
     pub(crate) fn properties_panel(&mut self, ui: &mut egui::Ui) {
@@ -52,7 +53,7 @@ impl App {
             };
         });
         ui.add_space(theme::SPACE_S);
-        let (mut ground, mut stand) = (false, false);
+        let (mut ground, mut stand, mut pick) = (false, false, false);
         ui.add_enabled_ui(!o.locked, |ui| {
             if plane.is_some() {
                 // A plane is level and endless: only its height can change.
@@ -61,6 +62,7 @@ impl App {
                         ui.add(egui::DragValue::new(&mut o.position.y).speed(0.25))
                     });
                 });
+                pick |= picture_editor(ui, &mut o.material, true);
                 material_editor(ui, library, &mut o.material);
                 return;
             }
@@ -96,6 +98,7 @@ impl App {
                 ui.checkbox(uniform, "Uniform size");
                 ui.end_row();
             });
+            pick |= picture_editor(ui, &mut o.material, false);
             material_editor(ui, library, &mut o.material);
             ui.add_space(theme::SPACE_S);
             ui.horizontal_wrapped(|ui| {
@@ -112,6 +115,9 @@ impl App {
         }
         if ground {
             o.drop_to_ground();
+        }
+        if pick {
+            self.command(Command::PickPicture);
         }
     }
 
@@ -278,7 +284,7 @@ fn material_editor(ui: &mut egui::Ui, library: &Library, m: &mut ObjectMaterial)
                 }
                 None => {
                     ui.strong(m.name());
-                    ui.weak("Pick one in Library → Materials");
+                    ui.weak("Pick one in Library > Materials");
                 }
             }
             if let Some((l, i)) = origin {
@@ -295,6 +301,7 @@ fn material_editor(ui: &mut egui::Ui, library: &Library, m: &mut ObjectMaterial)
         });
     });
     ui.add_space(theme::SPACE_S);
+    let mut picked_colour = false;
     let mat = &mut m.material;
     section(ui, "Material", |ui| {
         let diffuse = &mut mat.diffuse_color;
@@ -312,6 +319,7 @@ fn material_editor(ui: &mut egui::Ui, library: &Library, m: &mut ObjectMaterial)
         .changed();
         if changed {
             diffuse.source = Source::Own;
+            picked_colour = true;
         }
         slider(ui, "Diffusion", &mut mat.diffusion.value, 0.0..=1.0);
         slider(ui, "Ambience", &mut mat.ambience.value, 0.0..=1.0);
@@ -326,7 +334,93 @@ fn material_editor(ui: &mut egui::Ui, library: &Library, m: &mut ObjectMaterial)
             slider(ui, "Refraction", &mut mat.refraction, 0.0..=2.55);
         }
     });
-    if mat.textures().next().is_some() {
+    if mat
+        .textures()
+        .any(|t| matches!(t, TextureRef::Procedural(_)))
+    {
         ui.weak("Uses procedural textures, which can't be edited yet.");
     }
+    // A picked colour takes the whole picture off, not just its diffuse part.
+    if picked_colour && m.own_picture().is_some() {
+        let colour = m.material.diffuse_color.color;
+        m.remove_picture();
+        m.material.diffuse_color.color = colour;
+    }
+}
+
+/// How many times a picture may repeat across an object.
+const PICTURE_REPEAT_RANGE: std::ops::RangeInclusive<f64> = 0.1..=100.0;
+/// Repeats added per point dragged.
+const PICTURE_REPEAT_SPEED: f64 = 0.02;
+
+/// The picture on the selected object. Returns true to ask for an image file.
+fn picture_editor(ui: &mut egui::Ui, m: &mut ObjectMaterial, plane: bool) -> bool {
+    let (mut pick, mut remove) = (false, false);
+    let mut see_through = m.picture_sees_through();
+    let shows_another = m.picture_use().is_some();
+    section(ui, "Picture", |ui| {
+        let Some(p) = m.own_picture_mut() else {
+            ui.label("");
+            pick = ui
+                .button("Add picture…")
+                .on_hover_text("Put an image (PNG, JPEG or BMP) on this object")
+                .clicked();
+            ui.end_row();
+            if shows_another {
+                ui.label("");
+                ui.weak("Shows the material's own picture");
+                ui.end_row();
+            }
+            return;
+        };
+        row(ui, "Image", |ui| {
+            let size = format!("{} × {}", p.image.width, p.image.height);
+            ui.label(&p.texture.name).on_hover_text(size)
+        });
+        // An infinite plane always tiles the picture.
+        if !plane {
+            row(ui, "Wrap", |ui| {
+                ui.horizontal(|ui| {
+                    let mode = &mut p.texture.mapping;
+                    ui.selectable_value(mode, PICTURE_WRAP, "Around")
+                        .on_hover_text("Follow the shape");
+                    ui.selectable_value(mode, PICTURE_FLAT, "Flat")
+                        .on_hover_text("Project from the front (from above on flat shapes)");
+                })
+                .response
+            });
+        }
+        for (axis, label) in [(0, "Across"), (1, "Up")] {
+            row(ui, label, |ui| {
+                let mut n = p.texture.scale[axis] * PICTURE_REPEATS_PER_SCALE;
+                let r = ui.add(
+                    egui::DragValue::new(&mut n)
+                        .speed(PICTURE_REPEAT_SPEED)
+                        .range(PICTURE_REPEAT_RANGE)
+                        .suffix("×"),
+                );
+                if r.changed() {
+                    p.texture.scale[axis] = n / PICTURE_REPEATS_PER_SCALE;
+                }
+                r.on_hover_text("How many times the picture repeats")
+            });
+        }
+        if p.image.mask.iter().any(|&a| a < u8::MAX) {
+            ui.label("");
+            ui.checkbox(&mut see_through, "See-through parts")
+                .on_hover_text("Cut the object away where the image is transparent");
+            ui.end_row();
+        }
+        ui.label("");
+        ui.horizontal(|ui| {
+            pick = ui.button("Replace…").clicked();
+            remove = ui.button("Remove").clicked();
+        });
+        ui.end_row();
+    });
+    m.set_picture_see_through(see_through);
+    if remove {
+        m.remove_picture();
+    }
+    pick
 }

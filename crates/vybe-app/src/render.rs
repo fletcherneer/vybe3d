@@ -190,6 +190,7 @@ mod tests {
     #[test]
     fn textures_are_found_through_the_preset() {
         let preset = MaterialPreset {
+            pictures: Vec::new(),
             id: 1,
             name: "P".into(),
             material: Material::default(),
@@ -213,6 +214,7 @@ mod tests {
             ..Default::default()
         };
         let preset = MaterialPreset {
+            pictures: Vec::new(),
             id: 1,
             name: "P".into(),
             material: Material::default(),

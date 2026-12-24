@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use vybe_ccmf::CcmfFile;
 use vybe_core::plane::PlaneKind;
 use vybe_core::project::PresetRef;
+use vybe_core::scene::Scene;
 use vybe_formats::material::MaterialPreset;
+use vybe_formats::material::TextureRef;
 use vybe_formats::preview::Preview;
 use vybe_formats::sky::SkyPreset;
 
@@ -303,9 +305,27 @@ fn unique_names(names: Vec<String>) -> Vec<String> {
     out
 }
 
+/// Gives materials that came from a library preset the preset's pictures again (projects store
+/// only the user's own).
+pub fn restore_pictures(scene: &mut Scene, materials: &[MaterialLibrary]) {
+    for o in &mut scene.objects {
+        let m = &mut o.material;
+        let Some((l, i)) = m.preset.as_ref().and_then(|p| find_preset(materials, p)) else {
+            continue;
+        };
+        for (id, picture) in &materials[l].presets[i].pictures {
+            let used = m.material.textures().any(|t| t == TextureRef::Picture(*id));
+            if used && m.picture(*id).is_none() {
+                m.pictures.push((*id, picture.clone()));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vybe_core::material::ObjectMaterial;
 
     fn materials(name: &str, flags: &[u32]) -> MaterialLibrary {
         PresetLibrary {
@@ -314,6 +334,7 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(i, &f)| MaterialPreset {
+                    pictures: Vec::new(),
                     id: i as u32,
                     name: format!("M{i}"),
                     material: vybe_formats::material::Material {
@@ -325,6 +346,48 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn preset_pictures_come_back_after_opening_a_project() {
+        use vybe_formats::material::Source;
+        use vybe_formats::picture::{Picture, PictureTexture};
+
+        let picture = Picture {
+            texture: PictureTexture {
+                name: "bricks".into(),
+                mapping: 2,
+                scale: [0.04; 3],
+                image: 5,
+            },
+            image: std::sync::Arc::new(vybe_formats::preview::Preview {
+                width: 1,
+                height: 1,
+                rgb: vec![[1, 2, 3]],
+                mask: vec![255],
+            }),
+        };
+        let mut libs = [materials("Metals", &[0x40])];
+        let preset = &mut libs[0].presets[0];
+        preset.material.diffuse_color.source = Source::Column(0);
+        preset.material.diffuse_color.textures[0] = Some(TextureRef::Picture(5));
+        preset.pictures = vec![(5, picture.clone())];
+
+        let mut object =
+            vybe_core::scene::Object::new("a", vybe_core::mesh::Primitive::Cube.mesh(), 1.0);
+        object.material = ObjectMaterial::from_preset("Metals", &libs[0].presets[0]);
+        // As a project loads it: the preset is named, its picture isn't stored.
+        object.material.pictures.clear();
+        let mut scene = Scene::default();
+        scene.objects.push(object);
+        restore_pictures(&mut scene, &libs);
+        restore_pictures(&mut scene, &libs);
+        assert_eq!(scene.objects[0].material.pictures, [(5, picture)]);
+
+        // An unknown preset is left alone.
+        scene.objects[0].material.pictures.clear();
+        restore_pictures(&mut scene, &[]);
+        assert!(scene.objects[0].material.pictures.is_empty());
     }
 
     #[test]

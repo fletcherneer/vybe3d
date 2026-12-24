@@ -28,8 +28,11 @@ What works today:
 - **Textures:** the procedural textures in Bryce's materials are drawn in the viewport (colour,
   ambient glow, highlight colour, bumps and see-through patterns like clouds). Most of the CD's textures match Bryce's
   own previews closely, and a few of the rarer colour modes and noise types are still
-  approximations. The viewport softens very fine detail, and picture textures show only in
-  ray-traced renders
+  approximations. The viewport softens very fine detail
+- **Your own pictures:** put a PNG, JPEG or BMP image on any shape, model, terrain or plane, with
+  **Add picture…** in Properties. Wrap it around the shape or lay it flat, choose how many times
+  it repeats, and cut away its transparent parts. It shows in the viewport and in renders.
+  Materials that come with picture textures draw theirs too
 - **Shapes and models:** built-in primitives, the CD's models and terrain maps, and your own
   OBJ, DXF and greyscale TIFF files
 - **Infinite planes:** ground, water and cloud planes that run to the horizon, from Shapes →
@@ -53,7 +56,7 @@ What works today:
   File → Export Image… or the command line
 - **Bryce scenes (early):** File → Open reads Bryce's `.br3` scene files: shapes, groups,
   terrains, water slabs, radial lights and spotlights, materials and their procedural
-  textures, picture textures (in renders; how they wrap a shape is close but not exact), the
+  textures, picture textures (how they wrap a shape is close but not exact), the
   sky and the camera Bryce renders from. Imported meshes aren't read yet (the status line says
   what was left out). Saving the scene
   as a project doesn't keep its textures yet. Terrains from a scene in your library are saved
@@ -61,8 +64,7 @@ What works today:
 
 Still to come, roughly in this order:
 
-- Picture textures in library materials and the viewport, the Material Lab and the texture
-  editor
+- The Material Lab and the texture editor
 - Volume materials (cloud and smoke filling an object)
 - Terrain editing
 - The rest of Bryce's scenes: imported meshes
@@ -164,7 +166,7 @@ A few things to know:
 `.vybe` files **link** to the Bryce models and terrains they use instead of copying them in.
 A project saved from one of the CD's scenes still holds that scene's layout and settings.
 Anyone who opens your project sees those assets only if they've imported their own CD;
-otherwise boxes stand in for them. Your own models are stored inside the project.
+otherwise boxes stand in for them. Your own models and pictures are stored inside the project.
 
 A project does include its sky's and its objects' material settings (a few dozen numbers each,
 as Bryce's own scene files did) and a small preview image. Bryce's material preview pictures

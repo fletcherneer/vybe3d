@@ -5,7 +5,12 @@ use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::error::{Context, Result, bail};
+use vybe_formats::picture::{Picture, PictureTexture};
+use vybe_formats::preview::Preview;
+
+use crate::material::{PICTURE_REPEATS_PER_SCALE, PICTURE_WRAP};
+
+use crate::error::{Context, Result, bail, ensure};
 use glam::Vec3;
 use vybe_formats::{dxf, tiff};
 
@@ -85,6 +90,54 @@ pub fn load(path: &Path) -> Result<Arc<Mesh>> {
         Some(AssetKind::Model) => load_obj(path),
         None => bail!("unsupported file type: {}", path.display()),
     }
+}
+
+/// The image files [`load_picture`] reads.
+pub const PICTURE_EXTENSIONS: [&str; 4] = ["png", "jpg", "jpeg", "bmp"];
+
+/// Larger pictures are scaled down to fit this many pixels on a side.
+pub const MAX_PICTURE_SIDE: u32 = 2048;
+/// Images with a side longer than this aren't read at all.
+const MAX_PICTURE_SOURCE: u32 = 16_384;
+/// How many times a new picture repeats across an object, along each axis.
+const NEW_PICTURE_REPEATS: f64 = 1.0;
+
+/// Reads an image file as a picture to put on an object: wrapped around it, shown once.
+pub fn load_picture(path: &Path) -> Result<Picture> {
+    let what = || format!("can't read the picture {}", path.display());
+    let mut reader = image::ImageReader::open(path)
+        .with_context(what)?
+        .with_guessed_format()
+        .with_context(what)?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_PICTURE_SOURCE);
+    limits.max_image_height = Some(MAX_PICTURE_SOURCE);
+    reader.limits(limits);
+    let mut decoded = reader.decode().with_context(what)?;
+    if decoded.width().max(decoded.height()) > MAX_PICTURE_SIDE {
+        decoded = decoded.thumbnail(MAX_PICTURE_SIDE, MAX_PICTURE_SIDE);
+    }
+    let rgba = decoded.into_rgba8();
+    let (width, height) = (rgba.width() as usize, rgba.height() as usize);
+    ensure!(width > 0 && height > 0, "{} is empty", path.display());
+    let scale = NEW_PICTURE_REPEATS / PICTURE_REPEATS_PER_SCALE;
+    Ok(Picture {
+        texture: PictureTexture {
+            name: path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            mapping: PICTURE_WRAP,
+            scale: [scale; 3],
+            image: 0,
+        },
+        image: Arc::new(Preview {
+            width,
+            height,
+            rgb: rgba.pixels().map(|p| [p[0], p[1], p[2]]).collect(),
+            mask: rgba.pixels().map(|p| p[3]).collect(),
+        }),
+    })
 }
 
 fn is_ext(p: &Path, e: &str) -> bool {
@@ -451,6 +504,40 @@ fn hsv(h: f32, s: f32, v: f32) -> [f32; 3] {
         v - v * s * k.min(4.0 - k).clamp(0.0, 1.0)
     };
     [k(5.0), k(3.0), k(1.0)]
+}
+
+#[cfg(test)]
+mod picture_tests {
+    use super::*;
+
+    #[test]
+    fn pictures_load_with_their_alpha_and_big_ones_shrink() {
+        let dir = std::env::temp_dir().join(format!("vybe-picture-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let small = dir.join("Label.png");
+        image::RgbaImage::from_fn(2, 1, |x, _| image::Rgba([x as u8, 2, 3, x as u8 * 255]))
+            .save(&small)
+            .unwrap();
+        let p = load_picture(&small).unwrap();
+        assert_eq!((p.image.width, p.image.height), (2, 1));
+        assert_eq!(p.image.rgb, [[0, 2, 3], [1, 2, 3]]);
+        assert_eq!(p.image.mask, [0, 255]);
+        assert_eq!(p.texture.name, "Label");
+        assert_eq!(p.texture.mapping, PICTURE_WRAP);
+
+        // A JPEG, too wide: scaled to fit, keeping its shape; no alpha means solid.
+        let wide = dir.join("wide.jpg");
+        image::RgbImage::new(4096, 64).save(&wide).unwrap();
+        let p = load_picture(&wide).unwrap();
+        assert_eq!((p.image.width, p.image.height), (2048, 32));
+        assert!(p.image.mask.iter().all(|&a| a == 255));
+
+        let junk = dir.join("junk.png");
+        std::fs::write(&junk, b"not an image").unwrap();
+        assert!(load_picture(&junk).is_err());
+        assert!(load_picture(&dir.join("missing.png")).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 #[cfg(test)]
