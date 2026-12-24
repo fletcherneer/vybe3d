@@ -3,6 +3,7 @@
 
 use vybe_formats::Rgb;
 use vybe_formats::material::{Material, MaterialPreset, Source, TextureRef};
+use vybe_formats::picture::Picture;
 use vybe_formats::preview::Preview;
 use vybe_formats::texture::Texture;
 
@@ -23,6 +24,8 @@ pub struct ObjectMaterial {
     /// its materials' textures itself. Looked up before the preset's library. Not saved in
     /// projects yet.
     pub textures: Vec<(u32, Texture)>,
+    /// Picture textures that came with the material, likewise. Only the ray tracer draws them.
+    pub pictures: Vec<(u32, Picture)>,
 }
 
 impl Default for ObjectMaterial {
@@ -33,6 +36,7 @@ impl Default for ObjectMaterial {
             material: Material::default(),
             preview_color: None,
             textures: Vec::new(),
+            pictures: Vec::new(),
         }
     }
 }
@@ -48,12 +52,18 @@ impl ObjectMaterial {
             material: p.material.clone(),
             preview_color: p.preview.as_ref().map(preview_color),
             textures: Vec::new(),
+            pictures: Vec::new(),
         }
     }
 
     /// A texture that came with the material (see [`ObjectMaterial::textures`]).
     pub fn texture(&self, id: u32) -> Option<&Texture> {
         self.textures.iter().find(|(i, _)| *i == id).map(|(_, t)| t)
+    }
+
+    /// A picture that came with the material (see [`ObjectMaterial::pictures`]).
+    pub fn picture(&self, id: u32) -> Option<&Picture> {
+        self.pictures.iter().find(|(i, _)| *i == id).map(|(_, p)| p)
     }
 
     /// The material a new object starts with: Bryce's default, except that geometry with colours

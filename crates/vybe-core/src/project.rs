@@ -236,6 +236,7 @@ impl From<MaterialDoc> for ObjectMaterial {
             material: d.material,
             preview_color: d.preview_color,
             textures: Vec::new(),
+            pictures: Vec::new(),
         }
         .sanitized()
     }

@@ -3,6 +3,7 @@
 //! the ray tracer.
 
 use glam::Vec3;
+use vybe_core::mesh::Primitive;
 use vybe_core::scene::DEFAULT_OBJECT_SCALE;
 
 /// Texture-space units per unit of mapping space, before the texture's own scale, by Bryce's
@@ -17,6 +18,10 @@ pub mod mapping_scale {
     pub const WORLD: f64 = 1.0;
     /// Parametric, drawn in object space (a volume has no surface coordinates).
     pub const PARAMETRIC: f64 = 0.2;
+    /// Pictures: repeats of the image, per unit of the texture's scale, across one half width
+    /// of the object (or of a default-sized object, in world mappings). A whole surface is two
+    /// half widths. Measured on AnimateTutor's umbrella and CameraScene's towel.
+    pub const PICTURE: f64 = 12.5;
 }
 
 /// Bryce's mapping modes (the texture's base block) that are measured in world units.
@@ -61,6 +66,37 @@ pub fn bounds(points: &[Vec3]) -> (Vec3, Vec3) {
         return (Vec3::splat(-1.0), Vec3::splat(1.0));
     };
     it.fold((first, first), |(lo, hi), p| (lo.min(p), hi.max(p)))
+}
+
+/// Where an object-space point falls on the surface of `shape`, for Parametric picture
+/// textures: `u` goes once around (the y axis) and `v` from bottom to top, both 0..1. A cube
+/// is mapped face by face, and flat shapes across their own x and z. Other meshes are wrapped
+/// like a cylinder.
+pub fn surface_point(shape: Option<Primitive>, (min, max): (Vec3, Vec3), p: Vec3) -> (f64, f64) {
+    let half = ((max - min) * 0.5).max(Vec3::splat(1e-6));
+    let n = (p - (min + max) * 0.5) / half;
+    // Starts a quarter turn round, which puts the Earth scene's continents where Bryce has them.
+    let around = (n.x.atan2(n.z) / std::f32::consts::TAU + 0.75).fract();
+    let unit = |v: f32| (v + 1.0) * 0.5;
+    let (u, v) = match shape {
+        Some(Primitive::Sphere) => {
+            let flat = n.x.hypot(n.z);
+            (around, n.y.atan2(flat) / std::f32::consts::PI + 0.5)
+        }
+        Some(Primitive::Cube) => {
+            let a = n.abs();
+            if a.y >= a.x && a.y >= a.z {
+                (unit(n.x), unit(n.z))
+            } else if a.x >= a.z {
+                (unit(n.z), unit(n.y))
+            } else {
+                (unit(n.x), unit(n.y))
+            }
+        }
+        Some(Primitive::Disc | Primitive::Square) => (unit(n.x), unit(n.z)),
+        _ => (around, unit(n.y)),
+    };
+    (f64::from(u), f64::from(v))
 }
 
 /// Where an object-space point falls in texture space: into mapping space, then scaled by the
@@ -109,6 +145,39 @@ mod tests {
         let par = MappingSpace::new(2, b, Vec3::ONE);
         assert!((par.units.x * 10.0 - mapping_scale::PARAMETRIC as f32).abs() < 1e-6);
         assert_eq!(MappingSpace::new(99, b, Vec3::ONE), space);
+    }
+
+    #[test]
+    fn surfaces_wrap_by_shape() {
+        let b = (Vec3::splat(-1.0), Vec3::splat(1.0));
+        let at = |shape, p| surface_point(Some(shape), b, p);
+        let close =
+            |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6;
+        // Around a sphere or cone, a quarter turn in at +x; up from the bottom.
+        assert!(close(at(Primitive::Sphere, Vec3::Z), (0.75, 0.5)));
+        assert!(close(at(Primitive::Sphere, Vec3::Y), (0.75, 1.0)));
+        let rim = Vec3::new(-1.0, -1.0, 0.0);
+        assert!(close(at(Primitive::Cone, rim), (0.5, 0.0)));
+        // A cube's faces each take the whole image.
+        assert!(close(
+            at(Primitive::Cube, Vec3::new(0.0, 0.0, 1.0)),
+            (0.5, 0.5)
+        ));
+        assert!(close(
+            at(Primitive::Cube, Vec3::new(1.0, 0.5, -0.5)),
+            (0.25, 0.75)
+        ));
+        assert!(close(
+            at(Primitive::Cube, Vec3::new(0.5, 1.0, -0.5)),
+            (0.75, 0.25)
+        ));
+        assert!(close(
+            at(Primitive::Square, Vec3::new(1.0, 0.0, -1.0)),
+            (1.0, 0.0)
+        ));
+        // A flat box doesn't divide by zero.
+        let flat = surface_point(None, (Vec3::ZERO, Vec3::ZERO), Vec3::ZERO);
+        assert!(flat.0.is_finite() && flat.1.is_finite());
     }
 
     #[test]

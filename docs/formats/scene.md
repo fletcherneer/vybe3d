@@ -210,6 +210,5 @@ RenderTut, boo lean-waist, torus ballet) the Director. vybe3d picks the flagged 
 first `director` without flag 0x40, else the first `perspective`, else the first camera.
 
 ## Not decoded yet
-Terrain (`C3dHeightField`) and mesh (`C3dTriMeshType2`) geometry, the extra group word, light
-parameters, picture textures in scenes (`CPictTexture` + `C3dCImage`), and where the document settings (render
-size, current time) are kept.
+Mesh (`C3dTriMeshType2`) geometry, the extra group word, and the document settings other than the picture's size (current time and so on).
+Picture textures are in texture.md.

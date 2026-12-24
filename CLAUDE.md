@@ -36,7 +36,8 @@ crates/
                Bryce's own renders, our ground truth, docs/formats/preview.md); tiff (baseline reader:
                palette/grey/RGB(A), the tiff crate can't do palette); dxf (3DFACE meshes); scene (.br3:
                object tree, placement matrices, cameras + which one renders, torus radii, embedded
-               materials/textures/sky, docs/formats/scene.md). Planned: terrain/mesh/light payloads
+               materials/textures/sky, docs/formats/scene.md); picture (CPictTexture + C3dCImage images with
+               alpha, docs/formats/texture.md; drawn by the ray tracer only). Planned: terrain/mesh/light payloads
   vybe-noise   Bryce-compatible noise tables + lattice hashes (docs/formats/noise.md)
   vybe-import  builds the user's private asset library from THEIR OWN CD: image file, raw device or mounted
                folder; verifies it's the Bryce CD (data.1 holds "Bryce 3D.exe"), skips third-party installers,

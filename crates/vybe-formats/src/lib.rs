@@ -4,6 +4,7 @@
 pub mod dxf;
 pub mod material;
 pub mod pe;
+pub mod picture;
 pub mod preview;
 mod reader;
 pub mod scene;

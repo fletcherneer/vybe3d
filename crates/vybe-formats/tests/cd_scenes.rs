@@ -49,6 +49,18 @@ fn every_scene_decodes() {
     for p in &files {
         let s = read(p);
         assert!(s.size.is_some(), "{}: no document size", p.display());
+        // Every picture a material uses decodes.
+        for (_, m) in &s.materials {
+            for t in m.textures() {
+                if let vybe_formats::material::TextureRef::Picture(id) = t {
+                    assert!(
+                        s.pictures.iter().any(|(i, _)| *i == id),
+                        "{}: picture {id:#x}",
+                        p.display()
+                    );
+                }
+            }
+        }
         let what = p.display();
         // The standard views plus any saved camera positions (one may be linked into the
         // object tree instead).

@@ -7,13 +7,18 @@ use std::sync::Arc;
 use glam::{Mat3, Mat4, Vec3};
 use vybe_core::material::ObjectMaterial;
 use vybe_core::mesh::Mesh;
+use vybe_core::mesh::Primitive;
+use vybe_core::scene::Source;
 use vybe_core::scene::{BRYCE_UNIT, Light, LightKind, Scene, SceneSky};
 use vybe_formats::material::{Material, TextureRef};
+use vybe_formats::picture::Picture;
 use vybe_formats::texture::Texture;
 use vybe_materials::{Env, Sample, Tables, TextureEval};
 
 use crate::bvh::{Bvh, Triangle};
-use crate::mapping::{MappingSpace, bounds, texture_point};
+use crate::mapping::{
+    MappingSpace, bounds, is_world_mapping, mapping_scale, surface_point, texture_point,
+};
 use crate::sky::Background;
 
 /// Sky flag: the sky's colour also lights surfaces from above (`docs/formats/sky.md`).
@@ -45,6 +50,11 @@ pub(crate) struct RenderObject {
     pub normal_matrix: Mat3,
     pub material: Material,
     textures: Vec<ObjectTexture>,
+    pictures: Vec<(TextureRef, Picture)>,
+    /// The basic shape it is, for wrapping pictures around it.
+    shape: Option<Primitive>,
+    /// The object's scale, for world mappings of pictures.
+    scale: Vec3,
     /// The object's own bounds (object space), for texture altitude.
     pub local_min: Vec3,
     pub local_max: Vec3,
@@ -177,6 +187,9 @@ impl RenderScene {
                         Some(WORLD_MAPPING),
                         texture,
                     ),
+                    pictures: object_pictures(&o.material),
+                    shape: Some(Primitive::Square),
+                    scale: Vec3::ONE,
                     material: o.material.material.clone(),
                     local_min,
                     local_max,
@@ -215,6 +228,12 @@ impl RenderScene {
                     None,
                     texture,
                 ),
+                pictures: object_pictures(&o.material),
+                shape: match o.source {
+                    Source::Primitive(p) => Some(p),
+                    _ => None,
+                },
+                scale: o.scale,
                 material: o.material.material.clone(),
                 local_min,
                 local_max,
@@ -264,7 +283,7 @@ impl RenderScene {
         p: Vec3,
         n: Vec3,
     ) -> Vec<(TextureRef, Sample)> {
-        if object.textures.is_empty() {
+        if object.textures.is_empty() && object.pictures.is_empty() {
             return Vec::new();
         }
         let local = object.to_object.transform_point3(p);
@@ -274,6 +293,10 @@ impl RenderScene {
             slope: f64::from((1.0 - n.y.abs()).clamp(0.0, 1.0)),
             orientation: f64::from(n.z.atan2(n.x) / std::f32::consts::TAU + 0.5),
         };
+        let pictures = object
+            .pictures
+            .iter()
+            .map(|(reference, picture)| (*reference, picture_sample(picture, object, local)));
         object
             .textures
             .iter()
@@ -281,8 +304,60 @@ impl RenderScene {
                 let q = texture_point(local, &t.space, t.eval.texture().scale);
                 (t.reference, t.eval.sample(&self.tables, q, &env))
             })
+            .chain(pictures)
             .collect()
     }
+}
+
+/// What a picture texture gives at object-space point `p`. Its alpha is the value channel.
+fn picture_sample(picture: &Picture, object: &RenderObject, p: Vec3) -> Sample {
+    let t = &picture.texture;
+    let bounds = (object.local_min, object.local_max);
+    // A zero scale shows the image once across the surface.
+    let repeats = |i: usize, halves: f64| match t.scale[i] {
+        s if s.is_finite() && s != 0.0 => s * mapping_scale::PICTURE * halves,
+        _ => 1.0,
+    };
+    // Parametric and Parametric Scaled follow the surface; the rest project along z.
+    let (u, v) = if matches!(t.mapping, 2 | 3) {
+        let (u, v) = surface_point(object.shape, bounds, p);
+        (u * repeats(0, 2.0), v * repeats(1, 2.0))
+    } else {
+        // In half widths: the world's for world mappings, else the object's own.
+        let m = if is_world_mapping(t.mapping) {
+            let space = MappingSpace::new(t.mapping, bounds, object.scale);
+            (p - space.origin) * space.units
+        } else {
+            let half = ((bounds.1 - bounds.0).max_element() * 0.5).max(1e-6);
+            (p - (bounds.0 + bounds.1) * 0.5) / half
+        };
+        (
+            f64::from(m.x) * repeats(0, 1.0),
+            f64::from(m.y) * repeats(1, 1.0),
+        )
+    };
+    let [r, g, b, a] = picture.sample(u, v);
+    Sample {
+        color: [r, g, b].map(|c| (c * 255.0).round() as u8),
+        value: a,
+        gradient: [0.0; 3],
+    }
+}
+
+/// The picture textures `m` refers to that came with it, each once.
+fn object_pictures(m: &ObjectMaterial) -> Vec<(TextureRef, Picture)> {
+    let mut out: Vec<(TextureRef, Picture)> = Vec::new();
+    for r in m.material.textures() {
+        let TextureRef::Picture(id) = r else {
+            continue;
+        };
+        if let Some(p) = m.picture(id)
+            && !out.iter().any(|(seen, _)| *seen == r)
+        {
+            out.push((r, p.clone()));
+        }
+    }
+    out
 }
 
 /// The procedural textures `m` refers to that can be found, each once. `mapping` overrides
@@ -404,6 +479,43 @@ mod tests {
         // Outside the cone, and above its apex: nothing.
         assert!(hard.at(Vec3::new(20.0, 0.0, 0.0)).is_none());
         assert!(hard.at(Vec3::Y * 20.0).is_none());
+    }
+
+    #[test]
+    fn pictures_that_came_with_a_material_are_sampled() {
+        use vybe_formats::picture::{Picture, PictureTexture};
+        use vybe_formats::preview::Preview;
+        // One pixel: orange, half transparent, so wherever it's sampled it reads the same.
+        let picture = Picture {
+            texture: PictureTexture {
+                name: "p".into(),
+                mapping: 2,
+                scale: [0.08; 3],
+                image: 1,
+            },
+            image: Arc::new(Preview {
+                width: 1,
+                height: 1,
+                rgb: vec![[255, 128, 0]],
+                mask: vec![51],
+            }),
+        };
+        let mut o = Object::new("s", Primitive::Sphere.mesh(), 10.0);
+        o.material.material.diffuse_color.textures[0] = Some(TextureRef::Picture(4));
+        // A second reference to a picture the material didn't bring is left alone.
+        o.material.material.bump.textures[0] = Some(TextureRef::Picture(5));
+        o.material.pictures = vec![(4, picture)];
+        let mut scene = Scene::default();
+        scene.add(o);
+        let mut r = RenderScene::new(&scene, &no_textures, Arc::new(Tables::fallback()));
+        for mapping in [0, 1, 2, 9] {
+            r.objects[0].pictures[0].1.texture.mapping = mapping;
+            let s = r.sample_textures(&r.objects[0], Vec3::new(10.0, 0.0, 0.0), Vec3::X);
+            assert_eq!(s.len(), 1, "mapping {mapping}");
+            assert_eq!(s[0].0, TextureRef::Picture(4));
+            assert_eq!(s[0].1.color, [255, 128, 0]);
+            assert!((s[0].1.value - 0.2).abs() < 1e-9);
+        }
     }
 
     #[test]

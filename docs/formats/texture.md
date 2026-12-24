@@ -164,6 +164,31 @@ vybe3d draws a texture at a point q = (mapping-space point) · k · (base scale)
 ### Flat preview (@0x5b0b30, the `.brt` `txtprevcimage`)
 Row r and column c of the n × n preview evaluate p = (0.2·c/n, 0.2·(1 − r/n), 0). The slope is c/n and the altitude is 1 − r/n.
 
+## Picture textures (`CPictTexture` + `C3dCImage`)
+A picture texture is a material texture slot with tag `pctx`. The CD has 137 of them in scenes,
+materials and object libraries; all decode.
+
+`CPictTexture` payload, 0x27c bytes: the common header, then the same base block as a procedural
+texture (0x108 version 1, 0x10c mapping mode, 0x114 scale × 3), and at 0x1f4 a version (1) and at
+0x1f8 the resource id of its image. Modes on the CD: 1, 2 (80 of 137), 3, 6, 9 and 10.
+
+`C3dCImage` has two entries. The payload is an `rle2` stream, the previews' format
+(`preview.md`); its first plane is the alpha channel. The second entry (80 bytes) gives the
+size, big-endian in every file: the tag `imgeiv32`, then at 0x08 channels (4), 0x0c width,
+0x10 bytes per row (4 × width), 0x14 height.
+
+**Sampling** (@0x5c77f0, the texture's vtable 0x62c4b0): the image is read at u = x, v = y of
+the texture-space point. It repeats every 1, v runs upwards (row = (1 − v) × height), the four
+nearest pixels are blended, and the fourth byte is the texture's value (alpha).
+
+**How the point is made** is not decoded; vybe3d's version is measured against Bryce's renders
+of the CD scenes. Parametric modes (2, 3) wrap the surface: u once around the y axis, starting a
+quarter turn from our atan2(x, z) (Earth's continents), v from bottom to top; cubes take the
+whole image on each face. A surface is two half widths, and each half width holds 12.5 × scale
+repeats (AnimateTutor's umbrella; CameraScene's towel, a World Space mapping, gives the same
+constant). A zero scale shows the image once. Other modes project the point along z. Still off:
+where the beach ball's shell sits, and modes 6, 9 and 10 aren't checked.
+
 ## Enumerations (from the editor UI resources in `prog/Data/dteditors.dat`, `menu` resources)
 - **Noise type**: as in the kernel table above.
 - **Noise mode**: Standard, Irregular, More Irregular, Maximum, MultiFractal, With Rotation, Minimum, Multiply, Difference, Minimum90, Maximum90, Auto-phased, Displaced Max.

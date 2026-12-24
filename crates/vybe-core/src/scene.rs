@@ -178,6 +178,7 @@ impl Object {
                 material: kind.default_material(),
                 preview_color: None,
                 textures: Vec::new(),
+                pictures: Vec::new(),
             },
             visible: true,
             locked: false,

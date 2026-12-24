@@ -28,8 +28,8 @@ What works today:
 - **Textures:** the procedural textures in Bryce's materials are drawn in the viewport (colour,
   ambient glow, highlight colour, bumps and see-through patterns like clouds). Most of the CD's textures match Bryce's
   own previews closely, and a few of the rarer colour modes and noise types are still
-  approximations. The viewport softens very fine detail, and picture textures aren't drawn
-  yet
+  approximations. The viewport softens very fine detail, and picture textures show only in
+  ray-traced renders
 - **Shapes and models:** built-in primitives, the CD's models and terrain maps, and your own
   OBJ, DXF and greyscale TIFF files
 - **Infinite planes:** ground, water and cloud planes that run to the horizon, from Shapes →
@@ -48,22 +48,24 @@ What works today:
   textured channels. Esc goes back to the live view. Tested against Bryce's own material previews
   and close to most of them. Radial lights and spotlights from Bryce scenes light the render
   (vybe3d can't add lights itself yet). Sky lighting and haze are simpler than Bryce's, and soft
-  shadows, blurred reflections and picture textures aren't done yet
+  shadows and blurred reflections aren't done yet
 - **Image export:** save the view as a PNG at up to 8K, ray traced or preview quality, from
   File → Export Image… or the command line
 - **Bryce scenes (early):** File → Open reads Bryce's `.br3` scene files: shapes, groups,
   terrains, water slabs, radial lights and spotlights, materials and their procedural
-  textures, the sky and the camera Bryce renders from. Imported meshes and picture textures
-  aren't read yet (the status line says what was left out). Saving the scene
+  textures, picture textures (in renders; how they wrap a shape is close but not exact), the
+  sky and the camera Bryce renders from. Imported meshes aren't read yet (the status line says
+  what was left out). Saving the scene
   as a project doesn't keep its textures yet. Terrains from a scene in your library are saved
   as links to it, like library models
 
 Still to come, roughly in this order:
 
-- Picture textures, the Material Lab and the texture editor
+- Picture textures in library materials and the viewport, the Material Lab and the texture
+  editor
 - Volume materials (cloud and smoke filling an object)
 - Terrain editing
-- The rest of Bryce's scenes: meshes and picture textures
+- The rest of Bryce's scenes: imported meshes
 - The rest of the renderer: Bryce's sky and haze, lights, soft shadows, anti-aliasing options
 - Animation and video export
 - macOS and Windows builds

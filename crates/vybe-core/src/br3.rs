@@ -312,8 +312,20 @@ fn material(b: &bryce::Scene, o: &bryce::Object) -> Option<ObjectMaterial> {
             _ => None,
         })
         .collect();
+    let pictures = m
+        .textures()
+        .filter_map(|t| match t {
+            vybe_formats::material::TextureRef::Picture(id) => b
+                .pictures
+                .iter()
+                .find(|(i, _)| *i == id)
+                .map(|(_, p)| (id, p.clone())),
+            _ => None,
+        })
+        .collect();
     Some(
         ObjectMaterial {
+            pictures,
             preset: None,
             material: m,
             preview_color: None,
@@ -559,6 +571,7 @@ mod tests {
             size: None,
             materials: Vec::new(),
             textures: Vec::new(),
+            pictures: Vec::new(),
         };
         let o = open(&b);
         assert!(o.skipped.is_empty());
@@ -588,6 +601,45 @@ mod tests {
             |c: &Camera, a: f32| (c.fov_deg.to_radians() * 0.5).tan() * (1.0 + a * a).sqrt();
         assert!((diagonal(&square, 1.0) - diagonal(&wide, 400.0 / 183.0)).abs() < 1e-5);
         assert_eq!(aspect(None), DEFAULT_ASPECT);
+    }
+
+    #[test]
+    fn a_materials_pictures_come_with_it() {
+        use vybe_formats::material::TextureRef;
+        use vybe_formats::picture::{Picture, PictureTexture};
+        let mut cube = bryce_camera([0.0; 3], Vec3::Z, 1.0).body;
+        cube.kind = Kind::Cube;
+        cube.material = Some(7);
+        let mut material = vybe_formats::material::Material::default();
+        material.diffuse_color.textures[0] = Some(TextureRef::Picture(8));
+        // A picture that didn't decode isn't in the file's list: the object still opens.
+        material.bump.textures[0] = Some(TextureRef::Picture(9));
+        let picture = Picture {
+            texture: PictureTexture {
+                name: "p".into(),
+                mapping: 2,
+                scale: [1.0; 3],
+                image: 1,
+            },
+            image: Arc::new(vybe_formats::preview::Preview {
+                width: 1,
+                height: 1,
+                rgb: vec![[1, 2, 3]],
+                mask: vec![255],
+            }),
+        };
+        let b = bryce::Scene {
+            objects: vec![cube],
+            cameras: Vec::new(),
+            sky: None,
+            sun: None,
+            size: None,
+            materials: vec![(7, material)],
+            textures: Vec::new(),
+            pictures: vec![(8, picture.clone())],
+        };
+        let o = open(&b);
+        assert_eq!(o.scene.objects[0].material.pictures, vec![(8, picture)]);
     }
 
     #[test]
@@ -644,6 +696,7 @@ mod tests {
             size: None,
             materials: vec![(7, material)],
             textures: Vec::new(),
+            pictures: Vec::new(),
         };
         let o = open(&b);
         assert_eq!(o.scene.lights.len(), 1);
@@ -771,6 +824,7 @@ mod tests {
             size: None,
             materials: Vec::new(),
             textures: Vec::new(),
+            pictures: Vec::new(),
         };
         let o = open(&b);
         assert!(o.scene.objects.is_empty() && o.camera.is_none() && o.skipped.is_empty());
