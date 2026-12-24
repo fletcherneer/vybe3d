@@ -80,7 +80,7 @@ crates/
                generically (`PresetLibrary<P: Preset>`, found by library + name so projects relink); plus adding objects and the per-frame loop (undo
                settles only when no button is held and no text field has focus).
                ui/ holds the panels, one file each: library (shapes/models/terrains/materials/skies grids,
-               hover previews), layers (visibility/lock/reorder/delete; the sky is a pinned bottom layer),
+               hover previews; material libraries are merged under our own headings, `MATERIAL_SECTIONS`), layers (visibility/lock/reorder/delete; the sky is a pinned bottom layer),
                properties (contextual), menu; ui/theme.rs is the whole look (colours by role, type sizes,
                spacing, panel and dialog sizes); ui/mod.rs has icons and shared widgets.
                viewport.rs: mouse interaction and building the renderer::Frame. renderer.rs renders offscreen

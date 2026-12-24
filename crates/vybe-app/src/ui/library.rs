@@ -212,6 +212,7 @@ impl App {
             &self.library.sky_thumbs,
             PresetGrid {
                 id: "skies",
+                section: |_| (0, ""),
                 aspect: theme::SKY_PREVIEW_ASPECT,
                 current,
                 needle,
@@ -245,6 +246,7 @@ impl App {
             &self.library.material_thumbs,
             PresetGrid {
                 id: "materials",
+                section: material_section,
                 aspect: 1.0,
                 current,
                 needle,
@@ -275,13 +277,61 @@ struct PresetGrid<'a, P> {
     fallback: fn(&P) -> [f32; 3],
     /// A second line for the tooltip.
     hover: fn(&P) -> String,
-    /// A note shown at the top of a library's group (where its presets belong).
+    /// Which of our headings a library goes under (by library name): position and title. An
+    /// empty title has no heading.
+    section: fn(&str) -> (usize, &'static str),
+    /// A note for the tooltips of a library's presets (where they belong).
     note: fn(&PresetLibrary<P>) -> Option<&'static str>,
 }
 
-/// Bryce's own preset thumbnails in a grid, one collapsible group per library. No captions:
-/// many of the CD's preset names are placeholders or typos, so names show on hover. Returns the
-/// (library, preset) clicked.
+/// The headings of the Materials tab, in order, with the words in a library's name that put it
+/// there. The first match wins; a library matching none goes under the last.
+const MATERIAL_SECTIONS: [(&str, &[&str]); 8] = [
+    ("Metal", &["metal"]),
+    ("Glass & water", &["glass", "water", "liquid"]),
+    ("Rock & ground", &["rock", "stone", "sand", "terrain"]),
+    ("Nature", &["flower", "foliage", "tree", "ice", "snow"]),
+    ("Sky & clouds", &["cloud", "fog", "rainbow", "volume"]),
+    ("Space", &["planet"]),
+    (
+        "Abstract & effects",
+        &["abstract", "complex", "effect", "wild"],
+    ),
+    ("Other", &[]),
+];
+
+fn material_section(library: &str) -> (usize, &'static str) {
+    let name = library.to_lowercase();
+    let i = MATERIAL_SECTIONS
+        .iter()
+        .position(|(_, words)| words.iter().any(|w| name.contains(w)))
+        .unwrap_or(MATERIAL_SECTIONS.len() - 1);
+    (i, MATERIAL_SECTIONS[i].0)
+}
+
+/// The presets whose names hold `needle`, as (library, preset) under each heading that has any.
+fn sections<P: Preset>(
+    libraries: &[PresetLibrary<P>],
+    needle: &str,
+    section: fn(&str) -> (usize, &'static str),
+) -> Vec<(&'static str, Vec<(usize, usize)>)> {
+    let mut found = std::collections::BTreeMap::new();
+    for (li, lib) in libraries.iter().enumerate() {
+        for (pi, p) in lib.presets.iter().enumerate() {
+            if needle.is_empty() || p.name().to_lowercase().contains(needle) {
+                found
+                    .entry(section(&lib.name))
+                    .or_insert_with(Vec::new)
+                    .push((li, pi));
+            }
+        }
+    }
+    found.into_iter().map(|((_, t), v)| (t, v)).collect()
+}
+
+/// Bryce's own preset thumbnails in a grid under our headings, all open, with buttons to jump
+/// between them. No captions: many of the CD's preset names are placeholders or typos, so names
+/// show on hover. Returns the (library, preset) clicked.
 fn preset_grid<P: Preset>(
     ui: &mut egui::Ui,
     libraries: &[PresetLibrary<P>],
@@ -289,91 +339,158 @@ fn preset_grid<P: Preset>(
     g: PresetGrid<'_, P>,
 ) -> Option<(usize, usize)> {
     let mut clicked = None;
+    let sections = sections(libraries, g.needle, g.section);
+    let mut jump = None;
+    if sections.len() > 1 {
+        ui.horizontal_wrapped(|ui| {
+            for &(title, _) in &sections {
+                if ui.small_button(title).clicked() {
+                    jump = Some(title);
+                }
+            }
+        });
+        ui.add_space(theme::SPACE_S);
+    }
     // Each tab keeps its own scroll position.
     egui::ScrollArea::vertical()
         .id_salt(g.id)
         .auto_shrink(false)
         .show(ui, |ui| {
-            for (li, lib) in libraries.iter().enumerate() {
-                let matches: Vec<_> = lib
-                    .presets
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, p)| {
-                        g.needle.is_empty() || p.name().to_lowercase().contains(g.needle)
-                    })
-                    .collect();
-                if matches.is_empty() {
-                    continue;
+            if sections.is_empty() {
+                ui.weak("Nothing matches.");
+            }
+            for (title, presets) in &sections {
+                if !title.is_empty() {
+                    ui.add_space(theme::SPACE_S);
+                    let heading = ui.strong(*title);
+                    if jump == Some(*title) {
+                        heading.scroll_to_me(Some(egui::Align::TOP));
+                    }
                 }
-                egui::CollapsingHeader::new(format!("{}  ({})", lib.name, matches.len()))
-                    .id_salt((g.id, li))
-                    .default_open(li == 0 || !g.needle.is_empty())
-                    .show(ui, |ui| {
-                        if let Some(note) = (g.note)(lib) {
-                            ui.add(egui::Label::new(egui::RichText::new(note).weak()).wrap());
-                            ui.add_space(theme::SPACE_XS);
-                        }
-                        // Size cells from the indented width inside the group, or the rows
-                        // overflow and the resizable panel keeps growing.
-                        let avail = ui.available_width() - 1.0;
-                        let cols = ((avail + theme::PRESET_GAP) / theme::PRESET_MIN_WIDTH)
-                            .floor()
-                            .max(1.0) as usize;
-                        let cell_w =
-                            ((avail - theme::PRESET_GAP * (cols - 1) as f32) / cols as f32).floor();
-                        let img = vec2(cell_w, cell_w / g.aspect);
-                        for chunk in matches.chunks(cols) {
-                            ui.horizontal(|ui| {
-                                for &(pi, p) in chunk {
-                                    let label = preset_label(&lib.name, pi, p.name());
-                                    let (rect, resp) = ui.allocate_exact_size(
-                                        vec2(cell_w, img.y + 2.0),
-                                        Sense::click(),
-                                    );
-                                    let pic = Rect::from_min_size(rect.min, img);
-                                    let painter = ui.painter();
-                                    match preset_thumb(thumbs, (li, pi)) {
-                                        Some(t) => {
-                                            painter.image(t.id(), pic, FULL_UV, theme::UNTINTED);
-                                        }
-                                        None => {
-                                            painter.rect_filled(
-                                                pic,
-                                                theme::RADIUS_SMALL,
-                                                color32((g.fallback)(p)),
-                                            );
-                                        }
-                                    }
-                                    let selected = g.current == Some((li, pi));
-                                    let outline = if selected {
-                                        Stroke::new(2.0, theme::ACCENT)
-                                    } else if resp.hovered() {
-                                        Stroke::new(1.0, theme::OUTLINE_HOVER)
-                                    } else {
-                                        Stroke::new(1.0, theme::OUTLINE)
-                                    };
-                                    painter.rect_stroke(
+                // Room is left for the scroll bar, or the resizable panel keeps growing.
+                let avail = ui.available_width() - 1.0;
+                let cols = ((avail + theme::PRESET_GAP) / theme::PRESET_MIN_WIDTH)
+                    .floor()
+                    .max(1.0) as usize;
+                let cell_w =
+                    ((avail - theme::PRESET_GAP * (cols - 1) as f32) / cols as f32).floor();
+                let img = vec2(cell_w, cell_w / g.aspect);
+                for (row, chunk) in presets.chunks(cols).enumerate() {
+                    ui.horizontal(|ui| {
+                        for (column, &(li, pi)) in chunk.iter().enumerate() {
+                            let lib = &libraries[li];
+                            let p = &lib.presets[pi];
+                            // A preset without a real name is numbered within its heading.
+                            let heading = if title.is_empty() { "Sky" } else { title };
+                            let label = preset_label(heading, row * cols + column, p.name());
+                            let (rect, resp) =
+                                ui.allocate_exact_size(vec2(cell_w, img.y + 2.0), Sense::click());
+                            let pic = Rect::from_min_size(rect.min, img);
+                            let painter = ui.painter();
+                            match preset_thumb(thumbs, (li, pi)) {
+                                Some(t) => {
+                                    painter.image(t.id(), pic, FULL_UV, theme::UNTINTED);
+                                }
+                                None => {
+                                    painter.rect_filled(
                                         pic,
                                         theme::RADIUS_SMALL,
-                                        outline,
-                                        egui::StrokeKind::Inside,
+                                        color32((g.fallback)(p)),
                                     );
-                                    let more = (g.hover)(p);
-                                    let tip = if more.is_empty() {
-                                        label
-                                    } else {
-                                        format!("{label}\n{more}")
-                                    };
-                                    if resp.on_hover_text(tip).clicked() {
-                                        clicked = Some((li, pi));
-                                    }
                                 }
-                            });
-                            ui.add_space(theme::SPACE_XS);
+                            }
+                            let selected = g.current == Some((li, pi));
+                            let outline = if selected {
+                                Stroke::new(2.0, theme::ACCENT)
+                            } else if resp.hovered() {
+                                Stroke::new(1.0, theme::OUTLINE_HOVER)
+                            } else {
+                                Stroke::new(1.0, theme::OUTLINE)
+                            };
+                            painter.rect_stroke(
+                                pic,
+                                theme::RADIUS_SMALL,
+                                outline,
+                                egui::StrokeKind::Inside,
+                            );
+                            let mut tip = label;
+                            let more = (g.hover)(p);
+                            for line in [more.as_str(), (g.note)(lib).unwrap_or_default()] {
+                                if !line.is_empty() {
+                                    tip = format!("{tip}\n{line}");
+                                }
+                            }
+                            if resp.on_hover_text(tip).clicked() {
+                                clicked = Some((li, pi));
+                            }
                         }
                     });
+                    ui.add_space(theme::SPACE_XS);
+                }
             }
         });
     clicked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::MaterialLibrary;
+
+    fn library(name: &str, presets: &[&str]) -> MaterialLibrary {
+        PresetLibrary {
+            name: name.into(),
+            presets: presets
+                .iter()
+                .enumerate()
+                .map(|(i, &n)| MaterialPreset {
+                    id: i as u32,
+                    name: n.into(),
+                    material: Default::default(),
+                    preview: None,
+                    textures: Vec::new(),
+                    pictures: Vec::new(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn libraries_go_under_our_headings() {
+        for (name, heading) in [
+            ("Extra Metal 2", "Metal"),
+            ("Waters&Liquids", "Glass & water"),
+            ("Extra Rocks & Stones", "Rock & ground"),
+            ("Planes&Terrains", "Rock & ground"),
+            ("Ice & Snow", "Nature"),
+            ("Clouds&Fogs", "Sky & clouds"),
+            ("Planets", "Space"),
+            ("Complex fx", "Abstract & effects"),
+            ("Brian's", "Other"),
+        ] {
+            assert_eq!(material_section(name).1, heading, "{name}");
+        }
+    }
+
+    #[test]
+    fn headings_merge_libraries_keep_their_order_and_follow_the_search() {
+        let libs = [
+            library("Random", &["dull"]),
+            library("Metals", &["gold", "tin"]),
+            library("Metal Plates", &["old gold"]),
+            library("Glasses", &[]),
+        ];
+        assert_eq!(
+            sections(&libs, "", material_section),
+            [
+                ("Metal", vec![(1, 0), (1, 1), (2, 0)]),
+                ("Other", vec![(0, 0)])
+            ]
+        );
+        assert_eq!(
+            sections(&libs, "gold", material_section),
+            [("Metal", vec![(1, 0), (2, 0)])]
+        );
+        assert!(sections(&libs, "zzz", material_section).is_empty());
+    }
 }

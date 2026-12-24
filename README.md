@@ -23,8 +23,9 @@ What works today:
   clouds and the sun
 - **Materials:** all of the CD's material presets in the Library, with Bryce's own previews;
   click one to put it on the selected object, then adjust its colour, shine, reflection and
-  transparency in Properties. Libraries made for cloud or water planes, or for volumes, say
-  so, and the status line notes when a material is on something it wasn't made for
+  transparency in Properties. They are grouped under our own headings, all open, with
+  buttons to jump between them; skies are one grid. Hovering a material made for cloud or water
+  planes, or for volumes, says so, and the status line notes when a material is on something it wasn't made for
 - **Textures:** the procedural textures in Bryce's materials are drawn in the viewport (colour,
   ambient glow, highlight colour, bumps and see-through patterns like clouds). Most of the CD's textures match Bryce's
   own previews closely, and a few of the rarer colour modes and noise types are still
