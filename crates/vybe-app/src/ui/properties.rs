@@ -6,7 +6,7 @@ use super::*;
 use crate::app::Library;
 use crate::document::Command;
 use vybe_core::material::{ObjectMaterial, PICTURE_FLAT, PICTURE_REPEATS_PER_SCALE, PICTURE_WRAP};
-use vybe_formats::material::{Source, TextureRef};
+use vybe_formats::material::Source;
 
 impl App {
     pub(crate) fn properties_panel(&mut self, ui: &mut egui::Ui) {
@@ -58,6 +58,7 @@ impl App {
         });
         ui.add_space(theme::SPACE_S);
         let (mut ground, mut stand, mut pick, mut shape) = (false, false, false, false);
+        let mut lab = false;
         let terrain = terrain::is_terrain(o);
         ui.add_enabled_ui(!o.locked, |ui| {
             if plane.is_some() {
@@ -68,7 +69,7 @@ impl App {
                     });
                 });
                 pick |= picture_editor(ui, &mut o.material, true);
-                material_editor(ui, library, &mut o.material);
+                lab |= material_editor(ui, library, &mut o.material);
                 return;
             }
             if terrain {
@@ -111,7 +112,7 @@ impl App {
                 ui.end_row();
             });
             pick |= picture_editor(ui, &mut o.material, false);
-            material_editor(ui, library, &mut o.material);
+            lab |= material_editor(ui, library, &mut o.material);
             ui.add_space(theme::SPACE_S);
             ui.horizontal_wrapped(|ui| {
                 ground = ui.button("Drop to ground").clicked();
@@ -130,6 +131,9 @@ impl App {
         }
         if pick {
             self.command(Command::PickPicture);
+        }
+        if lab {
+            self.ui_state.material_lab.get_or_insert_default();
         }
         if shape {
             self.edit_terrain();
@@ -205,6 +209,10 @@ impl App {
         });
         ui.add_space(theme::SPACE_S);
         ui.weak("Pick a material in the Library to cover the whole model.");
+        let lab = ui.button("Material Lab…").clicked();
+        if lab {
+            self.ui_state.material_lab.get_or_insert_default();
+        }
         if position != pivot {
             scene.translate(id, position - pivot);
         }
@@ -355,8 +363,8 @@ impl App {
 }
 
 /// The selected object's material: which preset it came from, and the channels the viewport
-/// shows. Its textures are drawn but not yet editable (that's the texture editor's job).
-fn material_editor(ui: &mut egui::Ui, library: &Library, m: &mut ObjectMaterial) {
+/// shows; the Material Lab has the rest. Returns true to open the Lab.
+fn material_editor(ui: &mut egui::Ui, library: &Library, m: &mut ObjectMaterial) -> bool {
     let origin = m.preset.as_ref().and_then(|p| library.find_material(p));
     ui.add_space(theme::SPACE_S);
     ui.horizontal(|ui| {
@@ -405,6 +413,10 @@ fn material_editor(ui: &mut egui::Ui, library: &Library, m: &mut ObjectMaterial)
         });
     });
     ui.add_space(theme::SPACE_S);
+    let lab = ui
+        .button("Material Lab…")
+        .on_hover_text("Every channel, with a rendered preview")
+        .clicked();
     let mut picked_colour = false;
     let mat = &mut m.material;
     section(ui, "Material", |ui| {
@@ -438,18 +450,13 @@ fn material_editor(ui: &mut egui::Ui, library: &Library, m: &mut ObjectMaterial)
             slider(ui, "Refraction", &mut mat.refraction, 0.0..=2.55);
         }
     });
-    if mat
-        .textures()
-        .any(|t| matches!(t, TextureRef::Procedural(_)))
-    {
-        ui.weak("Uses procedural textures, which can't be edited yet.");
-    }
     // A picked colour takes the whole picture off, not just its diffuse part.
     if picked_colour && m.own_picture().is_some() {
         let colour = m.material.diffuse_color.color;
         m.remove_picture();
         m.material.diffuse_color.color = colour;
     }
+    lab
 }
 
 /// How many times a picture may repeat across an object.

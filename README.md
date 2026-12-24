@@ -61,6 +61,9 @@ What works today:
   (vybe3d can't add lights itself yet). Cloud layers use the sky's own cloud textures. Sky colours, lighting
   and haze are simpler than Bryce's, and soft
   shadows and blurred reflections aren't done yet
+- **Material Lab:** edit every channel of an object's material (colours, shine, reflection,
+  transparency, bumps, volume settings), choose which channels a texture drives, and watch a
+  ray traced preview. Your changes are saved in the project
 - **Image export:** save the view as a PNG at up to 8K, ray traced or preview quality, from
   File → Export Image… or the command line, with a progress bar and Cancel while it renders
 - **Progress:** opening files, adding models and reshaping terrains run in the background, with a
@@ -74,7 +77,7 @@ What works today:
 
 Still to come, roughly in this order:
 
-- The Material Lab and the texture editor
+- The texture editor, and saving your own materials to the library
 - The other volume materials (shapes cut from solid textures, visible light beams)
 - The rest of the Terrain Editor: zooming into part of a map, colour mapping and animation
 - The rest of the renderer: Bryce's sky and haze, lights, soft shadows, anti-aliasing options

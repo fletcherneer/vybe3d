@@ -2,7 +2,7 @@
 //! of it. The material format is `docs/formats/material.md`.
 
 use vybe_formats::Rgb;
-use vybe_formats::material::{Material, MaterialPreset, Source, TextureRef};
+use vybe_formats::material::{Material, MaterialPreset, Slots, Source, TextureRef};
 use vybe_formats::picture::Picture;
 use vybe_formats::preview::Preview;
 use vybe_formats::texture::Texture;
@@ -16,6 +16,120 @@ pub const OWN_PICTURE: u32 = u32::MAX;
 
 /// Bryce's material flag for "channels may read textures".
 const FLAG_TEXTURED: u32 = 0x40;
+
+/// A Material Lab channel that can take its colour or value from a texture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Channel {
+    Diffuse,
+    Ambient,
+    Specular,
+    Halo,
+    Transparent,
+    Diffusion,
+    Ambience,
+    Specularity,
+    Metallicity,
+    Transparency,
+    Reflection,
+    Bump,
+    VolumeDensity,
+}
+
+impl Channel {
+    pub const ALL: [Self; 13] = [
+        Self::Diffuse,
+        Self::Ambient,
+        Self::Specular,
+        Self::Halo,
+        Self::Transparent,
+        Self::Diffusion,
+        Self::Ambience,
+        Self::Specularity,
+        Self::Metallicity,
+        Self::Transparency,
+        Self::Reflection,
+        Self::Bump,
+        Self::VolumeDensity,
+    ];
+
+    /// The channel's source and texture slots in `m`.
+    pub fn get(self, m: &Material) -> (Source, Slots) {
+        macro_rules! of {
+            ($c:ident) => {
+                (m.$c.source, m.$c.textures)
+            };
+        }
+        match self {
+            Self::Diffuse => of!(diffuse_color),
+            Self::Ambient => of!(ambient_color),
+            Self::Specular => of!(specular_color),
+            Self::Halo => of!(halo_color),
+            Self::Transparent => of!(transparent_color),
+            Self::Diffusion => of!(diffusion),
+            Self::Ambience => of!(ambience),
+            Self::Specularity => of!(specularity),
+            Self::Metallicity => of!(metallicity),
+            Self::Transparency => of!(transparency),
+            Self::Reflection => of!(reflection),
+            Self::Bump => of!(bump),
+            Self::VolumeDensity => of!(volume_density),
+        }
+    }
+
+    fn get_mut(self, m: &mut Material) -> (&mut Source, &mut Slots) {
+        macro_rules! of {
+            ($c:ident) => {
+                (&mut m.$c.source, &mut m.$c.textures)
+            };
+        }
+        match self {
+            Self::Diffuse => of!(diffuse_color),
+            Self::Ambient => of!(ambient_color),
+            Self::Specular => of!(specular_color),
+            Self::Halo => of!(halo_color),
+            Self::Transparent => of!(transparent_color),
+            Self::Diffusion => of!(diffusion),
+            Self::Ambience => of!(ambience),
+            Self::Specularity => of!(specularity),
+            Self::Metallicity => of!(metallicity),
+            Self::Transparency => of!(transparency),
+            Self::Reflection => of!(reflection),
+            Self::Bump => of!(bump),
+            Self::VolumeDensity => of!(volume_density),
+        }
+    }
+
+    /// Drives the channel from `texture`, or with `None` from its own colour or value (the
+    /// slot is left filled, so the texture can be switched back on).
+    pub fn set_texture(self, m: &mut Material, texture: Option<TextureRef>) {
+        let Some(texture) = texture else {
+            *self.get_mut(m).0 = Source::Own;
+            return;
+        };
+        // Channels showing the same texture share a column; a new texture takes a free one.
+        let used: Vec<(u8, Option<TextureRef>)> = Self::ALL
+            .iter()
+            .filter(|&&c| c != self)
+            .filter_map(|c| match c.get(m) {
+                (Source::Column(n), slots) => Some((n, slots[0])),
+                _ => None,
+            })
+            .collect();
+        let column = used
+            .iter()
+            .find(|(_, t)| *t == Some(texture))
+            .map(|&(n, _)| n)
+            .or_else(|| (0..COLUMNS).find(|n| used.iter().all(|(u, _)| u != n)))
+            .unwrap_or(0);
+        let (source, slots) = self.get_mut(m);
+        *source = Source::Column(column);
+        *slots = [Some(texture), None, None];
+        m.flags |= FLAG_TEXTURED;
+    }
+}
+
+/// The Material Lab's texture columns, A to D.
+const COLUMNS: u8 = 4;
 
 /// How many times a picture repeats across an object per unit of its texture's scale
 /// (measured against Bryce's renders: docs/formats/texture.md).
@@ -424,6 +538,39 @@ pub fn preview_color(p: &Preview) -> [f32; 3] {
         }
     }
     sum.map(|s| s as f32 / (n.max(1) as f32 * 255.0))
+}
+
+#[cfg(test)]
+mod channel_tests {
+    use super::*;
+
+    const A: TextureRef = TextureRef::Procedural(1);
+    const B: TextureRef = TextureRef::Procedural(2);
+
+    #[test]
+    fn every_channel_takes_a_texture_and_gives_it_back() {
+        for c in Channel::ALL {
+            let mut m = Material::default();
+            c.set_texture(&mut m, Some(A));
+            assert_eq!(c.get(&m), (Source::Column(0), [Some(A), None, None]));
+            assert_ne!(m.flags & FLAG_TEXTURED, 0);
+            // No other channel changed.
+            let others = Channel::ALL.iter().filter(|&&o| o != c);
+            assert!(others.into_iter().all(|o| o.get(&m).0 == Source::Own));
+            c.set_texture(&mut m, None);
+            assert_eq!(c.get(&m), (Source::Own, [Some(A), None, None]));
+        }
+    }
+
+    #[test]
+    fn channels_share_a_column_per_texture() {
+        let mut m = Material::default();
+        Channel::Diffuse.set_texture(&mut m, Some(A));
+        Channel::Bump.set_texture(&mut m, Some(B));
+        Channel::Ambient.set_texture(&mut m, Some(A));
+        assert_eq!(Channel::Bump.get(&m).0, Source::Column(1));
+        assert_eq!(Channel::Ambient.get(&m).0, Source::Column(0));
+    }
 }
 
 #[cfg(test)]

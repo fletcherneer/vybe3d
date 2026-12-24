@@ -86,7 +86,8 @@ crates/
                materials, assets, AssetCache, thumbnails) · ui_state; library.rs loads preset libraries
                generically (`PresetLibrary<P: Preset>`, found by library + name so projects relink); plus adding objects and the per-frame loop (undo
                settles only when no button is held and no text field has focus).
-               ui/ holds the panels, one file each: terrain (the Terrain Editor window), library (shapes/models/terrains/materials/skies grids,
+               ui/ holds the panels, one file each: material (the Material Lab window: all channels + a ray traced
+               preview in a Task; channel/texture logic is `vybe_core::material::Channel`), terrain (the Terrain Editor window), library (shapes/models/terrains/materials/skies grids,
                hover previews; material libraries are merged under our own headings, `MATERIAL_SECTIONS`), layers (visibility/lock/reorder/delete; the sky is a pinned bottom layer),
                properties (contextual), menu; ui/theme.rs is the whole look (colours by role, type sizes,
                spacing, panel and dialog sizes); ui/mod.rs has icons and shared widgets.

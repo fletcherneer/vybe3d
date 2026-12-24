@@ -99,6 +99,15 @@ pub const SPACE_L: f32 = 12.0;
 pub const PROGRESS_WIDTH: f32 = 220.0;
 pub const PROGRESS_HEIGHT: f32 = 10.0;
 
+/// The Material Lab: its preview (and the pixels rendered for it), its controls' size, its
+/// texture pickers, and where it first opens.
+pub const MATERIAL_PREVIEW: f32 = 240.0;
+pub const MATERIAL_PREVIEW_PIXELS: u32 = 240;
+pub const MATERIAL_LAB_WIDTH: f32 = 340.0;
+pub const MATERIAL_LAB_HEIGHT: f32 = 600.0;
+pub const MATERIAL_SOURCE_WIDTH: f32 = 90.0;
+pub const MATERIAL_LAB_AT: [f32; 2] = [8.0, 40.0];
+
 /// Content width of dialogs: most of them, and those with long lists or paths.
 pub const DIALOG_WIDTH: f32 = 400.0;
 pub const DIALOG_WIDTH_WIDE: f32 = 460.0;

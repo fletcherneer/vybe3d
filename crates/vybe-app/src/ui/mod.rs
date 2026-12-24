@@ -16,6 +16,7 @@ use vybe_core::import::AssetKind;
 use vybe_core::mesh::Primitive;
 use vybe_core::plane::PlaneKind;
 
+pub mod material;
 pub mod terrain;
 pub mod theme;
 
