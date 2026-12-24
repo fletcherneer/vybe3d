@@ -2,6 +2,10 @@
 
 use glam::Vec3;
 
+/// How far outside a triangle, in barycentric terms, still counts as on it: rounding can
+/// otherwise let a ray slip between two triangles along the edge they share.
+const EDGE: f32 = 1e-6;
+
 /// A triangle in world space, stored as a corner and two edges (what the hit test needs).
 #[derive(Debug, Clone, Copy)]
 pub struct Triangle {
@@ -21,7 +25,10 @@ impl Triangle {
 
     fn bounds(&self) -> (Vec3, Vec3) {
         let (b, c) = (self.v0 + self.e1, self.v0 + self.e2);
-        (self.v0.min(b).min(c), self.v0.max(b).max(c))
+        let (lo, hi) = (self.v0.min(b).min(c), self.v0.max(b).max(c));
+        // Room for the hits [`EDGE`] allows just outside the triangle.
+        let pad = Vec3::splat((hi - lo).max_element() * 2.0 * EDGE);
+        (lo - pad, hi + pad)
     }
 
     /// Distance along the ray and the barycentric (u, v) of the hit, if any (Möller–Trumbore).
@@ -35,12 +42,12 @@ impl Triangle {
         let inv = 1.0 / det;
         let s = origin - self.v0;
         let u = s.dot(p) * inv;
-        if !(0.0..=1.0).contains(&u) {
+        if !(-EDGE..=1.0 + EDGE).contains(&u) {
             return None;
         }
         let q = s.cross(self.e1);
         let v = dir.dot(q) * inv;
-        if v < 0.0 || u + v > 1.0 {
+        if v < -EDGE || u + v > 1.0 + EDGE {
             return None;
         }
         let t = self.e2.dot(q) * inv;

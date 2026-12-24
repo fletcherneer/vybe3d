@@ -108,7 +108,9 @@ impl RenderScene {
                 material: &obj.material,
                 object: Some(obj),
             });
-            limit = t;
+            // A face lying on the ground (or another plane) shares its place: the plane has to
+            // be clearly nearer, or rounding picks between them pixel by pixel.
+            limit = t - offset(point);
         }
         if let Some(ground) = &self.ground
             && let Some(t) = plane_hit(origin, dir, 0.0, limit, true)
@@ -396,6 +398,29 @@ mod tests {
             scene.hit(Vec3::new(0.0, 2.0, 0.0), -Vec3::Y).unwrap().t,
             2.0
         );
+    }
+
+    #[test]
+    fn a_face_resting_on_the_ground_is_met_rather_than_the_ground() {
+        use vybe_core::mesh::Primitive;
+        use vybe_core::scene::{Object, Source};
+        let mut cube = Object::new("glass", Primitive::Cube.mesh(), 10.0);
+        cube.source = Source::Primitive(Primitive::Cube);
+        cube.position.y = 10.0;
+        let scene = with(vec![cube]);
+        // From inside, down to the face that shares the ground's place: every ray must leave
+        // through it, or the picture speckles.
+        let from = Vec3::new(1.3, 7.7, -2.1);
+        for i in 0..50 {
+            for j in 0..50 {
+                let to = Vec3::new(i as f32 * 0.37 - 9.1, 0.0, j as f32 * 0.37 - 9.1);
+                let h = scene.hit(from, (to - from).normalize()).unwrap();
+                assert!(h.object.is_some(), "ground through the face at {to}");
+            }
+        }
+        // Beside the cube there's still ground.
+        let h = scene.hit(Vec3::new(30.0, 5.0, 0.0), -Vec3::Y).unwrap();
+        assert!(h.object.is_none());
     }
 
     #[test]
