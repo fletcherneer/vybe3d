@@ -230,7 +230,7 @@ impl App {
             .map(|o| renderer::Draw {
                 mesh: o.mesh.clone(),
                 model: o.matrix(),
-                color: o.color,
+                shading: o.material.shading(),
                 selected: view.selection && self.doc.scene.selected == Some(o.id),
             })
             .collect();

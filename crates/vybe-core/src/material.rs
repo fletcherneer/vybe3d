@@ -1,0 +1,326 @@
+//! An object's surface: a Bryce material, the preset it came from, and what the viewport makes
+//! of it. The material format is `docs/formats/material.md`.
+
+use vybe_formats::Rgb;
+use vybe_formats::material::{Material, MaterialPreset};
+use vybe_formats::preview::Preview;
+
+use crate::project::PresetRef;
+
+/// The material on one object.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ObjectMaterial {
+    /// The library preset it started from (by library and name, so it relinks after a reload).
+    /// `None` for an object that never had one applied.
+    pub preset: Option<PresetRef>,
+    pub material: Material,
+    /// The average colour of the sphere in Bryce's preview of the preset. It stands in for a
+    /// texture-driven diffuse colour until vybe3d renders textures.
+    pub preview_color: Option<[f32; 3]>,
+}
+
+impl Default for ObjectMaterial {
+    /// Bryce's material for a new object, with no preset.
+    fn default() -> Self {
+        Self {
+            preset: None,
+            material: Material::default(),
+            preview_color: None,
+        }
+    }
+}
+
+impl ObjectMaterial {
+    pub fn from_preset(library: &str, p: &MaterialPreset) -> Self {
+        Self {
+            preset: Some(PresetRef {
+                library: library.into(),
+                name: p.name.clone(),
+            }),
+            material: p.material.clone(),
+            preview_color: p.preview.as_ref().map(preview_color),
+        }
+    }
+
+    /// The material a new object starts with: Bryce's default, except that geometry with colours
+    /// of its own (a DXF file's, a terrain's height tint) gets a white diffuse colour, so those
+    /// show as they are.
+    pub fn for_mesh(colors: &[[f32; 3]]) -> Self {
+        if colors.iter().any(|c| *c != [1.0; 3]) {
+            Self::with_color([1.0; 3])
+        } else {
+            Self::default()
+        }
+    }
+
+    /// Bryce's default material with another diffuse colour (projects saved before materials
+    /// stored only a colour).
+    pub fn with_color(color: [f32; 3]) -> Self {
+        let mut m = Self::default();
+        m.material.diffuse_color.color = Rgb(color);
+        m
+    }
+
+    /// Safe to render and edit, whatever a file held: numbers that aren't finite take the
+    /// default material's value, and colours are clamped to 0..1.
+    pub fn sanitized(mut self) -> Self {
+        let d = Material::default();
+        let m = &mut self.material;
+        let num = |v: &mut f32, d: f32| {
+            if !v.is_finite() {
+                *v = d;
+            }
+        };
+        let col = |c: &mut Rgb, d: Rgb| {
+            for (v, d) in c.0.iter_mut().zip(d.0) {
+                num(v, d);
+                *v = v.clamp(0.0, 1.0);
+            }
+        };
+        for (c, d) in [
+            (&mut m.diffuse_color, &d.diffuse_color),
+            (&mut m.ambient_color, &d.ambient_color),
+            (&mut m.specular_color, &d.specular_color),
+            (&mut m.halo_color, &d.halo_color),
+            (&mut m.transparent_color, &d.transparent_color),
+        ] {
+            col(&mut c.color, d.color);
+        }
+        col(&mut m.volume_color, d.volume_color);
+        for (v, d) in [
+            (&mut m.diffusion, &d.diffusion),
+            (&mut m.ambience, &d.ambience),
+            (&mut m.specularity, &d.specularity),
+            (&mut m.transparency, &d.transparency),
+            (&mut m.reflection, &d.reflection),
+            (&mut m.bump, &d.bump),
+            (&mut m.metallicity, &d.metallicity),
+            (&mut m.volume_density, &d.volume_density),
+        ] {
+            num(&mut v.value, d.value);
+        }
+        for (v, d) in [
+            (&mut m.refraction, d.refraction),
+            (&mut m.volume_edge, d.volume_edge),
+            (&mut m.volume_sharpness, d.volume_sharpness),
+            (&mut m.volume_quality, d.volume_quality),
+        ] {
+            num(v, d);
+        }
+        if let Some(c) = &mut self.preview_color {
+            let mut rgb = Rgb(*c);
+            col(&mut rgb, Rgb([0.5; 3]));
+            *c = rgb.0;
+        }
+        self
+    }
+
+    /// The preset's name, or "Custom material".
+    pub fn name(&self) -> &str {
+        self.preset
+            .as_ref()
+            .map_or("Custom material", |p| p.name.as_str())
+    }
+
+    /// The colour that best stands for the surface: its diffuse colour, or Bryce's rendered
+    /// colour when a texture decides it.
+    pub fn base_color(&self) -> [f32; 3] {
+        let d = &self.material.diffuse_color;
+        match self.preview_color {
+            Some(c) if d.source.is_textured() => c,
+            _ => d.color.0,
+        }
+    }
+
+    /// The settings the viewport's preview shading uses.
+    pub fn shading(&self) -> Shading {
+        let m = &self.material;
+        let base = self.base_color();
+        let metal = m.metallicity.value.clamp(0.0, 1.0);
+        let scale = |c: Rgb, k: f32| c.0.map(|v| v * k);
+        // Metals tint their highlights with their own colour.
+        let spec = scale(m.specular_color.color, m.specularity.value);
+        let specular = std::array::from_fn(|i| spec[i] * (1.0 - metal + metal * base[i]));
+        Shading {
+            base,
+            mesh_colors: self.preset.is_none(),
+            diffusion: m.diffusion.value,
+            ambient: scale(m.ambient_color.color, m.ambience.value),
+            specular,
+            metallicity: metal,
+            reflection: m.reflection.value.clamp(0.0, 1.0),
+            transparent: m.transparent_color.color.0,
+            transparency: m.transparency.value.clamp(0.0, 1.0),
+        }
+    }
+}
+
+/// What the viewport's preview shading needs from a material. Not Bryce's renderer: an
+/// approximation that shows a material's colour, shine, reflection and see-through-ness.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shading {
+    pub base: [f32; 3],
+    /// Colours that come with the geometry (a DXF file's, a terrain's height tint) show until a
+    /// material preset replaces them.
+    pub mesh_colors: bool,
+    pub diffusion: f32,
+    /// Ambient colour × ambience: light the surface gives off even in shadow.
+    pub ambient: [f32; 3],
+    /// Specular colour × specularity, tinted by the base colour as metallicity rises.
+    pub specular: [f32; 3],
+    pub metallicity: f32,
+    pub reflection: f32,
+    pub transparent: [f32; 3],
+    pub transparency: f32,
+}
+
+/// The middle of a material preview, where Bryce's sample sphere is, as a fraction of each side.
+const SPHERE_MIDDLE: (f32, f32) = (0.3, 0.7);
+
+/// The average colour of the middle of a preview (the sphere, away from sky and floor), 0..1.
+pub fn preview_color(p: &Preview) -> [f32; 3] {
+    let span = |len: usize| {
+        let (a, b) = SPHERE_MIDDLE;
+        let lo = (len as f32 * a) as usize;
+        lo..((len as f32 * b) as usize).max(lo + 1).min(len)
+    };
+    let mut sum = [0u64; 3];
+    let mut n = 0u64;
+    for y in span(p.height) {
+        for x in span(p.width) {
+            let px = p.pixel(x, y);
+            for i in 0..3 {
+                sum[i] += u64::from(px[i]);
+            }
+            n += 1;
+        }
+    }
+    sum.map(|s| s as f32 / (n.max(1) as f32 * 255.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vybe_formats::material::Source;
+
+    fn preview(w: usize, h: usize, f: impl Fn(usize, usize) -> [u8; 3]) -> Preview {
+        Preview {
+            width: w,
+            height: h,
+            rgb: (0..w * h).map(|i| f(i % w, i / w)).collect(),
+            mask: vec![0; w * h],
+        }
+    }
+
+    fn preset(name: &str, m: Material, p: Option<Preview>) -> MaterialPreset {
+        MaterialPreset {
+            id: 1,
+            name: name.into(),
+            material: m,
+            preview: p,
+        }
+    }
+
+    #[test]
+    fn preview_colour_averages_the_sphere_not_the_backdrop() {
+        // A blue backdrop round a red sphere that covers the middle.
+        let p = preview(96, 96, |x, y| {
+            if (20..76).contains(&x) && (20..76).contains(&y) {
+                [255, 0, 0]
+            } else {
+                [0, 0, 255]
+            }
+        });
+        assert_eq!(preview_color(&p), [1.0, 0.0, 0.0]);
+        // Tiny or empty previews don't panic or divide by zero.
+        assert_eq!(preview_color(&preview(1, 1, |_, _| [255; 3])), [1.0; 3]);
+        assert_eq!(preview_color(&preview(0, 0, |_, _| [0; 3])), [0.0; 3]);
+    }
+
+    #[test]
+    fn a_textured_diffuse_colour_shows_as_bryces_render() {
+        let mut m = Material::default();
+        m.diffuse_color.color = Rgb([1.0; 3]);
+        let grey = preview(96, 96, |_, _| [51, 102, 153]);
+        let plain =
+            ObjectMaterial::from_preset("Rocks", &preset("Flat", m.clone(), Some(grey.clone())));
+        assert_eq!(
+            plain.base_color(),
+            [1.0; 3],
+            "own colour wins when not textured"
+        );
+        m.diffuse_color.source = Source::Column(0);
+        let rock = ObjectMaterial::from_preset("Rocks", &preset("Rock", m.clone(), Some(grey)));
+        assert_eq!(rock.base_color(), [0.2, 0.4, 0.6]);
+        assert_eq!(rock.name(), "Rock");
+        assert_eq!(rock.preset.as_ref().unwrap().library, "Rocks");
+        // Without a preview the stored colour is all there is.
+        let bare = ObjectMaterial::from_preset("Rocks", &preset("Rock", m, None));
+        assert_eq!(bare.base_color(), [1.0; 3]);
+    }
+
+    #[test]
+    fn shading_follows_the_channels() {
+        let mut m = Material::default();
+        m.diffuse_color.color = Rgb([1.0, 0.5, 0.0]);
+        m.specular_color.color = Rgb([1.0; 3]);
+        m.specularity.value = 0.5;
+        m.ambient_color.color = Rgb([0.0, 1.0, 0.0]);
+        m.ambience.value = 0.25;
+        m.reflection.value = 1.5; // out of range: clamped
+        let mut o = ObjectMaterial::from_preset("L", &preset("P", m.clone(), None));
+        let s = o.shading();
+        assert_eq!(s.base, [1.0, 0.5, 0.0]);
+        assert_eq!(s.ambient, [0.0, 0.25, 0.0]);
+        assert_eq!(
+            s.specular, [0.5; 3],
+            "plastic highlights keep the light's colour"
+        );
+        assert_eq!(s.reflection, 1.0);
+        assert!(
+            !s.mesh_colors,
+            "a preset replaces the geometry's own colours"
+        );
+        // A metal's highlight takes its colour.
+        o.material.metallicity.value = 1.0;
+        assert_eq!(o.shading().specular, [0.5, 0.25, 0.0]);
+        assert!(ObjectMaterial::default().shading().mesh_colors);
+    }
+
+    #[test]
+    fn sanitizing_resets_bad_numbers_and_clamps_colours() {
+        let mut o = ObjectMaterial::default();
+        let m = &mut o.material;
+        m.diffuse_color.color = Rgb([f32::NAN, 2.0, -1.0]);
+        m.specularity.value = f32::INFINITY;
+        m.bump.value = -0.5; // values keep their own ranges
+        m.refraction = f32::NEG_INFINITY;
+        o.preview_color = Some([f32::NAN, 1.5, 0.25]);
+        let s = o.sanitized();
+        assert_eq!(s.material.diffuse_color.color.0, [0.5, 1.0, 0.0]);
+        assert_eq!(s.material.specularity.value, 0.0);
+        assert_eq!(s.material.bump.value, -0.5);
+        assert_eq!(s.material.refraction, 1.0);
+        assert_eq!(s.preview_color, Some([0.5, 1.0, 0.25]));
+        assert_eq!(
+            ObjectMaterial::default().sanitized(),
+            ObjectMaterial::default()
+        );
+    }
+
+    #[test]
+    fn untouched_objects_get_bryces_default() {
+        let d = ObjectMaterial::default();
+        assert_eq!(d.name(), "Custom material");
+        assert_eq!(d.base_color(), [0.5; 3]);
+        assert_eq!(d.shading().specular, [0.0; 3]);
+        assert_eq!(ObjectMaterial::for_mesh(&[[1.0; 3]; 4]), d);
+        assert_eq!(ObjectMaterial::for_mesh(&[]), d);
+        let tinted = ObjectMaterial::for_mesh(&[[1.0; 3], [0.5, 0.4, 0.3]]);
+        assert_eq!(tinted.base_color(), [1.0; 3], "own colours show unchanged");
+        assert!(tinted.shading().mesh_colors);
+        let c = ObjectMaterial::with_color([0.2, 0.4, 0.6]);
+        assert_eq!(c.base_color(), [0.2, 0.4, 0.6]);
+        assert_eq!(c.material.diffusion.value, 1.0);
+    }
+}

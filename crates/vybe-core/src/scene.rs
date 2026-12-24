@@ -6,6 +6,7 @@ use glam::{EulerRot, Mat4, Quat, Vec3};
 use vybe_formats::Rgb;
 use vybe_formats::sky::{Sky, SkyPreset, SunLight};
 
+use crate::material::ObjectMaterial;
 use crate::mesh::{Mesh, Primitive};
 use crate::project::PresetRef;
 
@@ -111,7 +112,7 @@ pub struct Object {
     /// Euler angles in degrees, applied Y, then X, then Z.
     pub rotation: Vec3,
     pub scale: Vec3,
-    pub color: [f32; 3],
+    pub material: ObjectMaterial,
     pub visible: bool,
     /// Locked layers can't be picked, moved or deleted from the viewport.
     pub locked: bool,
@@ -126,7 +127,7 @@ impl PartialEq for Object {
             && self.position == o.position
             && self.rotation == o.rotation
             && self.scale == o.scale
-            && self.color == o.color
+            && self.material == o.material
             && self.visible == o.visible
             && self.locked == o.locked
     }
@@ -134,6 +135,7 @@ impl PartialEq for Object {
 
 impl Object {
     pub fn new(name: impl Into<String>, mesh: Arc<Mesh>, size: f32) -> Self {
+        let material = ObjectMaterial::for_mesh(&mesh.colors);
         let mut o = Self {
             id: ObjectId::NONE,
             source: Source::Embedded,
@@ -142,7 +144,7 @@ impl Object {
             position: Vec3::ZERO,
             rotation: Vec3::ZERO,
             scale: Vec3::splat(size),
-            color: [1.0; 3],
+            material,
             visible: true,
             locked: false,
         };

@@ -11,7 +11,7 @@ use vybe_formats::{dxf, tiff};
 
 use crate::mesh::Mesh;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum AssetKind {
     Model,
     Terrain,

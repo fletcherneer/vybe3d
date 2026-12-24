@@ -10,13 +10,14 @@ const HELP: &str = "\
 vybe3d: a 3D landscape editor (work in progress)
 
 USAGE:
-    vybe3d [FILES…] [--data DIR] [--sky NAME] [--face-sun]
+    vybe3d [FILES…] [--data DIR] [--sky NAME] [--material NAME] [--face-sun]
     vybe3d import [SOURCE] [--to DIR]
 
 Opening FILES: a .vybe project opens; OBJ, DXF and TIFF files are added as layers.
 
     --data DIR    use the Bryce library in DIR instead of the default one
     --sky NAME    start with this sky preset selected
+    --material NAME   put this material preset on FILES (or on a new sphere)
     --face-sun    point the camera at the sun
     --export FILE.png   render the scene to a PNG image, then quit
     --size WxH          the image size for --export (default 1920x1080)

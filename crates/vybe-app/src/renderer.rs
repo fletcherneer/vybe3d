@@ -10,6 +10,7 @@ use egui_wgpu::wgpu;
 use glam::Mat4;
 use wgpu::util::DeviceExt;
 
+use vybe_core::material::Shading;
 use vybe_core::mesh::Mesh;
 
 const SAMPLES: u32 = 4;
@@ -49,13 +50,25 @@ pub struct Globals {
 struct ObjectUniform {
     model: [[f32; 4]; 4],
     normal: [[f32; 4]; 4],
+    /// Base colour; w = 1 when selected.
     color: [f32; 4],
+    /// Ambient colour × ambience; w = diffusion.
+    ambient: [f32; 4],
+    /// Specular colour × specularity; w = reflection.
+    specular: [f32; 4],
+    /// Transparent colour; w = transparency.
+    transparent: [f32; 4],
+    /// x = 1 to multiply in the mesh's own colours, y = metallicity.
+    extra: [f32; 4],
 }
+
+// Every object's uniforms sit in one buffer, OBJECT_STRIDE apart.
+const _: () = assert!(size_of::<ObjectUniform>() as u64 <= OBJECT_STRIDE);
 
 pub struct Draw {
     pub mesh: Arc<Mesh>,
     pub model: Mat4,
-    pub color: [f32; 3],
+    pub shading: Shading,
     pub selected: bool,
 }
 
@@ -65,6 +78,21 @@ pub struct Frame {
     pub draws: Vec<Draw>,
     /// Physical pixel size of the viewport.
     pub size: [u32; 2],
+}
+
+fn object_uniform(d: &Draw) -> ObjectUniform {
+    let s = &d.shading;
+    let v4 = |c: [f32; 3], w: f32| [c[0], c[1], c[2], w];
+    let flag = |b: bool| if b { 1.0 } else { 0.0 };
+    ObjectUniform {
+        model: d.model.to_cols_array_2d(),
+        normal: d.model.inverse().transpose().to_cols_array_2d(),
+        color: v4(s.base, flag(d.selected)),
+        ambient: v4(s.ambient, s.diffusion),
+        specular: v4(s.specular, s.reflection),
+        transparent: v4(s.transparent, s.transparency),
+        extra: [flag(s.mesh_colors), s.metallicity, 0.0, 0.0],
+    }
 }
 
 struct GpuMesh {
@@ -543,16 +571,7 @@ impl Gpu {
         }
         let mut objects = vec![0u8; (needed * OBJECT_STRIDE) as usize];
         for (i, d) in f.draws.iter().enumerate() {
-            let u = ObjectUniform {
-                model: d.model.to_cols_array_2d(),
-                normal: d.model.inverse().transpose().to_cols_array_2d(),
-                color: [
-                    d.color[0],
-                    d.color[1],
-                    d.color[2],
-                    if d.selected { 1.0 } else { 0.0 },
-                ],
-            };
+            let u = object_uniform(d);
             let o = i * OBJECT_STRIDE as usize;
             objects[o..o + size_of::<ObjectUniform>()].copy_from_slice(bytemuck::bytes_of(&u));
         }
@@ -795,5 +814,40 @@ mod tests {
             [3, 2, 1, 255],
             "RGBA displays keep the channel order"
         );
+    }
+
+    /// The material reaches the shader in the slots scene.wgsl reads it from.
+    #[test]
+    fn object_uniforms_carry_the_material() {
+        let mut m = vybe_core::material::ObjectMaterial::with_color([0.25, 0.5, 0.75]);
+        m.material.specularity.value = 0.5;
+        m.material.reflection.value = 0.25;
+        m.material.transparency.value = 0.125;
+        m.material.metallicity.value = 1.0;
+        let d = Draw {
+            mesh: vybe_core::mesh::Primitive::Cube.mesh(),
+            model: Mat4::from_translation(glam::Vec3::X),
+            shading: m.shading(),
+            selected: true,
+        };
+        let u = object_uniform(&d);
+        assert_eq!(u.color, [0.25, 0.5, 0.75, 1.0]);
+        assert_eq!(
+            u.ambient,
+            [0.2, 0.2, 0.2, 1.0],
+            "ambient colour × ambience; diffusion"
+        );
+        assert_eq!(
+            u.specular,
+            [0.125, 0.25, 0.375, 0.25],
+            "metal-tinted; reflection"
+        );
+        assert_eq!(u.transparent, [1.0, 1.0, 1.0, 0.125]);
+        assert_eq!(
+            u.extra,
+            [1.0, 1.0, 0.0, 0.0],
+            "mesh colours on: no preset yet"
+        );
+        assert_eq!(u.model[3][0], 1.0);
     }
 }

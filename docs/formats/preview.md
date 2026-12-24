@@ -1,6 +1,6 @@
-# `rle2` preview images (`skyprevcimage`)
+# `rle2` preview images (`skyprevcimage`, `matprevcimage`, `objprevcimage`)
 
-Decoder: `crates/vybe-formats/src/preview.rs`. It is verified on all 147 sky preset thumbnails on the CD (Windows and Mac files alike): every stream decodes to exactly the expected pixel count and is consumed to the last byte.
+Decoder: `crates/vybe-formats/src/preview.rs`. It is verified on all 147 sky preset thumbnails and all 388 material preset thumbnails on the CD (Windows and Mac files alike): every stream decodes to exactly the expected pixel count and is consumed to the last byte.
 
 These are the thumbnails Bryce renders and stores with each preset. They are useful twice over: as browser thumbnails, and as **ground truth** for our decoding and rendering. For example, every haze-free Atmosphere Off sky renders as exactly its decoded background colour.
 
@@ -15,7 +15,15 @@ These are the thumbnails Bryce renders and stores with each preset. They are use
 - `n < 0x80`: repeat the next byte `n` times.
 - `n ≥ 0x80`: copy the next `n − 0x80` bytes literally.
 
-**Pixels.** It decodes to 4 planes of 130 × 86 bytes, row-major, top row first. The width came from the autocorrelation of the first plane. The height is the total ÷ 4 ÷ 130. Both are constant across the CD.
+**Pixels.** It decodes to 4 planes of width × height bytes, row-major, top row first. The header does not give the size; it depends on the resource type and is constant across the CD:
+
+| Resource | Size |
+|---|---|
+| `skyprevcimage` (sky presets) | 130 × 86 |
+| `matprevcimage` (material presets: a sphere on a floor) | 96 × 96 |
+| `objprevcimage` (object and terrain presets in `.obp`) | 96 × 96 |
+
+The widths came from the autocorrelation of the first plane, the heights from the total ÷ 4 ÷ width.
 
 | Plane | Content |
 |---|---|

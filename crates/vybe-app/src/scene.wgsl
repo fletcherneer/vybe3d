@@ -33,7 +33,11 @@ struct Globals {
 struct Object {
     model: mat4x4<f32>,
     normal: mat4x4<f32>,
-    color: vec4<f32>,      // w = 1 when selected
+    color: vec4<f32>,       // base colour; w = 1 when selected
+    ambient: vec4<f32>,     // ambient colour × ambience; w = diffusion
+    specular: vec4<f32>,    // specular colour × specularity; w = reflection
+    transparent: vec4<f32>, // w = transparency
+    extra: vec4<f32>,       // x = use the mesh's colours, y = metallicity
 };
 @group(1) @binding(0) var<uniform> obj: Object;
 
@@ -160,12 +164,25 @@ fn sun_visibility(p: vec3<f32>, n: vec3<f32>) -> f32 {
     return mix(1.0, lit, clamp(g.cumulus.w, 0.0, 1.0));
 }
 
-fn shade(albedo: vec3<f32>, p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+/// Light reaching a surface facing `n` at `p`: the sun (shadowed) plus the sky's fill.
+fn irradiance(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     let ndl = max(dot(n, g.sun_dir.xyz), 0.0);
     let vis = sun_visibility(p, n);
     let sky_fill = mix(g.horizon.rgb, g.dome.rgb, n.y * 0.5 + 0.5) * 0.15;
     let ambient = g.ambient.rgb * g.ambient.w * 0.35 + sky_fill + g.wash.rgb * (1.0 - g.wash.w) * 0.15;
-    return albedo * (g.light.rgb * g.sun_dir.w * ndl * vis + ambient);
+    return g.light.rgb * g.sun_dir.w * ndl * vis + ambient;
+}
+
+fn shade(albedo: vec3<f32>, p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    return albedo * irradiance(p, n);
+}
+
+/// What a mirror sees looking along `d`: the sky above, a plain lit ground below.
+fn environment(d: vec3<f32>) -> vec3<f32> {
+    if (d.y >= 0.0) {
+        return sky_color(d);
+    }
+    return mix(vec3<f32>(0.55, 0.53, 0.5) * (g.light.rgb * g.sun_dir.w * max(g.sun_dir.y, 0.0) + 0.3), g.horizon.rgb, exp(d.y * 6.0));
 }
 
 fn tone(c: vec3<f32>) -> vec3<f32> {
@@ -245,7 +262,7 @@ fn mesh_vs(v: VIn) -> MeshOut {
     o.pos = g.view_proj * w;
     o.world = w.xyz;
     o.normal = (obj.normal * vec4<f32>(v.normal, 0.0)).xyz;
-    o.color = v.color * obj.color.rgb;
+    o.color = mix(vec3<f32>(1.0), v.color, obj.extra.x) * obj.color.rgb;
     return o;
 }
 
@@ -257,9 +274,24 @@ fn mesh_fs(in: MeshOut) -> @location(0) vec4<f32> {
     if (dot(n, view) < 0.0) {
         n = -n;
     }
-    var c = shade(in.color, in.world, n);
+    // A preview of Bryce's material channels, not its renderer: diffuse light, the material's
+    // own ambient glow, a highlight, then reflection and see-through mixed in.
+    let base = in.color;
+    // Ambience is light the surface gives off in its ambient colour, tinted by the sky's ambient.
+    var c = base * obj.ambient.w * irradiance(in.world, n) + obj.ambient.rgb * g.ambient.rgb;
+    let metal = obj.extra.y;
+    let reflection = obj.specular.w;
+    if (reflection > 0.0) {
+        let mirror = environment(reflect(-view, n));
+        c = mix(c, mirror * mix(vec3<f32>(1.0), base, metal), reflection);
+    }
+    let transparency = obj.transparent.w;
+    if (transparency > 0.0) {
+        let behind = environment(-view) * obj.transparent.rgb;
+        c = mix(c, behind, transparency);
+    }
     let h = normalize(view + g.sun_dir.xyz);
-    c += g.light.rgb * g.sun_dir.w * pow(max(dot(n, h), 0.0), 48.0) * 0.25 * sun_visibility(in.world, n);
+    c += obj.specular.rgb * g.light.rgb * g.sun_dir.w * pow(max(dot(n, h), 0.0), 48.0) * sun_visibility(in.world, n);
     c = atmosphere(c, length(g.cam_pos.xyz - in.world), in.world.y);
     if (obj.color.w > 0.5) {
         let rim = pow(1.0 - max(dot(n, view), 0.0), 2.5);

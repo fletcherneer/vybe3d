@@ -29,15 +29,18 @@ crates/
   vybe-ccmf    CCmF "Resource Composite File" container reader (docs/formats/ccmf.md)
   vybe-tools   RE/extraction CLI: `vybe-tools ls|extract <iso> <out>`, `vybe-tools ccmf <file> [--dump dir]`
   vybe-formats payload decoders on top of vybe-ccmf: sky (C3dBaseSky/C3dSunLight/.bsk, docs/formats/sky.md);
+               material (C3dBaseMaterial/.mat: colour + value channels with texture slots, docs/formats/material.md);
                pe (reads exports from the user's Bryce DLLs at import); preview (`rle2` preset thumbnails:
                Bryce's own renders, our ground truth, docs/formats/preview.md); tiff (baseline reader:
-               palette/grey/RGB(A), the tiff crate can't do palette); dxf (3DFACE meshes). Planned: textures, materials, objects, scenes
+               palette/grey/RGB(A), the tiff crate can't do palette); dxf (3DFACE meshes). Planned: textures, objects, scenes
   vybe-noise   Bryce-compatible noise tables + lattice hashes (docs/formats/noise.md)
   vybe-import  builds the user's private asset library from THEIR OWN CD: image file, raw device or mounted
                folder; verifies it's the Bryce CD (data.1 holds "Bryce 3D.exe"), skips third-party installers,
                refuses non-empty non-library destinations. Used by `vybe3d import` and `vybe-tools extract`
   vybe-core    the document model, no UI/GPU code (so the editor, CLI and future CPU renderer share it):
-               mesh (Mesh, Primitive, CPU `thumbnail` rasterizer), scene (Scene = objects + SceneSky +
+               mesh (Mesh, Primitive, CPU `thumbnail` rasterizer), material (ObjectMaterial = Bryce Material +
+               preset ref + preview colour standing in for textures; `shading()` feeds the viewport),
+               scene (Scene = objects + SceneSky +
                selection; objects are addressed by ObjectId, never list index; snapshot History over objects
                and sky; `edit_settled`), camera (orbit Camera, `ray` takes NDC), project (`.vybe` read/write,
                docs/formats/vybe.md; library assets are referenced, never embedded), import (OBJ/DXF/TIFF →
@@ -45,11 +48,12 @@ crates/
                Sources). Errors: thiserror `Error` + a `Context` trait; `e.chain()` gives the full message
   (planned) vybe-terrain, vybe-materials, vybe-sky, vybe-anim, vybe-render (CPU ray tracer, rayon)
   vybe-app     the editor (eframe 0.38 + wgpu 30), binary `vybe3d [files…]`. Scene builder: primitives, CD
-               models and terrain maps, picking/drag-move, undo, sky editor.
+               models and terrain maps, material presets, picking/drag-move, undo, sky editor.
                app.rs: `App` = doc (Scene + History + Camera) · file (document::FileState) · library (skies,
-               assets, AssetCache, thumbnails) · ui_state; plus adding objects and the per-frame loop (undo
+               materials, assets, AssetCache, thumbnails) · ui_state; library.rs loads preset libraries
+               generically (`PresetLibrary<P: Preset>`, found by library + name so projects relink); plus adding objects and the per-frame loop (undo
                settles only when no button is held and no text field has focus).
-               ui/ holds the panels, one file each: library (shapes/models/terrains/sky thumbnail grids,
+               ui/ holds the panels, one file each: library (shapes/models/terrains/materials/skies grids,
                hover previews), layers (visibility/lock/reorder/delete; the sky is a pinned bottom layer),
                properties (contextual), menu; ui/theme.rs is the whole look (colours by role, type sizes,
                spacing, panel and dialog sizes); ui/mod.rs has icons and shared widgets.
@@ -76,6 +80,7 @@ re/extracted/  (gitignored) CD contents in cd/, the installed program in prog/
 - `vybe3d scene.vybe` opens a project; other files on the command line are imported as layers.
 - `vybe3d --sky "<preset name>" --face-sun` opens with that sky selected and the camera framed like Bryce's
   preset previews, so the viewport can be compared with the thumbnail shown in Properties.
+  `vybe3d --material "<preset name>" [files…]` does the same for a material (on the files, or a new sphere).
 - Native file dialogs go through the xdg portal (GNOME draws them on Wayland), so they can't be scripted here:
   test the code behind them via `--export` or a temporary hook, and remove the hook before committing.
 - Screenshots on GNOME Wayland: run the app with `env -u WAYLAND_DISPLAY` (XWayland), find the window with `xwininfo -root -tree`, and capture it with `import -window <id>` into the scratchpad. Never commit screenshots.

@@ -21,12 +21,16 @@ What works today:
 
 - **Skies:** all 147 sky presets from the Bryce 3D CD, plus a sky editor for colours, haze,
   clouds and the sun
+- **Materials:** all of the CD's material presets in the Library, with Bryce's own previews;
+  click one to put it on the selected object, then adjust its colour, shine, reflection and
+  transparency in Properties (textures aren't drawn yet: textured presets show the colour of
+  Bryce's preview)
 - **Shapes and models:** built-in primitives, the CD's models and terrain maps, and your own
   OBJ, DXF and greyscale TIFF files
 - **Terrains:** height maps become smooth surfaces, rebuilt at twice the picture's
   resolution so coarse maps don't come out jagged
 - **Layers:** show/hide, lock, reorder, rename, duplicate and delete
-- **Undo and redo:** for layers and sky edits; a drag or a typed name is one step
+- **Undo and redo:** for layers, material and sky edits; a drag or a typed name is one step
 - **Projects:** save and open `.vybe` files, with Open Recent, Save As and Revert
 - **Viewport:** a real-time preview with shadows (not Bryce's renderer)
 - **Image export:** save the view as a PNG at up to 8K, from File → Export Image… or the
@@ -34,7 +38,7 @@ What works today:
 
 Still to come, roughly in this order:
 
-- Materials and the texture editor
+- Textures, the Material Lab and the texture editor
 - Terrain editing
 - Opening Bryce `.br3` scenes
 - A final-quality ray-traced renderer
@@ -136,15 +140,17 @@ A few things to know:
 Anyone who opens your project sees those assets only if they've imported their own CD;
 otherwise boxes stand in for them. Your own models are stored inside the project.
 
-A project does include its sky's settings (a few dozen numbers, as Bryce's own scene files did)
-and a small preview image.
+A project does include its sky's and its objects' material settings (a few dozen numbers each,
+as Bryce's own scene files did) and a small preview image. Bryce's material preview pictures
+and textures stay in your library.
 
 ## Using vybe3d
 
 The window has four parts:
 
-- **Library** (left): click a shape, model, terrain or sky to add it. Every item shows a
-  picture; hover a model or terrain to see it larger.
+- **Library** (left): click a shape, model, terrain or sky to add it, or a material to put it
+  on the selected object. Every item shows a picture; hover a model or terrain to see it
+  larger.
 - **Layers** (bottom right): drag to reorder, click the eye or lock, double-click to rename, and
   right-click for more. The sky is always the bottom layer.
 - **Properties** (top right): edit the selected layer or the sky.
@@ -182,6 +188,7 @@ You can also drop models or `.vybe` projects onto the window.
 ```sh
 vybe3d scene.vybe                # open a project
 vybe3d model.obj terrain.tif     # start with these files as layers
+vybe3d --material "Polished Gold"   # a sphere in that material, to compare with Bryce's preview
 vybe3d scene.vybe --export view.png --size 3840x2160   # render to an image and quit
 vybe3d --help                    # list all options
 ```

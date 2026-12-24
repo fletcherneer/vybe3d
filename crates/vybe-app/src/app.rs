@@ -11,10 +11,11 @@ use glam::Vec3;
 use vybe_core::assets::AssetCache;
 use vybe_core::camera::Camera;
 use vybe_core::import::{self, Asset, AssetKind};
+use vybe_core::material::ObjectMaterial;
 use vybe_core::mesh::Primitive;
 use vybe_core::scene::{self, History, Object, ObjectId, Scene, SceneSky, Source};
 
-use crate::library::{self, SkyLibrary};
+use crate::library::{self, MaterialLibrary, SkyLibrary};
 use crate::{disc, document, export, thumbs, ui, viewport};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -22,6 +23,7 @@ pub enum Tab {
     Shapes,
     Models,
     Terrains,
+    Materials,
     Skies,
 }
 
@@ -39,12 +41,16 @@ pub struct Doc {
 pub struct Library {
     /// Sky preset libraries (`.bsk` files), each a list of presets.
     pub skies: Vec<SkyLibrary>,
+    /// Material preset libraries (`.mat` files).
+    pub materials: Vec<MaterialLibrary>,
     /// Models and terrain maps found on the imported CD.
     pub assets: Vec<Asset>,
     /// Loaded meshes, and the library folder.
     pub cache: AssetCache,
     /// Bryce's thumbnail of each sky preset, per library.
-    pub sky_thumbs: Vec<Vec<Option<egui::TextureHandle>>>,
+    pub sky_thumbs: ui::PresetThumbs,
+    /// Bryce's thumbnail of each material preset, per library.
+    pub material_thumbs: ui::PresetThumbs,
     /// Pictures of the basic shapes, made on first use.
     pub shape_thumbs: Vec<egui::TextureHandle>,
     /// Pictures of the models and terrains, rendered in the background on first use.
@@ -53,9 +59,14 @@ pub struct Library {
 }
 
 impl Library {
-    /// The (library, preset) indices of a preset, found by name so it survives reloads.
+    /// The (library, preset) indices of a sky preset, found by name so it survives reloads.
     pub fn find_preset(&self, preset: &vybe_core::project::PresetRef) -> Option<(usize, usize)> {
-        find_preset(&self.skies, &preset.library, &preset.name)
+        library::find_preset(&self.skies, &preset.library, &preset.name)
+    }
+
+    /// The same for a material preset.
+    pub fn find_material(&self, preset: &vybe_core::project::PresetRef) -> Option<(usize, usize)> {
+        library::find_preset(&self.materials, &preset.library, &preset.name)
     }
 
     pub fn has_data(&self) -> bool {
@@ -160,15 +171,28 @@ impl App {
             app.doc.scene.selected = None;
             app.frame_selected();
         }
+        // `--material "<preset name>"` puts that material on the objects from the command line,
+        // or on a new sphere, to compare with Bryce's preview of it.
+        if let Some(want) = library::option("--material") {
+            match library::find_by_name(&app.library.materials, &want) {
+                Some((l, i)) => {
+                    if app.doc.scene.objects.is_empty() {
+                        app.add_primitive(Primitive::Sphere);
+                        app.frame_selected();
+                    }
+                    let ids: Vec<_> = app.doc.scene.objects.iter().map(|o| o.id).collect();
+                    for id in ids {
+                        app.doc.scene.selected = Some(id);
+                        app.apply_material(l, i);
+                    }
+                    app.doc.scene.selected = None;
+                }
+                None => app.ui_state.status = format!("No material preset named \"{want}\""),
+            }
+        }
         // `--sky "<preset name>"` starts with that preset, its settings open.
-        if let Some(want) = library::option("--sky").map(|s| s.trim().to_lowercase()) {
-            let found = app.library.skies.iter().enumerate().find_map(|(li, l)| {
-                l.presets
-                    .iter()
-                    .position(|p| p.name.trim().to_lowercase() == want)
-                    .map(|pi| (li, pi))
-            });
-            match found {
+        if let Some(want) = library::option("--sky") {
+            match library::find_by_name(&app.library.skies, &want) {
                 Some((l, i)) => {
                     app.select_sky(l, i);
                     app.ui_state.sky_selected = true;
@@ -185,20 +209,26 @@ impl App {
 
     /// Loads the Bryce library in `dir` (skies, model and terrain lists), or clears it.
     fn load_library(&mut self, ctx: &egui::Context, dir: Option<PathBuf>) {
-        let (skies, errors) = dir.as_deref().map(library::load_skies).unwrap_or_default();
+        let (skies, mut errors) = dir.as_deref().map(library::load_skies).unwrap_or_default();
+        let (materials, material_errors) = dir
+            .as_deref()
+            .map(library::load_materials)
+            .unwrap_or_default();
+        errors.extend(material_errors);
         let assets = dir
             .as_deref()
             .map(|d| import::scan(&d.join("cd")))
             .unwrap_or_default();
         let status = if skies.is_empty() {
-            "No Bryce library yet: use File → Import Bryce 3D CD… for its skies, models and \
-             terrains"
+            "No Bryce library yet: use File → Import Bryce 3D CD… for its skies, materials, \
+             models and terrains"
                 .to_owned()
         } else {
             let count = |k| assets.iter().filter(|a: &&Asset| a.kind == k).count();
             format!(
-                "Loaded {} skies, {} models and {} terrain maps",
+                "Loaded {} skies, {} materials, {} models and {} terrain maps",
                 skies.iter().map(|l| l.presets.len()).sum::<usize>(),
+                materials.iter().map(|l| l.presets.len()).sum::<usize>(),
                 count(AssetKind::Model),
                 count(AssetKind::Terrain),
             )
@@ -209,8 +239,10 @@ impl App {
             .unwrap_or(status);
         // The scene's sky refers to its preset by name, so it stays linked across reloads.
         self.library = Library {
-            sky_thumbs: ui::sky_thumbnails(ctx, &skies),
+            sky_thumbs: ui::preset_thumbnails(ctx, "sky", &skies),
+            material_thumbs: ui::preset_thumbnails(ctx, "material", &materials),
             skies,
+            materials,
             assets,
             cache: AssetCache::new(dir),
             ..Library::default()
@@ -234,6 +266,19 @@ impl App {
     pub(crate) fn select_sky(&mut self, library: usize, index: usize) {
         let lib = &self.library.skies[library];
         self.doc.scene.sky = Some(SceneSky::from_preset(&lib.name, &lib.presets[index]));
+    }
+
+    /// Gives the selected object a copy of a library material. Returns false when nothing (or
+    /// only a locked layer) is selected.
+    pub(crate) fn apply_material(&mut self, library: usize, index: usize) -> bool {
+        let lib = &self.library.materials[library];
+        let preset = &lib.presets[index];
+        let Some(o) = self.doc.scene.selected_object_mut().filter(|o| !o.locked) else {
+            return false;
+        };
+        o.material = ObjectMaterial::from_preset(&lib.name, preset);
+        self.ui_state.status = format!("{} is now {}", o.name, preset.name);
+        true
     }
 
     fn add_object(&mut self, mut o: Object) {
@@ -472,13 +517,6 @@ fn place_beside(scene: &Scene, mut o: Object, at: Vec3) -> Vec3 {
     o.position
 }
 
-/// Where the preset `name` of library `library` is, by name.
-fn find_preset(libraries: &[SkyLibrary], library: &str, name: &str) -> Option<(usize, usize)> {
-    let l = libraries.iter().position(|l| l.name == library)?;
-    let i = libraries[l].presets.iter().position(|p| p.name == name)?;
-    Some((l, i))
-}
-
 fn is_project(p: &Path) -> bool {
     p.extension()
         .is_some_and(|e| e.eq_ignore_ascii_case(vybe_core::project::EXTENSION))
@@ -487,38 +525,6 @@ fn is_project(p: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vybe_formats::sky::{Sky, SkyPreset};
-
-    fn lib(name: &str, presets: &[&str]) -> SkyLibrary {
-        SkyLibrary {
-            name: name.into(),
-            presets: presets
-                .iter()
-                .map(|p| SkyPreset {
-                    id: 0,
-                    name: (*p).into(),
-                    sky: Sky::default(),
-                    sun: None,
-                    preview: None,
-                })
-                .collect(),
-        }
-    }
-
-    /// Presets are found by library and name, so a reloaded library (or an opened project)
-    /// relinks the sky even when indices moved.
-    #[test]
-    fn presets_are_found_by_name() {
-        let libs = [
-            lib("Sky 1", &["Dawn", "Dusk"]),
-            lib("Sky 2", &["Dusk", "Night"]),
-        ];
-        assert_eq!(find_preset(&libs, "Sky 2", "Dusk"), Some((1, 0)));
-        assert_eq!(find_preset(&libs, "Sky 1", "Dusk"), Some((0, 1)));
-        assert_eq!(find_preset(&libs, "Sky 1", "Night"), None);
-        assert_eq!(find_preset(&libs, "Sky 9", "Dawn"), None);
-        assert_eq!(find_preset(&[], "Sky 1", "Dawn"), None);
-    }
 
     #[test]
     fn new_objects_step_aside_from_visible_ones() {

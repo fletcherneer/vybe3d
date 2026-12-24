@@ -121,6 +121,11 @@ pub const SKY_ROW_HEIGHT: f32 = 36.0;
 pub const ICON_BUTTON: Vec2 = vec2(26.0, 22.0);
 /// Space under a thumbnail tile for its name.
 pub const CAPTION_HEIGHT: f32 = 16.0;
+/// Preset thumbnails (skies, materials) are at least this wide, this far apart.
+pub const PRESET_MIN_WIDTH: f32 = 100.0;
+pub const PRESET_GAP: f32 = 6.0;
+/// The material preview beside a selected object's material name.
+pub const MATERIAL_SWATCH: f32 = 64.0;
 /// The aspect ratio of Bryce's sky preview pictures (130 × 86).
 pub const SKY_PREVIEW_ASPECT: f32 = 130.0 / 86.0;
 

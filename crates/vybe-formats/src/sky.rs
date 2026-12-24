@@ -1,7 +1,7 @@
 //! `C3dBaseSky` / `C3dSunLight` payloads and `.bsk` sky libraries.
 //! Layout: `docs/formats/sky.md`.
 
-use crate::preview::Preview;
+use crate::preview::{self, Preview};
 use crate::reader::{OBJECT_HEADER, Payload};
 use crate::{Result, Rgb};
 use vybe_ccmf::CcmfFile;
@@ -340,7 +340,7 @@ pub fn read_library(file: &CcmfFile) -> Result<Vec<SkyPreset>> {
             None => sky.name.clone(),
         };
         let preview = match find("skyprevcimage", r.id) {
-            Some(i) => Some(Preview::decode(&file.resource_data(i)?)?),
+            Some(i) => Some(Preview::decode(&file.resource_data(i)?, preview::SKY_SIZE)?),
             None => None,
         };
         out.push(SkyPreset {

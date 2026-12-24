@@ -194,7 +194,21 @@ impl App {
             ],
             Stroke::new(1.0, theme::COLUMN_DIVIDER),
         );
-        p.rect_filled(swatch, theme::RADIUS, color32(o.color));
+        // The material: Bryce's sphere for a preset, its colour otherwise.
+        let thumb = o
+            .material
+            .preset
+            .as_ref()
+            .and_then(|m| self.library.find_material(m))
+            .and_then(|at| preset_thumb(&self.library.material_thumbs, at));
+        match thumb {
+            Some(t) => {
+                p.image(t.id(), swatch, FULL_UV, theme::UNTINTED);
+            }
+            None => {
+                p.rect_filled(swatch, theme::RADIUS, color32(o.material.base_color()));
+            }
+        }
         p.rect_stroke(
             swatch,
             3.0,
@@ -367,7 +381,7 @@ impl App {
                 c.preset
                     .as_ref()
                     .and_then(|p| self.library.find_preset(p))
-                    .and_then(|o| sky_thumb(&self.library.sky_thumbs, o)),
+                    .and_then(|o| preset_thumb(&self.library.sky_thumbs, o)),
             ),
             None => ("Sky · default".to_owned(), None),
         };

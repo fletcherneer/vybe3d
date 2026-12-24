@@ -2,6 +2,7 @@
 //! Field layouts are documented in `docs/formats/`.
 
 pub mod dxf;
+pub mod material;
 pub mod pe;
 pub mod preview;
 mod reader;

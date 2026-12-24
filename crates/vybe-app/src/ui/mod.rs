@@ -9,7 +9,7 @@ use vybe_formats::Rgb;
 use vybe_formats::sky::{SkyMode, flag};
 
 use crate::app::{App, Tab};
-use crate::library::SkyLibrary;
+use crate::library::{Preset, PresetLibrary};
 use crate::thumbs::Thumb;
 use vybe_core::camera::Camera;
 use vybe_core::import::AssetKind;
@@ -338,10 +338,15 @@ pub fn shape_thumbnails(ctx: &egui::Context) -> Vec<egui::TextureHandle> {
         .collect()
 }
 
-pub fn sky_thumbnails(
+/// Bryce's thumbnail of each preset, per library (`None` where a preset has none).
+pub type PresetThumbs = Vec<Vec<Option<egui::TextureHandle>>>;
+
+/// Uploads the previews of every preset in `libraries`. `kind` keeps texture names apart.
+pub fn preset_thumbnails<P: Preset>(
     ctx: &egui::Context,
-    libraries: &[SkyLibrary],
-) -> Vec<Vec<Option<egui::TextureHandle>>> {
+    kind: &str,
+    libraries: &[PresetLibrary<P>],
+) -> PresetThumbs {
     libraries
         .iter()
         .enumerate()
@@ -350,11 +355,11 @@ pub fn sky_thumbnails(
                 .iter()
                 .enumerate()
                 .map(|(pi, p)| {
-                    let img = p.preview.as_ref()?;
+                    let img = p.preview()?;
                     let rgb: Vec<u8> = img.rgb.iter().flatten().copied().collect();
                     let image = egui::ColorImage::from_rgb([img.width, img.height], &rgb);
                     Some(ctx.load_texture(
-                        format!("sky-{li}-{pi}"),
+                        format!("{kind}-{li}-{pi}"),
                         image,
                         egui::TextureOptions::LINEAR,
                     ))
@@ -364,8 +369,8 @@ pub fn sky_thumbnails(
         .collect()
 }
 
-fn sky_thumb(
-    thumbs: &[Vec<Option<egui::TextureHandle>>],
+fn preset_thumb(
+    thumbs: &PresetThumbs,
     (library, index): (usize, usize),
 ) -> Option<&egui::TextureHandle> {
     thumbs.get(library)?.get(index)?.as_ref()
@@ -413,10 +418,35 @@ fn row(
 }
 
 fn color(ui: &mut egui::Ui, label: &str, c: &mut Rgb) {
-    row(ui, label, |ui| ui.color_edit_button_rgb(&mut c.0));
+    row(ui, label, |ui| color_edit(ui, &mut c.0));
 }
 
-fn slider(ui: &mut egui::Ui, label: &str, v: &mut f64, range: std::ops::RangeInclusive<f64>) {
+/// A colour button for a colour as Bryce stores it: display (sRGB) values, 0..1. egui's picker
+/// works in linear light, so convert on the way in and out, and write back only on an edit
+/// (the picker's round trip would otherwise nudge the value every frame and look like an edit).
+fn color_edit(ui: &mut egui::Ui, c: &mut [f32; 3]) -> egui::Response {
+    let mut linear = to_picker(*c);
+    let r = ui.color_edit_button_rgb(&mut linear);
+    if r.changed() {
+        *c = from_picker(linear);
+    }
+    r
+}
+
+fn to_picker(c: [f32; 3]) -> [f32; 3] {
+    c.map(egui::ecolor::linear_from_gamma)
+}
+
+fn from_picker(c: [f32; 3]) -> [f32; 3] {
+    c.map(egui::ecolor::gamma_from_linear)
+}
+
+fn slider<N: egui::emath::Numeric>(
+    ui: &mut egui::Ui,
+    label: &str,
+    v: &mut N,
+    range: std::ops::RangeInclusive<N>,
+) {
     row(ui, label, |ui| ui.add(egui::Slider::new(v, range)));
 }
 
@@ -433,6 +463,44 @@ mod properties;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn colours_pass_through_the_picker_as_display_values() {
+        // Bryce's mid grey is 0.5 on screen, so egui gets its linear equivalent.
+        let l = to_picker([0.5, 0.0, 1.0]);
+        assert!((l[0] - 0.214).abs() < 1e-3, "{l:?}");
+        assert_eq!((l[1], l[2]), (0.0, 1.0));
+        for v in [0.0, 0.1, 0.5, 0.8039, 1.0] {
+            let back = from_picker(to_picker([v; 3]))[0];
+            assert!((back - v).abs() < 1e-5, "{v} came back as {back}");
+        }
+    }
+
+    /// Drawing a colour button must not change the colour: Properties compares materials with
+    /// their preset (Revert) and undo watches for changes, so a drifting value looks like an
+    /// edit.
+    #[test]
+    fn showing_a_colour_leaves_it_alone() {
+        let ctx = egui::Context::default();
+        let mut colours = [
+            [0.8039216, 0.6784314, 0.14117648],
+            [0.1, 0.9, 0.333],
+            [0.5; 3],
+        ];
+        let before = colours;
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                for c in &mut colours {
+                    color_edit(ui, c);
+                }
+            });
+            out.textures_delta.clear();
+        }
+        assert_eq!(
+            colours.map(|c| c.map(f32::to_bits)),
+            before.map(|c| c.map(f32::to_bits))
+        );
+    }
 
     #[test]
     fn grid_cells_fit_the_width() {

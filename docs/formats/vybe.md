@@ -9,13 +9,14 @@ A standard zip archive (deflate) with the extension `.vybe`. Any zip tool can op
 
 | Entry            | Required | Contents                                                       |
 |------------------|----------|----------------------------------------------------------------|
-| `manifest.json`  | yes      | `{"format": "vybe3d project", "version": 1, "generator": "vybe3d 0.1.0"}` |
+| `manifest.json`  | yes      | `{"format": "vybe3d project", "version": 2, "generator": "vybe3d 0.1.0"}` |
 | `scene.json`     | yes      | the scene (below)                                              |
 | `thumbnail.png`  | no       | RGBA/RGB PNG of the viewport at save time, ≤ 320 px wide (Open Recent shows it) |
 | `meshes/<n>.mesh`| no       | geometry for `embedded` objects (below)                        |
 
 Readers refuse a `format` other than `"vybe3d project"`. They also refuse a `version` newer
-than the one they write, with a "made by a newer vybe3d" message. Entries they don't know are
+than the one they write, with a "made by a newer vybe3d" message. Version 2 added object
+materials; version 1 files still load (below). Entries they don't know are
 ignored. Size caps: JSON 64 MiB, a mesh 1 GiB, the thumbnail 8 MiB.
 
 Saving is atomic. The writer writes `<file>.saving` next to the target and then renames it over
@@ -29,7 +30,10 @@ the target, so a crash never leaves a half-written project.
     { "id": 1, "name": "Ball",
       "source": { "kind": "primitive", "name": "Sphere" },
       "position": [0, 10, 0], "rotation": [0, 0, 0], "scale": [10, 10, 10],
-      "color": [0.9, 0.3, 0.2], "visible": true, "locked": false }
+      "material": { "preset": { "library": "Metals", "name": "Polished Gold" },
+                    "material": { /* vybe_formats::material::Material fields */ },
+                    "preview_color": [0.8, 0.66, 0.2] },
+      "visible": true, "locked": false }
   ],
   "sky": { "preset": { "library": "Sky Presets", "name": "Caribbean Clear" },
            "sky": { /* vybe_formats::sky::Sky fields */ },
@@ -40,7 +44,17 @@ the target, so a crash never leaves a half-written project.
 
 - `id` stays the same across saves and duplicates never reuse one. On load, `0` and clashing
   ids are renumbered.
-- `rotation` is in degrees, applied Y, then X, then Z. `color` is linear RGB 0..1.
+- `rotation` is in degrees, applied Y, then X, then Z.
+- `material.material` holds every field of the decoded Bryce material (docs/formats/material.md):
+  colour channels as `{"color": [r, g, b], "source": …, "textures": […]}`, value channels with
+  `"value"` instead of `"color"`. Colours are display RGB 0..1, as Bryce stores them. Missing
+  fields take Bryce's default material; numbers that aren't finite are reset and colours clamped.
+  `preset` records where it came from (for Revert); `preview_color` is the average colour of
+  Bryce's preview of that preset, which stands in for textures the viewport can't draw yet.
+  Texture references are resource ids in the preset's library: the textures themselves are
+  never stored in the project.
+- Version 1 objects have `"color": [r, g, b]` instead of `material`. They load as Bryce's default
+  material in that colour. An object with neither gets the default for its geometry.
 - `visible` defaults to `true` and `locked` to `false`.
 - `sky.sky` / `sky.sun` hold every field of the decoded Bryce sky (docs/formats/sky.md). Colours
   are `[r, g, b]` arrays, and missing fields take their defaults. `preset` only records where

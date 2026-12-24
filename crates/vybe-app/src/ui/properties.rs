@@ -1,8 +1,11 @@
-//! The Properties panel: the selected object's placement and colour, or the sky's settings.
+//! The Properties panel: the selected object's placement and material, or the sky's settings.
 
 use eframe::egui::{self, Sense, vec2};
 
 use super::*;
+use crate::app::Library;
+use vybe_core::material::ObjectMaterial;
+use vybe_formats::material::Source;
 
 impl App {
     pub(crate) fn properties_panel(&mut self, ui: &mut egui::Ui) {
@@ -29,12 +32,14 @@ impl App {
 
     fn object_editor(&mut self, ui: &mut egui::Ui) {
         let uniform = &mut self.ui_state.uniform_scale;
+        let library = &self.library;
         let Some(o) = self.doc.scene.selected_object_mut() else {
             return;
         };
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
-            ui.painter().rect_filled(r, theme::RADIUS, color32(o.color));
+            ui.painter()
+                .rect_filled(r, theme::RADIUS, color32(o.material.base_color()));
             ui.add(egui::TextEdit::singleline(&mut o.name).desired_width(f32::INFINITY));
         });
         ui.horizontal(|ui| {
@@ -77,9 +82,7 @@ impl App {
                 ui.checkbox(uniform, "Uniform size");
                 ui.end_row();
             });
-            section(ui, "Appearance", |ui| {
-                row(ui, "Colour", |ui| ui.color_edit_button_rgb(&mut o.color));
-            });
+            material_editor(ui, library, &mut o.material);
             ui.add_space(theme::SPACE_S);
             ui.horizontal_wrapped(|ui| {
                 ground = ui.button("Drop to ground").clicked();
@@ -124,7 +127,7 @@ impl App {
                 }
             });
         });
-        if let Some(t) = origin.and_then(|o| sky_thumb(&self.library.sky_thumbs, o)) {
+        if let Some(t) = origin.and_then(|o| preset_thumb(&self.library.sky_thumbs, o)) {
             let w = ui.available_width().min(260.0);
             ui.add(
                 egui::Image::new(t)
@@ -220,5 +223,85 @@ impl App {
             slider(ui, "Fog height", &mut s.fog_height, 0.0..=5.0);
             color(ui, "Fog colour", &mut s.fog_color);
         });
+    }
+}
+
+/// The selected object's material: which preset it came from, and the channels the viewport
+/// shows. Textures aren't drawn yet, so they're named rather than edited.
+fn material_editor(ui: &mut egui::Ui, library: &Library, m: &mut ObjectMaterial) {
+    let origin = m.preset.as_ref().and_then(|p| library.find_material(p));
+    ui.add_space(theme::SPACE_S);
+    ui.horizontal(|ui| {
+        let size = vec2(theme::MATERIAL_SWATCH, theme::MATERIAL_SWATCH);
+        match origin.and_then(|o| preset_thumb(&library.material_thumbs, o)) {
+            Some(t) => {
+                ui.add(
+                    egui::Image::new(t)
+                        .fit_to_exact_size(size)
+                        .corner_radius(theme::RADIUS),
+                )
+                .on_hover_text("Bryce's own render of this material");
+            }
+            None => {
+                let (r, _) = ui.allocate_exact_size(size, Sense::hover());
+                ui.painter()
+                    .rect_filled(r, theme::RADIUS, color32(m.base_color()));
+            }
+        }
+        ui.vertical(|ui| {
+            ui.strong(m.name());
+            match &m.preset {
+                Some(p) => ui.weak(&p.library),
+                None => ui.weak("Pick one in Library → Materials"),
+            };
+            if let Some((l, i)) = origin {
+                let p = &library.materials[l].presets[i];
+                if m.material != p.material
+                    && ui
+                        .button("Revert")
+                        .on_hover_text("Discard edits to this preset")
+                        .clicked()
+                {
+                    *m = ObjectMaterial::from_preset(&library.materials[l].name, p);
+                }
+            }
+        });
+    });
+    ui.add_space(theme::SPACE_S);
+    let mat = &mut m.material;
+    section(ui, "Material", |ui| {
+        let diffuse = &mut mat.diffuse_color;
+        let textured = diffuse.source.is_textured();
+        let changed = row(ui, "Colour", |ui| {
+            let r = color_edit(ui, &mut diffuse.color.0);
+            if textured {
+                r.on_hover_text(
+                    "A texture colours this material. Textures aren't drawn yet, so the \
+                     viewport shows the colour of Bryce's render instead; picking a colour \
+                     here replaces the texture.",
+                )
+            } else {
+                r
+            }
+        })
+        .changed();
+        if changed {
+            diffuse.source = Source::Own;
+        }
+        slider(ui, "Diffusion", &mut mat.diffusion.value, 0.0..=1.0);
+        slider(ui, "Ambience", &mut mat.ambience.value, 0.0..=1.0);
+        color(ui, "Ambient", &mut mat.ambient_color.color);
+        slider(ui, "Specularity", &mut mat.specularity.value, 0.0..=1.0);
+        color(ui, "Specular", &mut mat.specular_color.color);
+        slider(ui, "Metallicity", &mut mat.metallicity.value, 0.0..=1.0);
+        slider(ui, "Reflection", &mut mat.reflection.value, 0.0..=1.0);
+        slider(ui, "Transparency", &mut mat.transparency.value, 0.0..=1.0);
+        if mat.transparency.value > 0.0 {
+            color(ui, "Transparent", &mut mat.transparent_color.color);
+            slider(ui, "Refraction", &mut mat.refraction, 0.0..=2.55);
+        }
+    });
+    if mat.textures().next().is_some() {
+        ui.weak("Uses textures, which aren't drawn yet.");
     }
 }

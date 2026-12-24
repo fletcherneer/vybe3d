@@ -1,8 +1,11 @@
-//! The Library panel: shapes, models, terrains and skies to add to the scene.
+//! The Library panel: shapes, models and terrains to add to the scene, materials to put on the
+//! selected object, and skies.
 
 use eframe::egui::{self, Rect, Sense, Stroke, pos2, vec2};
 
 use super::*;
+use vybe_formats::material::MaterialPreset;
+use vybe_formats::sky::SkyPreset;
 
 impl App {
     pub(crate) fn library_panel(&mut self, ui: &mut egui::Ui) {
@@ -13,6 +16,7 @@ impl App {
                     (Tab::Shapes, "Shapes"),
                     (Tab::Models, "Models"),
                     (Tab::Terrains, "Terrains"),
+                    (Tab::Materials, "Materials"),
                     (Tab::Skies, "Skies"),
                 ] {
                     ui.selectable_value(&mut self.ui_state.tab, t, label);
@@ -23,13 +27,16 @@ impl App {
                 self.shapes_tab(ui);
                 return;
             }
-            if !self.library.has_data()
-                || (self.ui_state.tab == Tab::Skies && self.library.skies.is_empty())
-            {
+            let no_presets = match self.ui_state.tab {
+                Tab::Skies => self.library.skies.is_empty(),
+                Tab::Materials => self.library.materials.is_empty(),
+                _ => false,
+            };
+            if !self.library.has_data() || no_presets {
                 ui.add_space(theme::SPACE_L);
                 ui.label(
                     "No Bryce library yet. If you own the Bryce 3D CD, import its skies, \
-                     models and terrains from the disc or a disc image of it.",
+                     materials, models and terrains from the disc or a disc image of it.",
                 );
                 ui.add_space(theme::SPACE_S);
                 if ui
@@ -51,6 +58,7 @@ impl App {
             let needle = self.ui_state.search.to_lowercase();
             match self.ui_state.tab {
                 Tab::Skies => self.skies_tab(ui, &needle),
+                Tab::Materials => self.materials_tab(ui, &needle),
                 Tab::Models => self.assets_tab(ui, &needle, AssetKind::Model),
                 Tab::Terrains => self.assets_tab(ui, &needle, AssetKind::Terrain),
                 Tab::Shapes => {}
@@ -107,6 +115,7 @@ impl App {
         thumbs.start(ui.ctx(), paths);
         let mut add = None;
         egui::ScrollArea::vertical()
+            .id_salt(kind)
             .auto_shrink(false)
             .show(ui, |ui| {
                 let items: Vec<_> = self
@@ -155,9 +164,8 @@ impl App {
         }
     }
 
-    /// Bryce's own preset thumbnails in a grid, one collapsible group per library.
+    /// Bryce's sky presets; clicking one makes it the scene's sky.
     fn skies_tab(&mut self, ui: &mut egui::Ui, needle: &str) {
-        let mut clicked = None;
         let current = self
             .doc
             .scene
@@ -165,118 +173,187 @@ impl App {
             .as_ref()
             .and_then(|c| c.preset.as_ref())
             .and_then(|p| self.library.find_preset(p));
-        egui::ScrollArea::vertical()
-            .auto_shrink(false)
-            .show(ui, |ui| {
-                for (li, lib) in self.library.skies.iter().enumerate() {
-                    let matches: Vec<_> = lib
-                        .presets
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, p)| {
-                            needle.is_empty() || p.name.to_lowercase().contains(needle)
-                        })
-                        .collect();
-                    if matches.is_empty() {
-                        continue;
-                    }
-                    egui::CollapsingHeader::new(format!("{}  ({})", lib.name, matches.len()))
-                        .id_salt(li)
-                        .default_open(li == 0 || !needle.is_empty())
-                        .show(ui, |ui| {
-                            // Size cells from the indented width inside the group, or the rows
-                            // overflow and the resizable panel keeps growing.
-                            let avail = ui.available_width() - 1.0;
-                            let cols = ((avail + 6.0) / 100.0).floor().max(1.0) as usize;
-                            let cell_w = ((avail - 6.0 * (cols - 1) as f32) / cols as f32).floor();
-                            let img = vec2(cell_w, cell_w / theme::SKY_PREVIEW_ASPECT);
-                            for chunk in matches.chunks(cols) {
-                                ui.horizontal(|ui| {
-                                    for &(pi, p) in chunk {
-                                        let name = if p.name.trim().is_empty() {
-                                            "(unnamed)"
-                                        } else {
-                                            p.name.as_str()
-                                        };
-                                        let (rect, resp) = ui.allocate_exact_size(
-                                            vec2(cell_w, img.y + 18.0),
-                                            Sense::click(),
-                                        );
-                                        let pic = Rect::from_min_size(rect.min, img);
-                                        let painter = ui.painter();
-                                        match self
-                                            .library
-                                            .sky_thumbs
-                                            .get(li)
-                                            .and_then(|l| l.get(pi))
-                                        {
-                                            Some(Some(t)) => {
-                                                painter.image(
-                                                    t.id(),
-                                                    pic,
-                                                    FULL_UV,
-                                                    theme::UNTINTED,
-                                                );
-                                            }
-                                            _ => {
-                                                painter.rect_filled(
-                                                    pic,
-                                                    2.0,
-                                                    color32(p.sky.horizon_color.0),
-                                                );
-                                            }
-                                        }
-                                        let selected = current == Some((li, pi));
-                                        let outline = if selected {
-                                            Stroke::new(2.0, theme::ACCENT)
-                                        } else if resp.hovered() {
-                                            Stroke::new(1.0, theme::OUTLINE_HOVER)
-                                        } else {
-                                            Stroke::new(1.0, theme::OUTLINE)
-                                        };
-                                        painter.rect_stroke(
-                                            pic,
-                                            2.0,
-                                            outline,
-                                            egui::StrokeKind::Inside,
-                                        );
-                                        let galley = painter.layout(
-                                            name.to_owned(),
-                                            egui::FontId::proportional(theme::FONT_CAPTION),
-                                            if selected {
-                                                theme::TEXT_STRONG
-                                            } else {
-                                                theme::TEXT_MUTED
-                                            },
-                                            cell_w,
-                                        );
-                                        let text_rect = Rect::from_min_size(
-                                            pos2(rect.left(), pic.bottom() + 2.0),
-                                            vec2(cell_w, 14.0),
-                                        );
-                                        painter.with_clip_rect(text_rect).galley(
-                                            text_rect.min,
-                                            galley,
-                                            theme::UNTINTED,
-                                        );
-                                        let resp = resp.on_hover_text(format!(
-                                            "{name}\n{}",
-                                            p.sky.mode().name()
-                                        ));
-                                        if resp.clicked() {
-                                            clicked = Some((li, pi));
-                                        }
-                                    }
-                                });
-                                ui.add_space(theme::SPACE_XS);
-                            }
-                        });
-                }
-            });
+        let clicked = preset_grid(
+            ui,
+            &self.library.skies,
+            &self.library.sky_thumbs,
+            PresetGrid {
+                id: "skies",
+                aspect: theme::SKY_PREVIEW_ASPECT,
+                current,
+                needle,
+                fallback: |p: &SkyPreset| p.sky.horizon_color.0,
+                hover: |p: &SkyPreset| p.sky.mode().name().to_owned(),
+            },
+        );
         if let Some((l, i)) = clicked {
             self.select_sky(l, i);
             self.doc.scene.selected = None;
             self.ui_state.sky_selected = true;
         }
     }
+
+    /// Bryce's material presets; clicking one puts it on the selected object.
+    fn materials_tab(&mut self, ui: &mut egui::Ui, needle: &str) {
+        let target = self.doc.scene.selected_object();
+        let current = target
+            .and_then(|o| o.material.preset.as_ref())
+            .and_then(|p| self.library.find_material(p));
+        match target {
+            Some(o) if o.locked => ui.weak(format!("{} is locked.", o.name)),
+            Some(o) => ui.weak(format!("Click a material to put it on {}.", o.name)),
+            None => ui.weak("Select an object, then click a material to put it on."),
+        };
+        ui.add_space(theme::SPACE_S);
+        let clicked = preset_grid(
+            ui,
+            &self.library.materials,
+            &self.library.material_thumbs,
+            PresetGrid {
+                id: "materials",
+                aspect: 1.0,
+                current,
+                needle,
+                fallback: |p: &MaterialPreset| p.material.diffuse_color.color.0,
+                hover: |_: &MaterialPreset| String::new(),
+            },
+        );
+        if let Some((l, i)) = clicked
+            && !self.apply_material(l, i)
+        {
+            self.ui_state.status = "Select an unlocked object to give it a material".into();
+        }
+    }
+}
+
+/// How [`preset_grid`] shows one kind of preset.
+struct PresetGrid<'a, P> {
+    /// Keeps this grid's scroll position and groups apart from other grids'.
+    id: &'static str,
+    /// Width over height of the thumbnails.
+    aspect: f32,
+    /// The preset in use, outlined.
+    current: Option<(usize, usize)>,
+    /// Lower-case search text; empty shows everything.
+    needle: &'a str,
+    /// The colour shown for a preset without a thumbnail.
+    fallback: fn(&P) -> [f32; 3],
+    /// A second line for the tooltip.
+    hover: fn(&P) -> String,
+}
+
+/// Bryce's own preset thumbnails in a grid, one collapsible group per library. Returns the
+/// (library, preset) clicked.
+fn preset_grid<P: Preset>(
+    ui: &mut egui::Ui,
+    libraries: &[PresetLibrary<P>],
+    thumbs: &PresetThumbs,
+    g: PresetGrid<'_, P>,
+) -> Option<(usize, usize)> {
+    let mut clicked = None;
+    // Each tab keeps its own scroll position.
+    egui::ScrollArea::vertical()
+        .id_salt(g.id)
+        .auto_shrink(false)
+        .show(ui, |ui| {
+            for (li, lib) in libraries.iter().enumerate() {
+                let matches: Vec<_> = lib
+                    .presets
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| {
+                        g.needle.is_empty() || p.name().to_lowercase().contains(g.needle)
+                    })
+                    .collect();
+                if matches.is_empty() {
+                    continue;
+                }
+                egui::CollapsingHeader::new(format!("{}  ({})", lib.name, matches.len()))
+                    .id_salt((g.id, li))
+                    .default_open(li == 0 || !g.needle.is_empty())
+                    .show(ui, |ui| {
+                        // Size cells from the indented width inside the group, or the rows
+                        // overflow and the resizable panel keeps growing.
+                        let avail = ui.available_width() - 1.0;
+                        let cols = ((avail + theme::PRESET_GAP) / theme::PRESET_MIN_WIDTH)
+                            .floor()
+                            .max(1.0) as usize;
+                        let cell_w =
+                            ((avail - theme::PRESET_GAP * (cols - 1) as f32) / cols as f32).floor();
+                        let img = vec2(cell_w, cell_w / g.aspect);
+                        for chunk in matches.chunks(cols) {
+                            ui.horizontal(|ui| {
+                                for &(pi, p) in chunk {
+                                    let name = match p.name().trim() {
+                                        "" => "(unnamed)",
+                                        n => n,
+                                    };
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        vec2(cell_w, img.y + theme::CAPTION_HEIGHT + 2.0),
+                                        Sense::click(),
+                                    );
+                                    let pic = Rect::from_min_size(rect.min, img);
+                                    let painter = ui.painter();
+                                    match preset_thumb(thumbs, (li, pi)) {
+                                        Some(t) => {
+                                            painter.image(t.id(), pic, FULL_UV, theme::UNTINTED);
+                                        }
+                                        None => {
+                                            painter.rect_filled(
+                                                pic,
+                                                theme::RADIUS_SMALL,
+                                                color32((g.fallback)(p)),
+                                            );
+                                        }
+                                    }
+                                    let selected = g.current == Some((li, pi));
+                                    let outline = if selected {
+                                        Stroke::new(2.0, theme::ACCENT)
+                                    } else if resp.hovered() {
+                                        Stroke::new(1.0, theme::OUTLINE_HOVER)
+                                    } else {
+                                        Stroke::new(1.0, theme::OUTLINE)
+                                    };
+                                    painter.rect_stroke(
+                                        pic,
+                                        theme::RADIUS_SMALL,
+                                        outline,
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    let galley = painter.layout(
+                                        name.to_owned(),
+                                        egui::FontId::proportional(theme::FONT_CAPTION),
+                                        if selected {
+                                            theme::TEXT_STRONG
+                                        } else {
+                                            theme::TEXT_MUTED
+                                        },
+                                        cell_w,
+                                    );
+                                    let text_rect = Rect::from_min_size(
+                                        pos2(rect.left(), pic.bottom() + 2.0),
+                                        vec2(cell_w, theme::CAPTION_HEIGHT - 2.0),
+                                    );
+                                    painter.with_clip_rect(text_rect).galley(
+                                        text_rect.min,
+                                        galley,
+                                        theme::UNTINTED,
+                                    );
+                                    let more = (g.hover)(p);
+                                    let tip = if more.is_empty() {
+                                        name.to_owned()
+                                    } else {
+                                        format!("{name}\n{more}")
+                                    };
+                                    if resp.on_hover_text(tip).clicked() {
+                                        clicked = Some((li, pi));
+                                    }
+                                }
+                            });
+                            ui.add_space(theme::SPACE_XS);
+                        }
+                    });
+            }
+        });
+    clicked
 }

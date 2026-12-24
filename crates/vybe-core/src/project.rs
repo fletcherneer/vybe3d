@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! manifest.json    format name + version, the app that wrote it
-//! scene.json       objects (layer order), sky, camera
+//! scene.json       objects (layer order, each with its material), sky, camera
 //! thumbnail.png    a small render of the viewport (optional)
 //! meshes/N.mesh    geometry the project embeds (files imported from outside the Bryce library)
 //! ```
@@ -21,15 +21,18 @@ use std::sync::Arc;
 use crate::error::{Context, Result, bail, ensure};
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
+use vybe_formats::material::Material;
 use vybe_formats::sky::{Sky, SunLight};
 use zip::write::SimpleFileOptions;
 
+use crate::material::ObjectMaterial;
 use crate::mesh::{Mesh, Primitive};
 use crate::scene::{Object, ObjectId, Scene, SceneSky, Source};
 
 pub const EXTENSION: &str = "vybe";
 const FORMAT: &str = "vybe3d project";
-const VERSION: u32 = 1;
+/// 2 added object materials (version 1 stored a colour per object; it still loads).
+const VERSION: u32 = 2;
 
 const MANIFEST: &str = "manifest.json";
 const SCENE: &str = "scene.json";
@@ -68,7 +71,12 @@ struct ObjectDoc {
     /// Degrees, applied Y, then X, then Z.
     rotation: [f32; 3],
     scale: [f32; 3],
-    color: [f32; 3],
+    /// Version 2. Older files have only `color`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    material: Option<MaterialDoc>,
+    /// Version 1: the object's colour, before materials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    color: Option<[f32; 3]>,
     #[serde(default = "yes")]
     visible: bool,
     #[serde(default)]
@@ -116,6 +124,36 @@ impl From<&SceneSky> for SkyDoc {
 impl From<SkyDoc> for SceneSky {
     fn from(d: SkyDoc) -> Self {
         SceneSky::new(d.preset, d.sky, Some(d.sun))
+    }
+}
+
+/// An object's material: every setting, plus which preset it started from.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct MaterialDoc {
+    preset: Option<PresetRef>,
+    material: Material,
+    #[serde(default)]
+    preview_color: Option<[f32; 3]>,
+}
+
+impl From<&ObjectMaterial> for MaterialDoc {
+    fn from(m: &ObjectMaterial) -> Self {
+        Self {
+            preset: m.preset.clone(),
+            material: m.material.clone(),
+            preview_color: m.preview_color,
+        }
+    }
+}
+
+impl From<MaterialDoc> for ObjectMaterial {
+    fn from(d: MaterialDoc) -> Self {
+        ObjectMaterial {
+            preset: d.preset,
+            material: d.material,
+            preview_color: d.preview_color,
+        }
+        .sanitized()
     }
 }
 
@@ -230,7 +268,8 @@ fn write_zip<W: Write + Seek>(w: W, project: &Project<'_>) -> Result<W> {
             position: o.position.to_array(),
             rotation: o.rotation.to_array(),
             scale: o.scale.to_array(),
-            color: o.color,
+            material: Some(MaterialDoc::from(&o.material)),
+            color: None,
             visible: o.visible,
             locked: o.locked,
         });
@@ -326,13 +365,12 @@ fn read_zip<R: Read + Seek>(r: R, assets: &mut dyn Assets) -> Result<Loaded> {
         o.position = Vec3::from_array(d.position);
         o.rotation = Vec3::from_array(d.rotation);
         o.scale = Vec3::from_array(d.scale);
-        o.color = d.color.map(|c| {
-            if c.is_finite() {
-                c.clamp(0.0, 1.0)
-            } else {
-                1.0
-            }
-        });
+        match (d.material, d.color) {
+            (Some(m), _) => o.material = m.into(),
+            (None, Some(c)) => o.material = ObjectMaterial::with_color(c).sanitized(),
+            // Neither: keep the material a new object of this geometry gets.
+            (None, None) => {}
+        }
         o.visible = d.visible;
         o.locked = d.locked;
         objects.push(o);
@@ -520,7 +558,22 @@ mod tests {
         a.source = Source::Primitive(Primitive::Sphere);
         a.position = Vec3::new(1.0, 2.0, 3.0);
         a.rotation = Vec3::new(0.0, 45.0, 0.0);
-        a.color = [0.2, 0.4, 0.6];
+        a.material = ObjectMaterial::from_preset(
+            "Metals",
+            &vybe_formats::material::MaterialPreset {
+                id: 3,
+                name: "Polished Gold".into(),
+                material: Material {
+                    refraction: 1.33,
+                    ..Material::default()
+                },
+                preview: None,
+            },
+        );
+        a.material.material.diffuse_color.source = vybe_formats::material::Source::Column(1);
+        a.material.material.bump.textures[2] =
+            Some(vybe_formats::material::TextureRef::Picture(44));
+        a.material.preview_color = Some([0.8, 0.6, 0.1]);
         a.locked = true;
         let mut b = Object::new("Tree", Primitive::Cone.mesh(), 10.0);
         b.id = ObjectId(8);
@@ -598,8 +651,8 @@ mod tests {
                 (b.position, b.rotation, b.scale)
             );
             assert_eq!(
-                (a.color, a.visible, a.locked),
-                (b.color, b.visible, b.locked)
+                (&a.material, a.visible, a.locked),
+                (&b.material, b.visible, b.locked)
             );
         }
         // Embedded geometry survives exactly, and one stored mesh serves both users.
@@ -616,6 +669,81 @@ mod tests {
         assert_eq!(names.iter().filter(|n| n.ends_with(".mesh")).count(), 1);
         let png = read_entry(&mut zip, THUMBNAIL, MAX_THUMBNAIL).unwrap();
         assert_eq!(decode_png(&png).unwrap().rgba, thumb.rgba);
+    }
+
+    /// Writes a scene.json by hand, as an older or damaged file would have it.
+    fn with_scene_json(version: u32, objects: &str) -> Vec<u8> {
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut buf);
+            z.start_file(MANIFEST, SimpleFileOptions::default())
+                .unwrap();
+            write!(
+                z,
+                r#"{{"format":"vybe3d project","version":{version},"generator":"test"}}"#
+            )
+            .unwrap();
+            z.start_file(SCENE, SimpleFileOptions::default()).unwrap();
+            write!(z, r#"{{"objects":[{objects}]}}"#).unwrap();
+            z.finish().unwrap();
+        }
+        buf.into_inner()
+    }
+
+    const BALL: &str = r#""id":1,"name":"Ball","source":{"kind":"primitive","name":"Sphere"},
+        "position":[0,0,0],"rotation":[0,0,0],"scale":[1,1,1]"#;
+
+    #[test]
+    fn version_1_colours_become_materials() {
+        let old = with_scene_json(1, &format!(r#"{{{BALL},"color":[0.2,0.4,0.6]}}"#));
+        let l = read_zip(Cursor::new(&old), &mut TestAssets { known: vec![] }).unwrap();
+        let m = &l.scene.objects[0].material;
+        assert_eq!(m.base_color(), [0.2, 0.4, 0.6]);
+        assert_eq!(m.preset, None);
+        assert_eq!(
+            m.material.diffusion.value, 1.0,
+            "the rest is Bryce's default"
+        );
+        // Out-of-range colours are clamped, as version 1 did.
+        let old = with_scene_json(1, &format!(r#"{{{BALL},"color":[2,-1,0.5]}}"#));
+        let l = read_zip(Cursor::new(&old), &mut TestAssets { known: vec![] }).unwrap();
+        assert_eq!(l.scene.objects[0].material.base_color(), [1.0, 0.0, 0.5]);
+        // No colour and no material: what a new object of that shape gets.
+        let bare = with_scene_json(2, &format!("{{{BALL}}}"));
+        let l = read_zip(Cursor::new(&bare), &mut TestAssets { known: vec![] }).unwrap();
+        assert_eq!(l.scene.objects[0].material, ObjectMaterial::default());
+    }
+
+    #[test]
+    fn materials_are_written_in_full_and_colours_no_longer() {
+        let bytes = write(&sample(), None);
+        let mut zip = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
+        let json = String::from_utf8(read_entry(&mut zip, SCENE, MAX_JSON).unwrap()).unwrap();
+        assert!(json.contains(r#""name": "Polished Gold""#));
+        assert!(json.contains(r#""refraction": 1.33"#));
+        let doc: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let ball = &doc["objects"][0];
+        assert!(ball.get("color").is_none(), "no version 1 colour field");
+        assert_eq!(ball["material"]["preset"]["library"], "Metals");
+        let m: Manifest =
+            serde_json::from_slice(&read_entry(&mut zip, MANIFEST, MAX_JSON).unwrap()).unwrap();
+        assert_eq!(m.version, 2);
+    }
+
+    #[test]
+    fn partial_or_damaged_materials_load_safely() {
+        // Missing fields take the defaults; huge numbers become infinite and are reset.
+        let doc = r#""material":{"preset":null,"material":{"diffuse_color":{"color":[1e60,0.5,0.5]},
+            "specularity":{"value":0.75}}}"#;
+        let f = with_scene_json(2, &format!("{{{BALL},{doc}}}"));
+        let l = read_zip(Cursor::new(&f), &mut TestAssets { known: vec![] }).unwrap();
+        let m = &l.scene.objects[0].material.material;
+        assert_eq!(m.specularity.value, 0.75);
+        assert_eq!(m.diffusion.value, 1.0);
+        assert_eq!(m.diffuse_color.color.0, [0.5, 0.5, 0.5]);
+        // A material of the wrong shape is a damaged file, not a panic.
+        let f = with_scene_json(2, &format!(r#"{{{BALL},"material":{{"material":7}}}}"#));
+        assert!(read_zip(Cursor::new(&f), &mut TestAssets { known: vec![] }).is_err());
     }
 
     #[test]
