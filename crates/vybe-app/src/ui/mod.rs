@@ -14,6 +14,7 @@ use crate::thumbs::Thumb;
 use vybe_core::camera::Camera;
 use vybe_core::import::AssetKind;
 use vybe_core::mesh::Primitive;
+use vybe_core::plane::PlaneKind;
 
 pub mod theme;
 
@@ -227,10 +228,15 @@ enum TileImage<'a> {
     Ready(&'a egui::TextureHandle),
 }
 
-/// A clickable square picture with a caption underneath, for the Library's grids.
-fn thumb_tile(ui: &mut egui::Ui, cell: f32, pic: TileImage, label: &str) -> egui::Response {
-    let (rect, resp) =
-        ui.allocate_exact_size(vec2(cell, cell + theme::CAPTION_HEIGHT), Sense::click());
+/// A clickable square picture for the Library's grids, with a caption underneath when `label`
+/// is `Some`.
+fn thumb_tile(ui: &mut egui::Ui, cell: f32, pic: TileImage, label: Option<&str>) -> egui::Response {
+    let caption = if label.is_some() {
+        theme::CAPTION_HEIGHT
+    } else {
+        0.0
+    };
+    let (rect, resp) = ui.allocate_exact_size(vec2(cell, cell + caption), Sense::click());
     let frame = Rect::from_min_size(rect.min, vec2(cell, cell));
     let painter = ui.painter();
     let bg = if resp.hovered() {
@@ -267,6 +273,9 @@ fn thumb_tile(ui: &mut egui::Ui, cell: f32, pic: TileImage, label: &str) -> egui
             egui::StrokeKind::Inside,
         );
     }
+    let Some(label) = label else {
+        return resp;
+    };
     let galley = painter.layout_no_wrap(
         label.to_owned(),
         egui::FontId::proportional(theme::FONT_CAPTION),
@@ -331,6 +340,77 @@ pub fn shape_thumbnails(ctx: &egui::Context) -> Vec<egui::TextureHandle> {
             let image = egui::ColorImage::from_rgba_unmultiplied([N, N], &rgba);
             ctx.load_texture(
                 format!("shape-{}", p.name()),
+                image,
+                egui::TextureOptions::LINEAR,
+            )
+        })
+        .collect()
+}
+
+/// A little picture of an infinite plane, `n`×`n` RGBA (transparent around it): a stretch of
+/// it in perspective, below the eye for ground and water, overhead for clouds.
+pub fn plane_icon(kind: PlaneKind, n: usize) -> Vec<[u8; 4]> {
+    let mut px = vec![[0u8; 4]; n * n];
+    let f = n.max(1) as f32;
+    for y in 0..n {
+        for x in 0..n {
+            let (u, v) = ((x as f32 + 0.5) / f, (y as f32 + 0.5) / f);
+            // Depth across the band: 0 at the far edge, 1 at the near one.
+            let (band, depth) = match kind {
+                PlaneKind::Cloud => (v < 0.45, (0.45 - v) / 0.35),
+                _ => (v > 0.55, (v - 0.55) / 0.35),
+            };
+            if !band || depth > 1.0 {
+                continue;
+            }
+            // The band narrows towards the horizon.
+            let half = 0.2 + 0.3 * depth;
+            if (u - 0.5).abs() > half {
+                continue;
+            }
+            let along = (u - 0.5) / half; // -1..1 across
+            let rows = (1.0 / (depth + 0.15)).fract(); // perspective stripes
+            let c: [f32; 3] = match kind {
+                PlaneKind::Ground => {
+                    let line = ((along * 3.0).fract().abs() < 0.08) || rows < 0.12;
+                    if line {
+                        [0.72, 0.68, 0.58]
+                    } else {
+                        [0.52, 0.47, 0.38]
+                    }
+                }
+                PlaneKind::Water => {
+                    let wave = ((along * 6.0 + rows * 6.0).sin() * 0.5 + 0.5) * 0.25;
+                    [0.15 + wave, 0.4 + wave, 0.65 + wave * 0.5]
+                }
+                PlaneKind::Cloud => {
+                    let puff = ((along * 5.0).sin() * (rows * 9.0).cos()).abs();
+                    let w = 0.75 + 0.25 * puff;
+                    [w, w, w.min(1.0) * 0.98 + 0.02]
+                }
+            };
+            let a = (depth * 4.0).min(1.0); // fade into the distance
+            px[y * n + x] = [
+                (c[0] * 255.0) as u8,
+                (c[1] * 255.0) as u8,
+                (c[2] * 255.0) as u8,
+                (a * 255.0) as u8,
+            ];
+        }
+    }
+    px
+}
+
+/// The Library's pictures of the infinite planes, in [`PlaneKind::ALL`] order.
+pub fn plane_thumbnails(ctx: &egui::Context) -> Vec<egui::TextureHandle> {
+    const N: usize = 96;
+    PlaneKind::ALL
+        .into_iter()
+        .map(|k| {
+            let rgba: Vec<u8> = plane_icon(k, N).into_iter().flatten().collect();
+            let image = egui::ColorImage::from_rgba_unmultiplied([N, N], &rgba);
+            ctx.load_texture(
+                format!("plane-{}", k.name()),
                 image,
                 egui::TextureOptions::LINEAR,
             )
@@ -463,6 +543,30 @@ mod properties;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plane_icons_show_a_band_where_the_plane_is() {
+        let n = 32;
+        for k in PlaneKind::ALL {
+            let px = plane_icon(k, n);
+            assert_eq!(px.len(), n * n);
+            let opaque = |rows: std::ops::Range<usize>| {
+                rows.flat_map(|y| (0..n).map(move |x| (x, y)))
+                    .filter(|&(x, y)| px[y * n + x][3] > 0)
+                    .count()
+            };
+            // Clouds overhead, ground and water below the eye; corners stay clear.
+            let (top, bottom) = (opaque(0..n / 2), opaque(n / 2..n));
+            match k {
+                PlaneKind::Cloud => assert!(top > 0 && bottom == 0, "{k:?}"),
+                _ => assert!(bottom > 0 && top == 0, "{k:?}"),
+            }
+            assert_eq!(px[0][3], 0);
+            assert_eq!(px[n * n - 1][3], 0);
+        }
+        assert!(plane_icon(PlaneKind::Water, 0).is_empty());
+        assert_eq!(plane_icon(PlaneKind::Ground, 1).len(), 1);
+    }
 
     #[test]
     fn colours_pass_through_the_picker_as_display_values() {

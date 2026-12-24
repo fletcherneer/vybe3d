@@ -20,6 +20,7 @@ vybe-import = { path = "../vybe-import" }
 vybe-core = { path = "../vybe-core" }
 vybe-formats = { path = "../vybe-formats", features = ["serde"] }
 vybe-materials = { path = "../vybe-materials" }
+vybe-render = { path = "../vybe-render" }
 rfd = "0.18.0"
 pollster = "1.0.3"
 png = "0.18.1"

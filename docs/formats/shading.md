@@ -1,0 +1,102 @@
+# Surface shading (Bryce's ray tracer)
+
+How Bryce 3D turns a material into a colour where a ray meets a surface. Implemented in
+`crates/vybe-render` (`surface.rs`, `shade.rs`). Addresses are in `Bryce 3D.exe`.
+
+## The per-ray routine (@0x5e3f40)
+For a ray that hits an object, Bryce:
+1. **Copies the material into a surface record** (@0x5678a0): the channels' own colours and
+   values, as below.
+2. **Applies textures** (@0x561a30) when the material's flag 0x40 is set (it has textures) and
+   texture rendering is on. Each texture is evaluated once at the hit point; the channels that
+   use it then take its colour, value or bump gradient (see *Textured channels*).
+3. **Lights the surface** (@0x5e2680, below). The result is the ray's colour. With material
+   flag 0x2000 the lighting adds to the colour of a ray traced straight on through the
+   surface, so the surface glows over what is behind it.
+4. **Reflects**, when reflections are on: asks for the reflection tint and amount (@0x5e3480),
+   and if amount × tint × the ray's weight averages over 0.001, traces the mirror ray
+   d − 2(n·d)n and adds its colour × that weight.
+5. **Transmits**, when transparency is on: asks for the transmitted tint and amount (@0x5e3630),
+   bends the ray by Snell's law with the ratio of the refraction indices on the two sides
+   (unless refraction is off or the ratio is 1), traces it, and adds its colour × weight the
+   same way.
+6. Applies haze and fog along the ray (@0x594620, not decoded yet).
+
+So the three terms simply add: a glass sphere with diffusion still shows its diffuse colour
+under the transmitted light. Bryce clamps the final colour per channel.
+
+Material flag 0x4 replaces the surface record before lighting: diffusion, specularity,
+reflection and bump become 0, the ambient colour becomes the diffuse colour, ambience becomes
+0.3·(1 − transparency) and transparency becomes 0.7 − 0.3·transparency. Flag 0x8 turns
+refraction off (index 1).
+
+## Surface record
+Filled from the material (in-memory channel offsets in brackets):
+
+| Field | From |
+|---|---|
+| diffuse colour, diffusion | `DiffuseC`, `Diffuse` |
+| ambient colour, ambience | `AmbientC`, `Ambient` |
+| specular colour, specularity | `SpecularC`, `Specular` |
+| halo colour | `SpecExp` |
+| transparent colour, transparency | `TransC`, `Trans` |
+| reflection, bump, metallicity | `Reflect`, `Bump`, `Metallic` |
+| refraction index | `Refract` |
+| Fresnel strength *f* | 1 − e^(−10·(index − 1)) when transparency ≠ 0 and index > 1, else 0 (@0x5626d0) |
+
+## Lighting (@0x5e2680)
+The normal is flipped to face the viewer. For each light that is on, with colour **L** and
+intensity *I* at the point, unit vector **l** towards it:
+- *c* = n·l. If *c* < 0 the light only counts when the surface is transparent: then *c* = −*c*
+  and *I* is multiplied by the transparency (light through the back).
+- **Shadows** (when on in the render options, and not turned off for the light or the
+  surface): the shadow test gives a colour **S** and amount *s* (1 = unblocked). With *k* the sky's
+  shadow intensity, the light becomes *I*·(*s* + (1 − *k*)(1 − *s*)) and **L**·(**S** +
+  (1 − *k*)(1 − **S**)). *k* = 0 skips the test; at *k* = 1 the shadow is complete.
+  (The routine reads 1 − *k* from its scene record; that it comes from the sky's shadow
+  intensity is inferred from how it is used.)
+- **Diffuse** = **D** · diffusion · *c*.
+- **Specular**, per colour channel *i*: with the mirror of **l**, r = 2*c*n − l, and the view
+  vector v, *e*ᵢ = 255·(1 − haloᵢ) and the term is max(r·v, 0)^*e*ᵢ. It is multiplied by the
+  specular colour, the specularity, the metallic tint 1 − (1 − **D**)·metallicity and **L** (so
+  the light colour counts twice in highlights). Bryce also multiplies the metallicity by |n·v|
+  raised to a material field that is always 0, that is by 1.
+- The light adds (diffuse + specular) · **L** · *I*, divided by (*d* + 1) for a point light at
+  distance *d* (or (*d* + 1)² with the light's flag 0x80000000). Lights with flag 0x400, like
+  the sun, have no falloff.
+
+Then two terms that don't depend on the lights:
+- **Ambient** = the sky's ambient colour × ambient intensity × ambient colour × ambience (the
+  scene record's colour and intensity fields, taken to be the sky's by their role).
+- **Sky light** (sky flag 0x100): when the normal points up, + 0.5 · n_y · (diffusion +
+  ambience) · the sky colour · **D**.
+
+## Reflection and transmission amounts
+With *u* = |n·v|:
+- **Shadow transparency** (@0x5e32f0, what a shadow ray passing through the surface keeps):
+  *t* = transparency · (1 + *f*·((0.98·*u*)^0.8 − 1)), then *t* · (1 + *f*·*u*⁴).
+- **Reflection** (@0x5e3480): tint = 1 − (1 − **D**)·metallicity; amount = reflection +
+  transparency·*f*·(1 − (0.98·*u*)^0.8). What the glass stops transmitting at grazing angles
+  it reflects instead.
+- **Transmission** (@0x5e3630): amount = transparency · (1 + *f*·((0.98·*u*)^0.8 − 1)); tint
+  = transparent colour × (1 + *g*·(**D** − 1)) with *g* = 1 − e^(−3·max(index − 1, 0)), so
+  denser glass takes on its diffuse colour.
+
+## Textured channels (@0x561a30)
+Each channel with a texture source reads the texture in its column:
+- **Colour channels** take the texture's colour (@0x561110).
+- **Diffusion, ambience, specularity, metallicity** take its value (@0x5613d0).
+- **Transparency** = min(1, (1 − value) + the channel's own transparency).
+- **Reflection** = own reflection × value (0 if own reflection is 0). Bryce then writes
+  specularity twice: min(1, specularity + value), immediately overwritten by
+  max(0, diffusion − value). vybe3d keeps the second, as Bryce does.
+- **Bump** (@0x561540): the normal becomes normalize(n − 20·bump·∇), with ∇ the texture's
+  gradient.
+
+Sources 2 and 4 (the blends of `material.md`) mix the column-A and column-B results: source 2
+by (point height / scene height)², source 4 by column C's value clamped to 0..1.
+
+## Not decoded yet
+The sky and atmosphere seen by rays that miss (@0x5913c0), haze and fog along rays (@0x594620),
+light gels, volume materials (flags 0x100/0x200/0x400), soft shadows and blurred reflections.
+vybe3d draws these with the viewport's preview model for now.

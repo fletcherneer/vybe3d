@@ -81,6 +81,23 @@ impl App {
                         .text("Field of view"),
                 );
             });
+            ui.menu_button("Render", |ui| {
+                if ui
+                    .add(egui::Button::new("Render").shortcut_text("Ctrl+R"))
+                    .clicked()
+                {
+                    self.start_render(ui.ctx());
+                }
+                if ui
+                    .add_enabled(
+                        self.ui_state.render.is_some(),
+                        egui::Button::new("Back to the live view").shortcut_text("Esc"),
+                    )
+                    .clicked()
+                {
+                    self.close_render();
+                }
+            });
             ui.separator();
             if icon_button(ui, Icon::Frame, true, "Frame all").clicked() {
                 self.doc.scene.selected = None;

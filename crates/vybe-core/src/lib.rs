@@ -9,6 +9,8 @@ pub mod error;
 pub mod import;
 pub mod material;
 pub mod mesh;
+pub mod names;
+pub mod plane;
 pub mod project;
 pub mod scene;
 

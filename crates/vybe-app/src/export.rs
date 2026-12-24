@@ -1,7 +1,7 @@
 //! File → Export Image…: renders the current camera view at a chosen size and saves it as a PNG.
 //!
-//! This uses the real-time preview renderer, so the image looks like the viewport (without the
-//! selection highlight). When the final-quality renderer exists, it will be a choice here.
+//! Two renderers: the real-time preview (the image looks like the viewport, without the
+//! selection highlight) or the ray tracer (`vybe-render`, Bryce's shading; slower).
 
 use std::path::{Path, PathBuf};
 
@@ -39,6 +39,8 @@ pub struct Export {
     height: u32,
     grid: bool,
     shadows: bool,
+    /// Ray trace instead of using the preview renderer.
+    ray_traced: bool,
     /// Folder of the last export.
     pub dir: Option<PathBuf>,
     /// A PNG being written in the background.
@@ -54,13 +56,15 @@ impl Default for Export {
             height: 1080,
             grid: false,
             shadows: true,
+            ray_traced: false,
             dir: None,
             writing: None,
         }
     }
 }
 
-/// `--export <file.png> [--size WxH]`: render the opened scene to an image, then quit.
+/// `--export <file.png> [--size WxH] [--render]`: render the opened scene to an image (ray
+/// traced with `--render`), then quit.
 pub struct AutoExport {
     path: PathBuf,
     frames: u32,
@@ -114,6 +118,9 @@ impl App {
                     }
                 }
             }
+            if std::env::args().any(|a| a == "--render") {
+                self.export.ray_traced = true;
+            }
             self.export_image_to(ctx, frame, path);
         }
         if self.export.writing.is_none() {
@@ -127,7 +134,7 @@ impl App {
     }
 
     /// The viewport's size in pixels.
-    fn viewport_pixels(&self, ctx: &egui::Context) -> [u32; 2] {
+    pub(crate) fn viewport_pixels(&self, ctx: &egui::Context) -> [u32; 2] {
         let ppp = ctx.pixels_per_point();
         let r = self.ui_state.viewport_rect;
         [
@@ -233,12 +240,21 @@ impl App {
                     });
                     ui.end_row();
 
-                    ui.label("Show");
+                    ui.label("Quality");
                     ui.horizontal(|ui| {
-                        ui.checkbox(&mut e.shadows, "Shadows");
-                        ui.checkbox(&mut e.grid, "Ground grid");
+                        ui.radio_value(&mut e.ray_traced, false, "Preview");
+                        ui.radio_value(&mut e.ray_traced, true, "Ray traced");
                     });
                     ui.end_row();
+
+                    if !e.ray_traced {
+                        ui.label("Show");
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut e.shadows, "Shadows");
+                            ui.checkbox(&mut e.grid, "Ground grid");
+                        });
+                        ui.end_row();
+                    }
                 });
             ui.add_space(theme::SPACE_M);
             let [w, h] = match PRESETS.get(e.preset) {
@@ -254,10 +270,13 @@ impl App {
                     "That's larger than this graphics card can export.",
                 );
             }
-            ui.weak(
+            ui.weak(if e.ray_traced {
+                "Uses the viewport's camera. Ray traced with Bryce's shading: reflections, \
+                 glass and shadows. Takes longer; the sky is still the preview's."
+            } else {
                 "Uses the viewport's camera. A different shape from the viewport shows more or \
-                 less at the sides. Preview quality: the final renderer is still to come.",
-            );
+                 less at the sides. Looks like the viewport."
+            });
             ui.add_space(theme::SPACE_L);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let export = ui.add_enabled(
@@ -293,6 +312,18 @@ impl App {
             return;
         };
         let size = self.export_size(ctx);
+        self.export.dir = path.parent().map(Path::to_path_buf);
+        if self.export.ray_traced {
+            let scene = self.render_scene();
+            let camera = self.doc.camera;
+            self.ui_state.status = format!("Rendering {}…", display_name(&path));
+            self.export.writing = Some(Task::run(ctx, move || {
+                let image =
+                    crate::render::to_rgba(&crate::render::render_image(&scene, &camera, size));
+                save(&path, &image)
+            }));
+            return;
+        }
         let view = View {
             grid: self.export.grid,
             shadows: self.export.shadows,
@@ -309,21 +340,23 @@ impl App {
                 return;
             }
         };
-        self.export.dir = path.parent().map(Path::to_path_buf);
         self.ui_state.status = format!("Exporting {}…", display_name(&path));
-        self.export.writing = Some(Task::run(ctx, move || {
-            write_png(&path, &image)
-                .map(|()| {
-                    format!(
-                        "Exported {} ({} × {})",
-                        display_name(&path),
-                        image.width,
-                        image.height
-                    )
-                })
-                .map_err(|e| format!("Couldn't save \"{}\":\n{e}", path.display()))
-        }));
+        self.export.writing = Some(Task::run(ctx, move || save(&path, &image)));
     }
+}
+
+/// Writes the PNG and says how it went, for the status line or an error dialog.
+fn save(path: &Path, image: &renderer::Image) -> Result<String, String> {
+    write_png(path, image)
+        .map(|()| {
+            format!(
+                "Exported {} ({} × {})",
+                display_name(path),
+                image.width,
+                image.height
+            )
+        })
+        .map_err(|e| format!("Couldn't save \"{}\":\n{e}", path.display()))
 }
 
 fn display_name(path: &Path) -> String {

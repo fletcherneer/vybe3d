@@ -1,0 +1,19 @@
+[package]
+name = "vybe-render"
+description = "vybe3d's CPU ray tracer: Bryce's surface shading, reflections, transparency and shadows"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+glam = "0.34"
+rayon = "1"
+vybe-core = { path = "../vybe-core" }
+vybe-formats = { path = "../vybe-formats" }
+vybe-materials = { path = "../vybe-materials" }
+
+[dev-dependencies]
+vybe-ccmf = { path = "../vybe-ccmf" }
+
+[lints]
+workspace = true

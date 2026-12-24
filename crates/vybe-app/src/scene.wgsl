@@ -21,7 +21,7 @@ struct Globals {
     fog: vec4<f32>,        // w = fog amount
     clouds: vec4<f32>,     // x cover, y frequency, z amplitude, w height
     cumulus: vec4<f32>,    // w = shadow intensity
-    extra: vec4<f32>,      // x fog height, y show grid, z shadows on
+    extra: vec4<f32>,      // x fog height, y show grid, z shadows on, w default ground on
     light: vec4<f32>,      // sun light colour
     stratus: vec4<f32>,    // stratus colour; w = layer bits (1 cumulus, 2 stratus)
     wash: vec4<f32>,       // Sky Dome colour wash; w = 1 in Atmosphere Off mode
@@ -37,9 +37,10 @@ struct Object {
     ambient: vec4<f32>,     // ambient colour × ambience; w = diffusion
     specular: vec4<f32>,    // specular colour × specularity; w = reflection
     transparent: vec4<f32>, // w = transparency
-    extra: vec4<f32>,       // x = use the mesh's colours, y = metallicity
+    extra: vec4<f32>,       // x = use the mesh's colours, y = metallicity, z = specularity, w = bump
     tex_min: vec4<f32>,     // texture volume corner (object space); w = TEX_* flags
     tex_scale: vec4<f32>,   // 1 / texture volume size; w = ambience
+    shine: vec4<f32>,       // x = highlight exponent (Bryce's 255·(1 − halo)), y = carries the grid, z = infinite plane, w = refraction index
 };
 @group(1) @binding(0) var<uniform> obj: Object;
 // The material's procedural texture, baked over the object's bounds (renderer.rs, textures.rs).
@@ -48,6 +49,11 @@ struct Object {
 const TEX_DIFFUSE: u32 = 1u;
 const TEX_AMBIENT: u32 = 2u;
 const TEX_TRANSPARENCY: u32 = 4u;
+const TEX_SPECULAR: u32 = 8u;
+const TEX_BUMP: u32 = 16u;
+// How far a bump texture tilts the surface: per unit of bump, per unit change of the texture's
+// value across the whole volume. Picked by eye against the ray tracer.
+const BUMP_TILT: f32 = 0.08;
 
 // ---------------------------------------------------------------- shared
 
@@ -227,7 +233,7 @@ fn sky_fs(in: SkyOut) -> SkyFrag {
     var out: SkyFrag;
     out.depth = 0.0;
     var c: vec3<f32>;
-    if (d.y < 0.0 && g.cam_pos.y > 0.0) {
+    if (g.extra.w > 0.5 && d.y < 0.0 && g.cam_pos.y > 0.0) {
         let dist = g.cam_pos.y / -d.y;
         let hit = g.cam_pos.xyz + d * dist;
         var col = shade(vec3<f32>(0.55, 0.53, 0.5), hit, vec3<f32>(0.0, 1.0, 0.0));
@@ -290,8 +296,31 @@ fn mesh_fs(in: MeshOut) -> @location(0) vec4<f32> {
     var ambient = obj.ambient.rgb;
     var transparency = obj.transparent.w;
     // A texture supplies colour (rgb) and value (a) to the channels its flags name.
-    let tex = textureSample(volume, volume_sampler, (in.local - obj.tex_min.xyz) * obj.tex_scale.xyz);
+    let uvw = (in.local - obj.tex_min.xyz) * obj.tex_scale.xyz;
+    let tex = textureSample(volume, volume_sampler, uvw);
     let flags = u32(obj.tex_min.w + 0.5);
+    // A bump texture tilts the normal down the slope of its value (as Bryce's n − k·bump·∇v),
+    // the slope read from neighbouring cells of the baked volume.
+    if ((flags & TEX_BUMP) != 0u) {
+        let h = 1.0 / f32(textureDimensions(volume).x);
+        let dv = vec3<f32>(
+            textureSample(volume, volume_sampler, uvw + vec3<f32>(h, 0.0, 0.0)).a
+                - textureSample(volume, volume_sampler, uvw - vec3<f32>(h, 0.0, 0.0)).a,
+            textureSample(volume, volume_sampler, uvw + vec3<f32>(0.0, h, 0.0)).a
+                - textureSample(volume, volume_sampler, uvw - vec3<f32>(0.0, h, 0.0)).a,
+            textureSample(volume, volume_sampler, uvw + vec3<f32>(0.0, 0.0, h)).a
+                - textureSample(volume, volume_sampler, uvw - vec3<f32>(0.0, 0.0, h)).a,
+        ) / (2.0 * h);
+        // Into world directions, without the object's size.
+        let m = mat3x3<f32>(obj.model[0].xyz, obj.model[1].xyz, obj.model[2].xyz);
+        var g = m * dv / max(length(obj.model[0].xyz), 1e-6);
+        g -= n * dot(n, g);
+        n = normalize(n - BUMP_TILT * obj.extra.w * g);
+    }
+    var specular = obj.specular.rgb;
+    if ((flags & TEX_SPECULAR) != 0u) {
+        specular = tex.rgb * obj.extra.z;
+    }
     if ((flags & TEX_DIFFUSE) != 0u) {
         base = tex.rgb;
     }
@@ -308,20 +337,42 @@ fn mesh_fs(in: MeshOut) -> @location(0) vec4<f32> {
     // Ambience is light the surface gives off in its ambient colour, tinted by the sky's ambient.
     var c = base * obj.ambient.w * irradiance(in.world, n) + ambient * g.ambient.rgb;
     let metal = obj.extra.y;
-    let reflection = obj.specular.w;
+    // See-through surfaces reflect more, and let less through, towards grazing angles (Bryce's
+    // Fresnel term, docs/formats/shading.md).
+    var reflection = obj.specular.w;
+    let ior = obj.shine.w;
+    if (transparency > 0.0 && ior > 1.0) {
+        let f = 1.0 - exp(-10.0 * (ior - 1.0));
+        let p = pow(0.98 * abs(dot(n, view)), 0.8);
+        reflection = min(reflection + transparency * f * (1.0 - p), 1.0);
+        transparency *= 1.0 + f * (p - 1.0);
+    }
     if (reflection > 0.0) {
         let mirror = environment(reflect(-view, n));
         c = mix(c, mirror * mix(vec3<f32>(1.0), base, metal), reflection);
     }
-    if (transparency > 0.0) {
+    if (obj.shine.z > 0.5) {
+        // A see-through plane (water, a thin cloud veil) really shows what's beyond it: it
+        // covers only part of each pixel, like texture-driven transparency.
+        coverage = min(coverage, 1.0 - transparency);
+    } else if (transparency > 0.0) {
         let behind = environment(-view) * obj.transparent.rgb;
         c = mix(c, behind, transparency);
     }
     let h = normalize(view + g.sun_dir.xyz);
-    c += obj.specular.rgb * g.light.rgb * g.sun_dir.w * pow(max(dot(n, h), 0.0), 48.0) * sun_visibility(in.world, n);
-    c = atmosphere(c, length(g.cam_pos.xyz - in.world), in.world.y);
+    c += specular * g.light.rgb * g.sun_dir.w * pow(max(dot(n, h), 0.0), max(obj.shine.x, 1.0)) * sun_visibility(in.world, n);
+    let dist = length(g.cam_pos.xyz - in.world);
+    // A ground plane carries the grid the default ground would.
+    if (obj.shine.y > 0.5 && g.extra.y > 0.5) {
+        c = mix(c, vec3<f32>(0.9, 0.9, 0.95), grid(in.world.xz, dist) * 0.35);
+    }
+    c = atmosphere(c, dist, in.world.y);
     if (obj.color.w > 0.5) {
-        let rim = pow(1.0 - max(dot(n, view), 0.0), 2.5);
+        // An endless plane seen edge-on would be all rim: it gets a light, even tint instead.
+        var rim = pow(1.0 - max(dot(n, view), 0.0), 2.5);
+        if (obj.shine.z > 0.5) {
+            rim = 0.0;
+        }
         c = mix(c, vec3<f32>(1.0, 0.62, 0.15), 0.12 + 0.75 * rim);
     }
     return vec4<f32>(tone(c), coverage);

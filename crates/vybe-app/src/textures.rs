@@ -10,8 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use eframe::egui;
 use glam::Vec3;
 
-use vybe_core::scene::{DEFAULT_OBJECT_SCALE, ObjectId, Scene};
+use vybe_core::scene::{ObjectId, Scene};
 use vybe_materials::{Env, Tables, TextureEval};
+use vybe_render::mapping::{MappingSpace, bounds, is_world_mapping, texture_point};
 
 use crate::library::MaterialLibrary;
 use crate::task::{Status, Task};
@@ -19,53 +20,26 @@ use crate::task::{Status, Task};
 /// Texels along each side of a baked volume.
 pub const VOLUME_SIZE: u32 = 64;
 
-/// Texture-space units per unit of mapping space, before the texture's own scale, by Bryce's
-/// mapping mode. Measured by matching the pattern size of every exactly reproduced texture in
-/// the CD's material previews (a unit sphere); the medians per mode, rounded.
-pub mod mapping_scale {
-    /// Object Space and the modes vybe3d draws like it: per unit of the object's normalised
-    /// coordinates (−1..1 across its widest side).
-    pub const OBJECT: f64 = 0.33;
-    /// World Space and World Top: per unit of a default-sized object's half width, so the
-    /// pattern keeps its size in the world whatever the object's size.
-    pub const WORLD: f64 = 1.0;
-    /// Parametric, drawn in object space (a volume has no surface coordinates).
-    pub const PARAMETRIC: f64 = 0.2;
-}
+/// An infinite plane's texture is baked over a square tile this many world units wide, which
+/// the viewport repeats (mirrored, so the tiles meet without a seam) across the plane.
+pub const PLANE_TILE: f32 = 120.0;
 
-/// Bryce's mapping modes (the texture's base block) that are measured in world units.
-fn is_world_mapping(mapping: u32) -> bool {
-    matches!(mapping, 1 | 4)
-}
+/// Bryce's World Space mapping mode, which textures on infinite planes use.
+const WORLD_MAPPING: u32 = 1;
 
-/// How an object-space point turns into mapping space: `(point − origin) · units`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct MappingSpace {
-    pub origin: Vec3,
-    pub units: Vec3,
-}
-
-impl MappingSpace {
-    /// The space for Bryce `mapping` mode on an object with these object-space bounds and this
-    /// scale (object to world).
-    pub fn new(mapping: u32, (min, max): (Vec3, Vec3), object_scale: Vec3) -> Self {
-        if is_world_mapping(mapping) {
-            let s = object_scale.abs().max(Vec3::splat(1e-6));
-            return Self {
-                origin: Vec3::ZERO,
-                units: s / DEFAULT_OBJECT_SCALE * mapping_scale::WORLD as f32,
-            };
-        }
-        let k = match mapping {
-            2 | 3 => mapping_scale::PARAMETRIC,
-            _ => mapping_scale::OBJECT,
-        };
-        let half = ((max - min).max_element() * 0.5).max(1e-6);
-        Self {
-            origin: (min + max) * 0.5,
-            units: Vec3::splat(k as f32 / half),
-        }
+/// The box an object's texture is baked over, the mapping space, and whether it repeats: the
+/// object's own bounds, or one tile for an infinite plane.
+fn bake_region(o: &vybe_core::scene::Object, mapping: u32) -> ((Vec3, Vec3), MappingSpace, bool) {
+    if o.is_infinite() {
+        let half_texel = PLANE_TILE / VOLUME_SIZE as f32 * 0.5;
+        let b = (
+            Vec3::new(0.0, -half_texel, 0.0),
+            Vec3::new(PLANE_TILE, half_texel, PLANE_TILE),
+        );
+        return (b, MappingSpace::new(WORLD_MAPPING, b, Vec3::ONE), true);
     }
+    let b = bounds(&o.mesh.positions);
+    (b, MappingSpace::new(mapping, b, o.scale), false)
 }
 
 /// A baked texture: `size³` RGBA texels (x fastest, then y, then z) over a box in the object's
@@ -77,27 +51,8 @@ pub struct Volume {
     pub rgba: Vec<u8>,
     pub min: Vec3,
     pub extent: Vec3,
-}
-
-/// The object-space bounding box of some points (a unit box around the origin if empty).
-pub fn bounds(points: &[Vec3]) -> (Vec3, Vec3) {
-    let mut it = points.iter().copied().filter(|p| p.is_finite());
-    let Some(first) = it.next() else {
-        return (Vec3::splat(-1.0), Vec3::splat(1.0));
-    };
-    it.fold((first, first), |(lo, hi), p| (lo.min(p), hi.max(p)))
-}
-
-/// Where an object-space point falls in texture space: into mapping space, then scaled by the
-/// texture's base-block scale.
-pub fn texture_point(p: Vec3, space: &MappingSpace, scale: [f64; 3]) -> [f64; 3] {
-    let m = (p - space.origin) * space.units;
-    let s = scale.map(|v| if v.is_finite() && v != 0.0 { v } else { 1.0 });
-    [
-        f64::from(m.x) * s[0],
-        f64::from(m.y) * s[1],
-        f64::from(m.z) * s[2],
-    ]
+    /// Repeats beyond its box (an infinite plane's tile) instead of stopping at the edge.
+    pub tiled: bool,
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -142,6 +97,7 @@ pub fn bake(
         rgba,
         min,
         extent,
+        tiled: false,
     })
 }
 
@@ -150,8 +106,7 @@ pub fn bake(
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Key {
     mesh: u64,
-    library: String,
-    preset: String,
+    preset: vybe_core::project::PresetRef,
     texture: u32,
     size: [i32; 3],
 }
@@ -193,6 +148,11 @@ impl TextureBakes {
         }
     }
 
+    /// Bryce's noise tables (for the ray tracer too).
+    pub fn tables(&self) -> Arc<Tables> {
+        self.tables.clone()
+    }
+
     /// The volume to draw on `object`, once baked.
     pub fn volume(&self, object: ObjectId) -> Option<&Arc<Volume>> {
         self.current.get(&object)
@@ -225,14 +185,13 @@ impl TextureBakes {
                 continue;
             };
             let texture = || {
-                crate::library::find_preset(materials, &preset.library, &preset.name)
+                crate::library::find_preset(materials, preset)
                     .and_then(|(l, i)| materials[l].presets[i].texture(usage.texture))
             };
-            let world = texture().is_some_and(|t| is_world_mapping(t.mapping));
+            let world = !o.is_infinite() && texture().is_some_and(|t| is_world_mapping(t.mapping));
             let key = Key {
                 mesh: o.mesh.id,
-                library: preset.library.clone(),
-                preset: preset.name.clone(),
+                preset: preset.clone(),
                 texture: usage.texture,
                 size: if world { size_key(o.scale) } else { [0; 3] },
             };
@@ -256,10 +215,10 @@ impl TextureBakes {
             };
             let eval = TextureEval::new(&texture);
             let tables = self.tables.clone();
-            let b = bounds(&o.mesh.positions);
-            let space = MappingSpace::new(texture.mapping, b, o.scale);
+            let (b, space, tiled) = bake_region(o, texture.mapping);
+            let tile = move |v: Option<Volume>| v.map(|v| Volume { tiled, ..v });
             if wait {
-                let v = bake(&eval, &tables, b, &space, VOLUME_SIZE, || true).map(Arc::new);
+                let v = tile(bake(&eval, &tables, b, &space, VOLUME_SIZE, || true)).map(Arc::new);
                 if let Some(v) = &v {
                     self.current.insert(o.id, v.clone());
                 }
@@ -268,7 +227,7 @@ impl TextureBakes {
             }
             let task = Task::spawn(ctx, move |sink| {
                 let v = bake(&eval, &tables, b, &space, VOLUME_SIZE, || sink.alive());
-                sink.send(v);
+                sink.send(tile(v));
             });
             self.pending.insert(key, task);
         }
@@ -280,6 +239,25 @@ impl TextureBakes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn planes_bake_one_repeating_tile_in_world_space() {
+        use vybe_core::mesh::Primitive;
+        use vybe_core::plane::PlaneKind;
+        use vybe_core::scene::Object;
+        let plane = Object::plane(PlaneKind::Cloud);
+        let ((lo, hi), space, tiled) = bake_region(&plane, 0);
+        assert!(tiled);
+        assert_eq!((hi.x - lo.x, hi.z - lo.z), (PLANE_TILE, PLANE_TILE));
+        assert!(hi.y - lo.y < PLANE_TILE / 10.0, "thin: the plane is flat");
+        assert_eq!(space, MappingSpace::new(WORLD_MAPPING, (lo, hi), Vec3::ONE));
+        // Other objects bake over their own bounds, in their texture's own mapping.
+        let ball = Object::new("Ball", Primitive::Sphere.mesh(), 10.0);
+        let ((lo, hi), space, tiled) = bake_region(&ball, 0);
+        assert!(!tiled);
+        assert!((hi - lo - Vec3::splat(2.0)).length() < 1e-4, "{lo} {hi}");
+        assert_eq!(space, MappingSpace::new(0, (lo, hi), ball.scale));
+    }
     use vybe_formats::texture::{ColorMap, Component, Noise, OUT_ALPHA, OUT_COLOR, Texture};
 
     fn texture() -> Texture {
@@ -474,55 +452,6 @@ mod tests {
         bakes.update(&ctx, &scene, &libs, true);
         assert!(bakes.volume(id).is_some(), "finished before returning");
         assert!(bakes.pending.is_empty());
-    }
-
-    #[test]
-    fn bounds_cover_the_points() {
-        let (lo, hi) = bounds(&[Vec3::new(1.0, -2.0, 3.0), Vec3::new(-1.0, 4.0, 0.0)]);
-        assert_eq!(
-            (lo, hi),
-            (Vec3::new(-1.0, -2.0, 0.0), Vec3::new(1.0, 4.0, 3.0))
-        );
-        assert_eq!(bounds(&[]), (Vec3::splat(-1.0), Vec3::splat(1.0)));
-        assert_eq!(
-            bounds(&[Vec3::NAN, Vec3::ONE]),
-            (Vec3::ONE, Vec3::ONE),
-            "non-finite points are skipped"
-        );
-    }
-
-    #[test]
-    fn object_space_is_normalised_by_the_widest_side() {
-        let b = (Vec3::new(-10.0, 0.0, -1.0), Vec3::new(10.0, 2.0, 1.0));
-        let space = MappingSpace::new(0, b, Vec3::splat(3.0));
-        let p = texture_point(Vec3::new(10.0, 1.0, 0.0), &space, [2.0, 1.0, 0.0]);
-        assert!((p[0] - 2.0 * mapping_scale::OBJECT).abs() < 1e-6);
-        assert_eq!(&p[1..], &[0.0, 0.0], "centred; a zero scale counts as 1");
-        // The same shape at another size (or object scale) gets the same pattern.
-        let small = MappingSpace::new(0, (b.0 / 10.0, b.1 / 10.0), Vec3::ONE);
-        let q = texture_point(Vec3::new(1.0, 0.1, 0.0), &small, [2.0, 1.0, 0.0]);
-        assert!((q[0] - p[0]).abs() < 1e-6);
-        // Parametric is drawn the same way at its own scale; unknown modes like Object Space.
-        let par = MappingSpace::new(2, b, Vec3::ONE);
-        assert!((par.units.x * 10.0 - mapping_scale::PARAMETRIC as f32).abs() < 1e-6);
-        assert_eq!(MappingSpace::new(99, b, Vec3::ONE), space);
-    }
-
-    #[test]
-    fn world_space_follows_the_objects_size() {
-        let b = (Vec3::splat(-1.0), Vec3::splat(1.0));
-        let default = MappingSpace::new(1, b, Vec3::splat(DEFAULT_OBJECT_SCALE));
-        let p = texture_point(Vec3::X, &default, [1.0; 3]);
-        assert!((p[0] - mapping_scale::WORLD).abs() < 1e-6, "{p:?}");
-        // Twice the size: twice as many repeats across it. Stretching stretches the space too.
-        let big = MappingSpace::new(4, b, Vec3::new(20.0, 10.0, 10.0));
-        let q = texture_point(Vec3::new(1.0, 1.0, 0.0), &big, [1.0; 3]);
-        assert!((q[0] - 2.0 * p[0]).abs() < 1e-6 && (q[1] - p[0]).abs() < 1e-6);
-        assert_eq!(
-            big.origin,
-            Vec3::ZERO,
-            "the object's own origin, not its box centre"
-        );
     }
 
     #[test]

@@ -55,10 +55,15 @@ pub fn scan(cd_root: &Path) -> Vec<Asset> {
             if kind == AssetKind::Terrain && !group.to_lowercase().contains("terrain") {
                 continue;
             }
-            let name = p
+            // Readable where we can; a placeholder keeps its file name, for layers to use.
+            let stem = p
                 .file_stem()
                 .map(|s| s.to_string_lossy().trim().to_owned())
                 .unwrap_or_default();
+            let name = match crate::names::tidy_file_name(&stem) {
+                t if t.is_empty() => stem,
+                t => t,
+            };
             out.push(Asset {
                 name,
                 group,
@@ -669,6 +674,13 @@ mod tests {
             return eprintln!("skipped: no extracted CD");
         }
         let assets = scan(&root);
+        // File names are shown tidied: "wheelbarl" as "Wheelbarl", "river 3 " as "River 3".
+        assert!(assets.iter().any(|a| a.name == "Wheelbarl"));
+        assert!(
+            assets
+                .iter()
+                .all(|a| a.name == a.name.trim() && !a.name.is_empty())
+        );
         let models = assets.iter().filter(|a| a.kind == AssetKind::Model).count();
         let terrains = assets
             .iter()

@@ -1,0 +1,455 @@
+//! Tracing a ray: what it hits, Bryce's lighting there, then its reflection and the light
+//! coming through (`docs/formats/shading.md`).
+
+use glam::Vec3;
+use vybe_formats::material::{Material, TextureRef};
+use vybe_materials::Sample;
+
+use crate::bvh::Hit;
+use crate::scene::{RenderObject, RenderScene};
+use crate::surface::{FLAG_ADDITIVE, Surface, Textures};
+
+/// What to compute, like Bryce's render options.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Settings {
+    pub shadows: bool,
+    pub reflections: bool,
+    pub transparency: bool,
+    pub refraction: bool,
+    pub textures: bool,
+    /// Reflection and transmission bounces after the first hit, at most.
+    pub max_depth: u32,
+    /// Samples per pixel along each side (n × n per pixel).
+    pub samples: u32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            shadows: true,
+            reflections: true,
+            transparency: true,
+            refraction: true,
+            textures: true,
+            max_depth: 8,
+            samples: 2,
+        }
+    }
+}
+
+/// A child ray is traced only while its weight averages more than this.
+const MIN_WEIGHT: f32 = 0.001;
+/// Surfaces a shadow ray passes through, at most.
+const MAX_SHADOW_LAYERS: u32 = 16;
+/// How far a new ray starts off the surface, per unit of distance from the origin (and at
+/// least this much).
+const OFFSET: f32 = 1e-4;
+
+/// Where a ray stopped and what's there.
+struct SurfaceHit<'a> {
+    t: f32,
+    point: Vec3,
+    /// The surface's own normal (the triangle's, or the ground's), unflipped.
+    geometric: Vec3,
+    /// The interpolated normal, unflipped.
+    shading: Vec3,
+    material: &'a Material,
+    object: Option<&'a RenderObject>,
+}
+
+fn offset(p: Vec3) -> f32 {
+    OFFSET * p.abs().max_element().max(1.0)
+}
+
+/// Where the ray meets the level plane at `height`, if nearer than `limit`.
+///
+/// A `solid` plane is ground things rest on: a ray leaving an object where it touches the
+/// ground can start a hair below it, and still meets it if heading down. Other planes (water,
+/// clouds) are passed through, so a ray that has just crossed one doesn't meet it again.
+fn plane_hit(origin: Vec3, dir: Vec3, height: f32, limit: f32, solid: bool) -> Option<f32> {
+    if dir.y.abs() <= 1e-9 {
+        return None;
+    }
+    let mut y = origin.y - height;
+    if solid && y < 0.0 && y > -2.0 * offset(origin) {
+        y = 0.0;
+    }
+    let t = -y / dir.y;
+    let on = solid && y == 0.0 && dir.y < 0.0;
+    ((t > 0.0 || on) && t < limit).then_some(t)
+}
+
+impl RenderScene {
+    /// The nearest surface along the ray.
+    fn hit(&self, origin: Vec3, dir: Vec3) -> Option<SurfaceHit<'_>> {
+        let mut limit = f32::MAX;
+        let mut best: Option<SurfaceHit> = None;
+        if let Some(Hit { t, triangle, u, v }) = self.bvh.intersect(origin, dir, limit) {
+            let src = self.sources[triangle as usize];
+            let obj = &self.objects[src.object as usize];
+            let [a, b, c] = src.vertices.map(|i| i as usize);
+            let m = &obj.mesh;
+            let normal = |i: usize| m.normals.get(i).copied().unwrap_or(Vec3::Y);
+            let local = normal(a) * (1.0 - u - v) + normal(b) * u + normal(c) * v;
+            let point = origin + dir * t;
+            let world = |p: Vec3| (obj.normal_matrix * p).normalize_or(Vec3::Y);
+            let pos = |i: usize| m.positions.get(i).copied().unwrap_or(Vec3::ZERO);
+            let geometric = world((pos(b) - pos(a)).cross(pos(c) - pos(a)));
+            best = Some(SurfaceHit {
+                t,
+                point,
+                geometric,
+                shading: world(local),
+                material: &obj.material,
+                object: Some(obj),
+            });
+            limit = t;
+        }
+        if let Some(ground) = &self.ground
+            && let Some(t) = plane_hit(origin, dir, 0.0, limit, true)
+        {
+            best = Some(SurfaceHit {
+                t,
+                point: origin + dir * t,
+                geometric: Vec3::Y,
+                shading: Vec3::Y,
+                material: ground,
+                object: None,
+            });
+            limit = t;
+        }
+        for &(height, index, solid) in &self.planes {
+            if let Some(t) = plane_hit(origin, dir, height, limit, solid) {
+                let obj = &self.objects[index as usize];
+                best = Some(SurfaceHit {
+                    t,
+                    point: origin + dir * t,
+                    geometric: Vec3::Y,
+                    shading: Vec3::Y,
+                    material: &obj.material,
+                    object: Some(obj),
+                });
+                limit = t;
+            }
+        }
+        best
+    }
+
+    /// The surface record at a hit, and its (unflipped) shading normal after bump.
+    fn surface(&self, h: &SurfaceHit, settings: &Settings) -> (Surface, Vec3) {
+        let Some(obj) = h.object.filter(|_| settings.textures) else {
+            return (Surface::from_material(h.material), h.shading);
+        };
+        let samples = self.sample_textures(obj, h.point, h.shading);
+        if samples.is_empty() {
+            return (Surface::from_material(h.material), h.shading);
+        }
+        let lookup = |r: TextureRef| -> Option<Sample> {
+            samples.iter().find(|(t, _)| *t == r).map(|(_, s)| *s)
+        };
+        let local = obj.to_object.transform_point3(h.point);
+        let span = (obj.local_max.y - obj.local_min.y).max(1e-6);
+        let (s, bump) = Surface::textured(
+            h.material,
+            &Textures {
+                sample: &lookup,
+                height: ((local.y - obj.local_min.y) / span).clamp(0.0, 1.0),
+            },
+        );
+        let n = if bump == Vec3::ZERO {
+            h.shading
+        } else {
+            (h.shading - (obj.normal_matrix * bump)).normalize_or(h.shading)
+        };
+        (s, n)
+    }
+
+    /// The light from `dir` reaching `origin`: what it hits, lit, plus what that reflects and
+    /// lets through. `weight` is how much this ray still counts in the pixel; `medium` the
+    /// refraction index the ray travels in.
+    pub fn trace(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        settings: &Settings,
+        depth: u32,
+        weight: Vec3,
+        medium: f32,
+    ) -> Vec3 {
+        let Some(h) = self.hit(origin, dir) else {
+            return self.background.color(dir);
+        };
+        let (s, normal) = self.surface(&h, settings);
+        let view = -dir;
+        // Face the viewer, as Bryce does before lighting.
+        let n = if normal.dot(view) < 0.0 {
+            -normal
+        } else {
+            normal
+        };
+        let outward = if h.geometric.dot(view) < 0.0 {
+            -h.geometric
+        } else {
+            h.geometric
+        };
+        let eps = offset(h.point);
+        // An additive surface starts from what's straight behind it (@0x5e3f40).
+        let mut c = if h.material.flags & FLAG_ADDITIVE != 0 && depth < settings.max_depth {
+            self.trace(
+                h.point - outward * eps,
+                dir,
+                settings,
+                depth + 1,
+                weight,
+                medium,
+            )
+        } else {
+            Vec3::ZERO
+        };
+        c += self.light(&s, h.point + outward * eps, n, view, settings);
+        let u = n.dot(view).abs();
+        if depth < settings.max_depth {
+            if settings.reflections {
+                let (tint, amount) = s.reflection_at(u);
+                let w = tint * amount;
+                if (w * weight).element_sum() / 3.0 > MIN_WEIGHT {
+                    let r = dir - 2.0 * n.dot(dir) * n;
+                    let from = h.point + outward * eps;
+                    c += w * self.trace(from, r, settings, depth + 1, w * weight, medium);
+                }
+            }
+            if settings.transparency {
+                let (tint, amount) = s.transmission_at(u);
+                let w = tint * amount;
+                if (w * weight).element_sum() / 3.0 > MIN_WEIGHT {
+                    let entering = h.geometric.dot(dir) < 0.0;
+                    let index = if s.refraction > 0.0 {
+                        s.refraction
+                    } else {
+                        1.0
+                    };
+                    let next = if entering { index } else { 1.0 };
+                    let ratio = medium / next;
+                    let through = if settings.refraction && ratio != 1.0 {
+                        refract(dir, n, ratio)
+                    } else {
+                        dir
+                    };
+                    // Total internal reflection sends the ray back to this side.
+                    let side = if through.dot(outward) > 0.0 {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    let from = h.point + outward * (eps * side);
+                    let medium = if side < 0.0 { next } else { medium };
+                    c += w * self.trace(from, through, settings, depth + 1, w * weight, medium);
+                }
+            }
+        }
+        self.background.atmosphere(c, h.t, h.point.y)
+    }
+
+    /// Bryce's lighting at a point (@0x5e2680): the sun, then ambient and sky light. `n` faces
+    /// the viewer, `v` points to it; `p` is already lifted off the surface.
+    fn light(&self, s: &Surface, p: Vec3, n: Vec3, v: Vec3, settings: &Settings) -> Vec3 {
+        let l = &self.lighting;
+        let mut c = Vec3::ZERO;
+        if s.diffusion > 0.0 || s.specularity > 0.0 {
+            let dir = l.sun_dir;
+            let mut cos = n.dot(dir);
+            let mut intensity = l.sun_intensity;
+            let mut color = l.sun_color;
+            let back = cos < 0.0;
+            let lit = if back {
+                // From behind, light only counts through a transparent surface.
+                cos = -cos;
+                intensity *= s.transparency;
+                s.transparency > 0.0
+            } else {
+                true
+            };
+            if lit && settings.shadows && l.shadow_intensity > 0.0 {
+                let (shade, amount) = self.shadow(p, dir, settings);
+                let keep = 1.0 - l.shadow_intensity;
+                intensity *= amount + keep * (1.0 - amount);
+                color *= shade + keep * (Vec3::ONE - shade);
+            }
+            if lit && intensity.abs() >= 1e-4 && color.abs().max_element() > 1e-4 {
+                let diffuse = if s.diffusion > 0.0 {
+                    s.diffuse * (cos * s.diffusion)
+                } else {
+                    Vec3::ZERO
+                };
+                let mut specular = Vec3::ZERO;
+                if s.specularity > 0.0 {
+                    let r = if back { -dir } else { 2.0 * cos * n - dir };
+                    let rv = r.dot(v);
+                    if rv > 0.0 {
+                        let shine =
+                            Vec3::from_array(s.halo.to_array().map(|h| rv.powf(255.0 * (1.0 - h))));
+                        let metal = Vec3::ONE - (Vec3::ONE - s.diffuse) * s.metallicity;
+                        specular = s.specular * metal * s.specularity * shine * color;
+                    }
+                }
+                c += (diffuse + specular) * color * intensity;
+            }
+        }
+        c += l.ambient * s.ambient * s.ambience;
+        if let Some(sky) = l.sky_light
+            && n.y > 0.0
+        {
+            c += sky * (0.5 * n.y * (s.diffusion + s.ambience)) * s.diffuse;
+        }
+        c
+    }
+
+    /// What reaches `p` from the sun along `dir`: its colour and amount after passing through
+    /// whatever is in the way (zero behind anything opaque).
+    fn shadow(&self, p: Vec3, dir: Vec3, settings: &Settings) -> (Vec3, f32) {
+        let mut origin = p;
+        let mut color = Vec3::ONE;
+        let mut amount = 1.0;
+        for _ in 0..MAX_SHADOW_LAYERS {
+            let Some(h) = self.hit(origin, dir) else {
+                return (color, amount);
+            };
+            let (s, n) = self.surface(&h, settings);
+            if !settings.transparency || s.transparency <= 0.0 {
+                return (Vec3::ZERO, 0.0);
+            }
+            amount *= s.shadow_transparency(n.dot(dir).abs());
+            color *= s.transparent;
+            if amount <= 0.0 {
+                return (Vec3::ZERO, 0.0);
+            }
+            origin = h.point + dir * offset(h.point);
+        }
+        (color, amount)
+    }
+}
+
+/// `d` bent through a surface with normal `n` (facing back along `d`) at index ratio
+/// `ratio` = n₁/n₂; the mirror direction when the light can't get out (total internal
+/// reflection).
+fn refract(d: Vec3, n: Vec3, ratio: f32) -> Vec3 {
+    let cos_i = -n.dot(d);
+    let k = 1.0 - ratio * ratio * (1.0 - cos_i * cos_i);
+    if k < 0.0 {
+        return d + 2.0 * cos_i * n;
+    }
+    (d * ratio + n * (ratio * cos_i - k.sqrt())).normalize()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn a_ray_starting_just_under_the_ground_still_meets_it() {
+        use std::sync::Arc;
+        let scene = RenderScene::new(
+            &vybe_core::scene::Scene::default(),
+            &|_, _| None,
+            Arc::new(vybe_materials::Tables::fallback()),
+        );
+        let h = scene.hit(Vec3::new(5.0, -1e-5, 0.0), -Vec3::Y).unwrap();
+        assert_eq!(h.t, 0.0);
+        // Well below it, looking down, there's nothing.
+        assert!(scene.hit(Vec3::new(5.0, -1.0, 0.0), -Vec3::Y).is_none());
+        // From above, the usual distance.
+        assert_eq!(
+            scene.hit(Vec3::new(0.0, 2.0, 0.0), -Vec3::Y).unwrap().t,
+            2.0
+        );
+    }
+
+    #[test]
+    fn planes_are_met_exactly_and_water_is_passed_through() {
+        let at = |y: f32| Vec3::new(3.0, y, -7.0);
+        assert_eq!(
+            plane_hit(at(10.0), -Vec3::Y, 4.0, f32::MAX, false),
+            Some(6.0)
+        );
+        assert_eq!(plane_hit(at(0.0), Vec3::Y, 4.0, f32::MAX, false), Some(4.0));
+        // Beyond the nearest hit so far, parallel, or heading away: no.
+        assert_eq!(plane_hit(at(10.0), -Vec3::Y, 4.0, 5.0, false), None);
+        assert_eq!(plane_hit(at(10.0), Vec3::X, 4.0, f32::MAX, false), None);
+        assert_eq!(plane_hit(at(10.0), Vec3::Y, 4.0, f32::MAX, false), None);
+        // A ray that has just gone down through water doesn't meet it again...
+        let under = at(4.0 - 1e-4);
+        assert_eq!(plane_hit(under, -Vec3::Y, 4.0, f32::MAX, false), None);
+        // ...but one leaving an object that rests on a ground plane does, heading down.
+        assert_eq!(plane_hit(under, -Vec3::Y, 4.0, f32::MAX, true), Some(0.0));
+        assert_eq!(plane_hit(under, Vec3::Y, 4.0, f32::MAX, true), None);
+    }
+
+    fn with(objects: Vec<vybe_core::scene::Object>) -> RenderScene {
+        let mut s = vybe_core::scene::Scene::default();
+        for o in objects {
+            s.add(o);
+        }
+        RenderScene::new(
+            &s,
+            &|_, _| None,
+            Arc::new(vybe_materials::Tables::fallback()),
+        )
+    }
+
+    #[test]
+    fn a_ground_plane_replaces_the_default_ground() {
+        use vybe_core::plane::PlaneKind;
+        use vybe_core::scene::Object;
+        let mut g = Object::plane(PlaneKind::Ground);
+        g.position.y = 5.0;
+        let rs = with(vec![g.clone()]);
+        assert!(rs.ground.is_none());
+        let h = rs.hit(Vec3::new(1.0, 10.0, 2.0), -Vec3::Y).unwrap();
+        assert!((h.t - 5.0).abs() < 1e-5, "{}", h.t);
+        assert!(h.object.is_some(), "the plane, with its material");
+        // Below it there's nothing more: the default ground is gone.
+        assert!(rs.hit(Vec3::new(1.0, 4.0, 2.0), -Vec3::Y).is_none());
+        // Hidden, it neither hides the default ground nor gets hit.
+        g.visible = false;
+        let rs = with(vec![g]);
+        assert!(rs.ground.is_some() && rs.planes.is_empty());
+        // Water doesn't replace the ground: both are there.
+        let rs = with(vec![Object::plane(PlaneKind::Water)]);
+        assert!(rs.ground.is_some() && rs.planes.len() == 1);
+    }
+
+    #[test]
+    fn a_cloud_plane_lets_some_sun_through() {
+        use vybe_core::plane::PlaneKind;
+        use vybe_core::scene::Object;
+        let s = Settings::default();
+        let open = with(vec![]);
+        let sun = open.lighting.sun_dir;
+        let p = Vec3::new(0.0, 1e-3, 0.0);
+        assert_eq!(open.shadow(p, sun, &s).1, 1.0);
+        let cloudy = with(vec![Object::plane(PlaneKind::Cloud)]);
+        let (_, through) = cloudy.shadow(p, sun, &s);
+        assert!(through > 0.0 && through < 1.0, "{through}");
+        // An opaque plane overhead blocks it all.
+        let mut lid = Object::plane(PlaneKind::Cloud);
+        lid.material.material.transparency.value = 0.0;
+        assert_eq!(with(vec![lid]).shadow(p, sun, &s).1, 0.0);
+    }
+
+    #[test]
+    fn refraction_follows_snell() {
+        let n = Vec3::Y;
+        let d = Vec3::new(1.0, -1.0, 0.0).normalize();
+        // Same index: straight on.
+        assert!((refract(d, n, 1.0) - d).length() < 1e-6);
+        // Into glass the ray bends towards the normal: sin θt = sin θi / 1.5.
+        let t = refract(d, n, 1.0 / 1.5);
+        let sin_t = t.x;
+        assert!((sin_t - (0.5f32.sqrt() / 1.5)).abs() < 1e-5, "{t}");
+        // Out of glass at a steep angle: reflected.
+        let g = Vec3::new(0.9, -0.1, 0.0).normalize();
+        let r = refract(g, n, 1.5);
+        assert!(r.y > 0.0, "{r}");
+    }
+}

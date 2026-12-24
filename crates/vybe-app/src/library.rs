@@ -4,6 +4,8 @@
 use std::path::{Path, PathBuf};
 
 use vybe_ccmf::CcmfFile;
+use vybe_core::plane::PlaneKind;
+use vybe_core::project::PresetRef;
 use vybe_formats::material::MaterialPreset;
 use vybe_formats::preview::Preview;
 use vybe_formats::sky::SkyPreset;
@@ -11,6 +13,8 @@ use vybe_formats::sky::SkyPreset;
 /// A preset of any kind: what the Library panel needs to list and find one.
 pub trait Preset {
     fn name(&self) -> &str;
+    /// Resource id in its library file: unique there, unlike the name.
+    fn id(&self) -> u32;
     /// Bryce's own render of the preset.
     fn preview(&self) -> Option<&Preview>;
 }
@@ -18,6 +22,9 @@ pub trait Preset {
 impl Preset for SkyPreset {
     fn name(&self) -> &str {
         &self.name
+    }
+    fn id(&self) -> u32 {
+        self.id
     }
     fn preview(&self) -> Option<&Preview> {
         self.preview.as_ref()
@@ -27,6 +34,9 @@ impl Preset for SkyPreset {
 impl Preset for MaterialPreset {
     fn name(&self) -> &str {
         &self.name
+    }
+    fn id(&self) -> u32 {
+        self.id
     }
     fn preview(&self) -> Option<&Preview> {
         self.preview.as_ref()
@@ -58,15 +68,93 @@ pub fn find_by_name<P: Preset>(
     })
 }
 
-/// Where the preset `name` of library `library` is, by name, so it survives reloads.
+/// Where the preset `r` names is: by library name, then resource id, so it survives reloads
+/// and tells apart presets that share a name. A reference without an id (an older project),
+/// or whose id is gone, takes the first preset with its name.
 pub fn find_preset<P: Preset>(
     libraries: &[PresetLibrary<P>],
-    library: &str,
-    name: &str,
+    r: &PresetRef,
 ) -> Option<(usize, usize)> {
-    let l = libraries.iter().position(|l| l.name == library)?;
-    let i = libraries[l].presets.iter().position(|p| p.name() == name)?;
+    let l = libraries.iter().position(|l| l.name == r.library)?;
+    let presets = &libraries[l].presets;
+    let i =
+        r.id.and_then(|id| {
+            presets
+                .iter()
+                .position(|p| p.id() == id && p.name() == r.name)
+        })
+        .or_else(|| presets.iter().position(|p| p.name() == r.name))?;
     Some((l, i))
+}
+
+/// The words in a material library's name that say it was made for a kind of plane (Bryce's
+/// "Clouds&Fogs", "Waters&Liquids"). The ground has none: any material suits it.
+fn plane_library_words(kind: PlaneKind) -> &'static [&'static str] {
+    match kind {
+        PlaneKind::Cloud => &["cloud", "fog"],
+        PlaneKind::Water => &["water"],
+        PlaneKind::Ground => &[],
+    }
+}
+
+/// Whether a material library was made for a kind of plane, judging by its name.
+pub fn made_for_plane(library: &str, kind: PlaneKind) -> bool {
+    let name = library.to_lowercase();
+    plane_library_words(kind).iter().any(|w| name.contains(w))
+}
+
+/// The material a new plane of `kind` starts with: the first preset of the first library made
+/// for it, if any.
+pub fn plane_preset(libraries: &[MaterialLibrary], kind: PlaneKind) -> Option<(usize, usize)> {
+    libraries
+        .iter()
+        .position(|l| made_for_plane(&l.name, kind) && !l.presets.is_empty())
+        .map(|l| (l, 0))
+}
+
+/// Material flag bits that select a volume mode (`docs/formats/material.md`, word 1).
+const VOLUME_MODE_BITS: u32 = 0x700;
+
+/// A volume material: it fills its object (cloud, smoke) instead of colouring its surface.
+pub fn is_volume(m: &vybe_formats::material::Material) -> bool {
+    m.flags & VOLUME_MODE_BITS != 0
+}
+
+const CLOUD_NOTE: &str = "Made for cloud planes: add one from Shapes → Infinite planes.";
+const WATER_NOTE: &str = "Made for water planes: add one from Shapes → Infinite planes.";
+const VOLUME_NOTE: &str = "Volume materials fill an object with cloud or smoke, best a flat \
+     box. vybe3d doesn't draw volumes yet, so they look plain for now.";
+
+/// A note shown with a material library about where its materials belong, if it has one.
+pub fn material_library_note(lib: &MaterialLibrary) -> Option<&'static str> {
+    if made_for_plane(&lib.name, PlaneKind::Cloud) {
+        Some(CLOUD_NOTE)
+    } else if made_for_plane(&lib.name, PlaneKind::Water) {
+        Some(WATER_NOTE)
+    } else if !lib.presets.is_empty() && lib.presets.iter().all(|p| is_volume(&p.material)) {
+        Some(VOLUME_NOTE)
+    } else {
+        None
+    }
+}
+
+/// A tip for the status line when a material goes on an object it wasn't made for: a cloud or
+/// water material on anything but its plane, a volume material on a plane.
+pub fn material_tip(
+    library: &str,
+    preset: &MaterialPreset,
+    target: Option<PlaneKind>,
+) -> Option<&'static str> {
+    if is_volume(&preset.material) {
+        return Some(VOLUME_NOTE);
+    }
+    [PlaneKind::Cloud, PlaneKind::Water]
+        .into_iter()
+        .find(|&k| made_for_plane(library, k) && target != Some(k))
+        .map(|k| match k {
+            PlaneKind::Cloud => CLOUD_NOTE,
+            _ => WATER_NOTE,
+        })
 }
 
 /// Where the imported program files keep the Bryce executable (the texture noise tables).
@@ -218,6 +306,95 @@ fn unique_names(names: Vec<String>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn materials(name: &str, flags: &[u32]) -> MaterialLibrary {
+        PresetLibrary {
+            name: name.into(),
+            presets: flags
+                .iter()
+                .enumerate()
+                .map(|(i, &f)| MaterialPreset {
+                    id: i as u32,
+                    name: format!("M{i}"),
+                    material: vybe_formats::material::Material {
+                        flags: f,
+                        ..Default::default()
+                    },
+                    preview: None,
+                    textures: Vec::new(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn libraries_made_for_planes_are_recognised_by_name() {
+        assert!(made_for_plane("Clouds&Fogs", PlaneKind::Cloud));
+        assert!(made_for_plane("Fog Banks", PlaneKind::Cloud));
+        assert!(made_for_plane("Waters&Liquids", PlaneKind::Water));
+        assert!(!made_for_plane("Metals", PlaneKind::Cloud));
+        assert!(
+            !made_for_plane("Planes & Terrains", PlaneKind::Ground),
+            "any material suits it"
+        );
+        let libs = [
+            materials("Metals", &[0]),
+            materials("Waters&Liquids", &[0, 0]),
+            materials("Clouds&Fogs", &[]),
+            materials("Clouds 2", &[0]),
+        ];
+        assert_eq!(plane_preset(&libs, PlaneKind::Water), Some((1, 0)));
+        assert_eq!(
+            plane_preset(&libs, PlaneKind::Cloud),
+            Some((3, 0)),
+            "skips an empty one"
+        );
+        assert_eq!(plane_preset(&libs, PlaneKind::Ground), None);
+        assert_eq!(plane_preset(&[], PlaneKind::Cloud), None);
+    }
+
+    #[test]
+    fn materials_say_where_they_belong() {
+        assert_eq!(
+            material_library_note(&materials("Clouds&Fogs", &[0])),
+            Some(CLOUD_NOTE)
+        );
+        assert_eq!(
+            material_library_note(&materials("Waters&Liquids", &[0])),
+            Some(WATER_NOTE)
+        );
+        assert_eq!(
+            material_library_note(&materials("Volume", &[0x100, 0x200])),
+            Some(VOLUME_NOTE)
+        );
+        assert_eq!(
+            material_library_note(&materials("Mixed", &[0x100, 0])),
+            None
+        );
+        assert_eq!(material_library_note(&materials("Metals", &[0x48])), None);
+        assert_eq!(material_library_note(&materials("Empty", &[])), None);
+
+        let cloud = &materials("Clouds&Fogs", &[0x48]).presets[0];
+        assert_eq!(material_tip("Clouds&Fogs", cloud, None), Some(CLOUD_NOTE));
+        assert_eq!(
+            material_tip("Clouds&Fogs", cloud, Some(PlaneKind::Water)),
+            Some(CLOUD_NOTE)
+        );
+        assert_eq!(
+            material_tip("Clouds&Fogs", cloud, Some(PlaneKind::Cloud)),
+            None
+        );
+        assert_eq!(
+            material_tip("Waters&Liquids", cloud, Some(PlaneKind::Water)),
+            None
+        );
+        let volume = &materials("Volume", &[0x140]).presets[0];
+        assert_eq!(material_tip("Volume", volume, None), Some(VOLUME_NOTE));
+        assert_eq!(
+            material_tip("Metals", &materials("Metals", &[0]).presets[0], None),
+            None
+        );
+    }
     use vybe_formats::sky::Sky;
 
     fn sky(name: &str) -> SkyPreset {
@@ -233,7 +410,22 @@ mod tests {
     fn lib(name: &str, presets: &[&str]) -> SkyLibrary {
         PresetLibrary {
             name: name.into(),
-            presets: presets.iter().map(|p| sky(p)).collect(),
+            presets: presets
+                .iter()
+                .enumerate()
+                .map(|(i, p)| SkyPreset {
+                    id: 100 + i as u32,
+                    ..sky(p)
+                })
+                .collect(),
+        }
+    }
+
+    fn by(library: &str, name: &str, id: Option<u32>) -> PresetRef {
+        PresetRef {
+            library: library.into(),
+            name: name.into(),
+            id,
         }
     }
 
@@ -245,11 +437,33 @@ mod tests {
             lib("Sky 1", &["Dawn", "Dusk"]),
             lib("Sky 2", &["Dusk", "Night"]),
         ];
-        assert_eq!(find_preset(&libs, "Sky 2", "Dusk"), Some((1, 0)));
-        assert_eq!(find_preset(&libs, "Sky 1", "Dusk"), Some((0, 1)));
-        assert_eq!(find_preset(&libs, "Sky 1", "Night"), None);
-        assert_eq!(find_preset(&libs, "Sky 9", "Dawn"), None);
-        assert_eq!(find_preset::<SkyPreset>(&[], "Sky 1", "Dawn"), None);
+        let find = |l: &str, n: &str| find_preset(&libs, &by(l, n, None));
+        assert_eq!(find("Sky 2", "Dusk"), Some((1, 0)));
+        assert_eq!(find("Sky 1", "Dusk"), Some((0, 1)));
+        assert_eq!(find("Sky 1", "Night"), None);
+        assert_eq!(find("Sky 9", "Dawn"), None);
+        assert_eq!(
+            find_preset::<SkyPreset>(&[], &by("Sky 1", "Dawn", None)),
+            None
+        );
+    }
+
+    /// Many CD libraries give every preset the same name: the resource id picks the right one.
+    #[test]
+    fn presets_sharing_a_name_are_found_by_id() {
+        let libs = [lib("Sky 10", &["Untitled", "Untitled", "Untitled"])];
+        let find = |id| find_preset(&libs, &by("Sky 10", "Untitled", id));
+        assert_eq!(find(Some(100)), Some((0, 0)));
+        assert_eq!(find(Some(102)), Some((0, 2)));
+        // Older projects have no id: the first of that name, as before.
+        assert_eq!(find(None), Some((0, 0)));
+        // An id that's gone, or now belongs to a preset of another name, falls back to the name.
+        assert_eq!(find(Some(7)), Some((0, 0)));
+        let libs = [lib("Sky 1", &["Dawn", "Dusk"])];
+        assert_eq!(
+            find_preset(&libs, &by("Sky 1", "Dusk", Some(100))),
+            Some((0, 1))
+        );
     }
 
     #[test]

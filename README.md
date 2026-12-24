@@ -23,29 +23,41 @@ What works today:
   clouds and the sun
 - **Materials:** all of the CD's material presets in the Library, with Bryce's own previews;
   click one to put it on the selected object, then adjust its colour, shine, reflection and
-  transparency in Properties
+  transparency in Properties. Libraries made for cloud or water planes, or for volumes, say
+  so, and the status line notes when a material is on something it wasn't made for
 - **Textures:** the procedural textures in Bryce's materials are drawn in the viewport (colour,
-  ambient glow and see-through patterns like clouds). Most of the CD's textures match Bryce's
+  ambient glow, highlight colour, bumps and see-through patterns like clouds). Most of the CD's textures match Bryce's
   own previews closely, and a few of the rarer colour modes and noise types are still
-  approximations. The viewport softens very fine detail, and picture textures and bump maps
-  aren't drawn yet
+  approximations. The viewport softens very fine detail, and picture textures aren't drawn
+  yet
 - **Shapes and models:** built-in primitives, the CD's models and terrain maps, and your own
   OBJ, DXF and greyscale TIFF files
+- **Infinite planes:** ground, water and cloud planes that run to the horizon, from Shapes →
+  Infinite planes. A cloud plane starts with a Clouds & Fogs material and casts soft cloud
+  shadows in ray-traced renders; a ground plane takes over from the default ground. Set their
+  height in Properties (they aren't picked or dragged in the viewport, so clicking the ground
+  still deselects and dragging it still orbits)
 - **Terrains:** height maps become smooth surfaces, rebuilt at twice the picture's
   resolution so coarse maps don't come out jagged
 - **Layers:** show/hide, lock, reorder, rename, duplicate and delete
 - **Undo and redo:** for layers, material and sky edits; a drag or a typed name is one step
 - **Projects:** save and open `.vybe` files, with Open Recent, Save As and Revert
 - **Viewport:** a real-time preview with shadows (not Bryce's renderer)
-- **Image export:** save the view as a PNG at up to 8K, from File → Export Image… or the
-  command line (preview quality until the final renderer arrives)
+- **Ray-traced rendering:** Render → Render (Ctrl+R) ray traces the view on the CPU using
+  Bryce's shading: highlights, reflections, glass that bends light, see-through shadows and
+  textured channels. Esc goes back to the live view. Tested against Bryce's own material previews
+  and close to most of them. Sky lighting and haze are simpler than Bryce's, and soft
+  shadows, blurred reflections, picture textures and other lights aren't done yet
+- **Image export:** save the view as a PNG at up to 8K, ray traced or preview quality, from
+  File → Export Image… or the command line
 
 Still to come, roughly in this order:
 
-- Picture textures, bump maps, the Material Lab and the texture editor
+- Picture textures, the Material Lab and the texture editor
+- Volume materials (cloud and smoke filling an object)
 - Terrain editing
 - Opening Bryce `.br3` scenes
-- A final-quality ray-traced renderer
+- The rest of the renderer: Bryce's sky and haze, lights, soft shadows, anti-aliasing options
 - Animation and video export
 - macOS and Windows builds
 
@@ -182,6 +194,7 @@ The window has four parts:
 | Save | Ctrl+S |
 | Save As | Ctrl+Shift+S |
 | Export Image | Ctrl+E |
+| Render (ray traced) / back to the live view | Ctrl+R / Esc |
 | Import a model | Ctrl+I |
 | Quit | Ctrl+Q |
 
@@ -194,6 +207,7 @@ vybe3d scene.vybe                # open a project
 vybe3d model.obj terrain.tif     # start with these files as layers
 vybe3d --material "Polished Gold"   # a sphere in that material, to compare with Bryce's preview
 vybe3d scene.vybe --export view.png --size 3840x2160   # render to an image and quit
+vybe3d scene.vybe --export view.png --render            # the same, ray traced
 vybe3d --help                    # list all options
 ```
 

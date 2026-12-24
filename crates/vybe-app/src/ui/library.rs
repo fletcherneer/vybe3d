@@ -1,9 +1,10 @@
 //! The Library panel: shapes, models and terrains to add to the scene, materials to put on the
 //! selected object, and skies.
 
-use eframe::egui::{self, Rect, Sense, Stroke, pos2, vec2};
+use eframe::egui::{self, Rect, Sense, Stroke, vec2};
 
 use super::*;
+use vybe_core::names::{meaningful, preset_label};
 use vybe_formats::material::MaterialPreset;
 use vybe_formats::sky::SkyPreset;
 
@@ -82,7 +83,8 @@ impl App {
                         .shape_thumbs
                         .get(row * cols + j)
                         .map(TileImage::Ready);
-                    let resp = thumb_tile(ui, cell, pic.unwrap_or(TileImage::Loading), p.name());
+                    let resp =
+                        thumb_tile(ui, cell, pic.unwrap_or(TileImage::Loading), Some(p.name()));
                     if resp
                         .on_hover_text(format!("Add a {}", p.name().to_lowercase()))
                         .clicked()
@@ -95,6 +97,35 @@ impl App {
         }
         if let Some(p) = add {
             self.add_primitive(p);
+        }
+        ui.add_space(theme::SPACE_M);
+        ui.strong("Infinite planes");
+        ui.add_space(theme::SPACE_XS);
+        if self.library.plane_thumbs.is_empty() {
+            self.library.plane_thumbs = plane_thumbnails(ui.ctx());
+        }
+        let mut plane = None;
+        for (row, chunk) in PlaneKind::ALL.chunks(cols).enumerate() {
+            ui.horizontal(|ui| {
+                for (j, &k) in chunk.iter().enumerate() {
+                    let pic = self
+                        .library
+                        .plane_thumbs
+                        .get(row * cols + j)
+                        .map_or(TileImage::Loading, TileImage::Ready);
+                    let label = k.name().trim_end_matches(" plane");
+                    if thumb_tile(ui, cell, pic, Some(label))
+                        .on_hover_text(k.description())
+                        .clicked()
+                    {
+                        plane = Some(k);
+                    }
+                }
+            });
+            ui.add_space(theme::SPACE_XS);
+        }
+        if let Some(k) = plane {
+            self.add_plane(k);
         }
         ui.add_space(theme::SPACE_L);
         ui.weak("Import your own: drop OBJ, DXF (3DFACE) or greyscale TIFF terrain files onto the window.");
@@ -146,9 +177,11 @@ impl App {
                                     Thumb::Failed => TileImage::Failed,
                                     Thumb::Ready(t) => TileImage::Ready(t),
                                 };
-                                let resp = thumb_tile(ui, cell, pic, &a.name);
+                                let name = meaningful(&a.name).unwrap_or_default();
+                                // Names show on hover only: the CD's file names are often cryptic.
+                                let resp = thumb_tile(ui, cell, pic, None);
                                 if resp
-                                    .on_hover_ui(|ui| preview_tooltip(ui, thumbs, &a.path, &a.name))
+                                    .on_hover_ui(|ui| preview_tooltip(ui, thumbs, &a.path, name))
                                     .clicked()
                                 {
                                     add = Some(a.path.clone());
@@ -184,6 +217,7 @@ impl App {
                 needle,
                 fallback: |p: &SkyPreset| p.sky.horizon_color.0,
                 hover: |p: &SkyPreset| p.sky.mode().name().to_owned(),
+                note: |_| None,
             },
         );
         if let Some((l, i)) = clicked {
@@ -216,6 +250,7 @@ impl App {
                 needle,
                 fallback: |p: &MaterialPreset| p.material.diffuse_color.color.0,
                 hover: |_: &MaterialPreset| String::new(),
+                note: crate::library::material_library_note,
             },
         );
         if let Some((l, i)) = clicked
@@ -240,9 +275,12 @@ struct PresetGrid<'a, P> {
     fallback: fn(&P) -> [f32; 3],
     /// A second line for the tooltip.
     hover: fn(&P) -> String,
+    /// A note shown at the top of a library's group (where its presets belong).
+    note: fn(&PresetLibrary<P>) -> Option<&'static str>,
 }
 
-/// Bryce's own preset thumbnails in a grid, one collapsible group per library. Returns the
+/// Bryce's own preset thumbnails in a grid, one collapsible group per library. No captions:
+/// many of the CD's preset names are placeholders or typos, so names show on hover. Returns the
 /// (library, preset) clicked.
 fn preset_grid<P: Preset>(
     ui: &mut egui::Ui,
@@ -272,6 +310,10 @@ fn preset_grid<P: Preset>(
                     .id_salt((g.id, li))
                     .default_open(li == 0 || !g.needle.is_empty())
                     .show(ui, |ui| {
+                        if let Some(note) = (g.note)(lib) {
+                            ui.add(egui::Label::new(egui::RichText::new(note).weak()).wrap());
+                            ui.add_space(theme::SPACE_XS);
+                        }
                         // Size cells from the indented width inside the group, or the rows
                         // overflow and the resizable panel keeps growing.
                         let avail = ui.available_width() - 1.0;
@@ -284,12 +326,9 @@ fn preset_grid<P: Preset>(
                         for chunk in matches.chunks(cols) {
                             ui.horizontal(|ui| {
                                 for &(pi, p) in chunk {
-                                    let name = match p.name().trim() {
-                                        "" => "(unnamed)",
-                                        n => n,
-                                    };
+                                    let label = preset_label(&lib.name, pi, p.name());
                                     let (rect, resp) = ui.allocate_exact_size(
-                                        vec2(cell_w, img.y + theme::CAPTION_HEIGHT + 2.0),
+                                        vec2(cell_w, img.y + 2.0),
                                         Sense::click(),
                                     );
                                     let pic = Rect::from_min_size(rect.min, img);
@@ -320,30 +359,11 @@ fn preset_grid<P: Preset>(
                                         outline,
                                         egui::StrokeKind::Inside,
                                     );
-                                    let galley = painter.layout(
-                                        name.to_owned(),
-                                        egui::FontId::proportional(theme::FONT_CAPTION),
-                                        if selected {
-                                            theme::TEXT_STRONG
-                                        } else {
-                                            theme::TEXT_MUTED
-                                        },
-                                        cell_w,
-                                    );
-                                    let text_rect = Rect::from_min_size(
-                                        pos2(rect.left(), pic.bottom() + 2.0),
-                                        vec2(cell_w, theme::CAPTION_HEIGHT - 2.0),
-                                    );
-                                    painter.with_clip_rect(text_rect).galley(
-                                        text_rect.min,
-                                        galley,
-                                        theme::UNTINTED,
-                                    );
                                     let more = (g.hover)(p);
                                     let tip = if more.is_empty() {
-                                        name.to_owned()
+                                        label
                                     } else {
-                                        format!("{name}\n{more}")
+                                        format!("{label}\n{more}")
                                     };
                                     if resp.on_hover_text(tip).clicked() {
                                         clicked = Some((li, pi));

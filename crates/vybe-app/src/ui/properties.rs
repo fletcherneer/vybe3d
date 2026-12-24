@@ -42,14 +42,28 @@ impl App {
                 .rect_filled(r, theme::RADIUS, color32(o.material.base_color()));
             ui.add(egui::TextEdit::singleline(&mut o.name).desired_width(f32::INFINITY));
         });
+        let plane = o.plane_kind();
         ui.horizontal(|ui| {
             ui.checkbox(&mut o.visible, "Visible");
             ui.checkbox(&mut o.locked, "Locked");
-            ui.weak(format!("{} triangles", o.mesh.triangle_count()));
+            match plane {
+                Some(_) => ui.weak("Infinite plane"),
+                None => ui.weak(format!("{} triangles", o.mesh.triangle_count())),
+            };
         });
         ui.add_space(theme::SPACE_S);
         let (mut ground, mut stand) = (false, false);
         ui.add_enabled_ui(!o.locked, |ui| {
+            if plane.is_some() {
+                // A plane is level and endless: only its height can change.
+                section(ui, "Transform", |ui| {
+                    row(ui, "Height", |ui| {
+                        ui.add(egui::DragValue::new(&mut o.position.y).speed(0.25))
+                    });
+                });
+                material_editor(ui, library, &mut o.material);
+                return;
+            }
             section(ui, "Transform", |ui| {
                 row(ui, "Position", |ui| {
                     vec3_edit(ui, &mut o.position, 0.25, None);
@@ -110,8 +124,12 @@ impl App {
             .preset
             .as_ref()
             .and_then(|p| self.library.find_preset(p));
+        let title = cur
+            .preset
+            .as_ref()
+            .map_or_else(|| cur.name().to_owned(), |p| self.library.sky_label(p));
         ui.horizontal(|ui| {
-            ui.strong(cur.name().trim());
+            ui.strong(title);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if let Some((l, i)) = origin
                     && ui
@@ -227,7 +245,7 @@ impl App {
 }
 
 /// The selected object's material: which preset it came from, and the channels the viewport
-/// shows. Textures aren't drawn yet, so they're named rather than edited.
+/// shows. Its textures are drawn but not yet editable (that's the texture editor's job).
 fn material_editor(ui: &mut egui::Ui, library: &Library, m: &mut ObjectMaterial) {
     let origin = m.preset.as_ref().and_then(|p| library.find_material(p));
     ui.add_space(theme::SPACE_S);
@@ -249,11 +267,20 @@ fn material_editor(ui: &mut egui::Ui, library: &Library, m: &mut ObjectMaterial)
             }
         }
         ui.vertical(|ui| {
-            ui.strong(m.name());
             match &m.preset {
-                Some(p) => ui.weak(&p.library),
-                None => ui.weak("Pick one in Library → Materials"),
-            };
+                // A preset without a real name is called by its library and number already.
+                Some(p) if vybe_core::names::meaningful(&p.name).is_none() => {
+                    ui.strong(library.material_label(p));
+                }
+                Some(p) => {
+                    ui.strong(library.material_label(p));
+                    ui.weak(&p.library);
+                }
+                None => {
+                    ui.strong(m.name());
+                    ui.weak("Pick one in Library → Materials");
+                }
+            }
             if let Some((l, i)) = origin {
                 let p = &library.materials[l].presets[i];
                 if m.material != p.material
@@ -276,9 +303,7 @@ fn material_editor(ui: &mut egui::Ui, library: &Library, m: &mut ObjectMaterial)
             let r = color_edit(ui, &mut diffuse.color.0);
             if textured {
                 r.on_hover_text(
-                    "A texture colours this material. Textures aren't drawn yet, so the \
-                     viewport shows the colour of Bryce's render instead; picking a colour \
-                     here replaces the texture.",
+                    "A texture colours this material; picking a colour here replaces it.",
                 )
             } else {
                 r
@@ -302,6 +327,6 @@ fn material_editor(ui: &mut egui::Ui, library: &Library, m: &mut ObjectMaterial)
         }
     });
     if mat.textures().next().is_some() {
-        ui.weak("Uses textures, which aren't drawn yet.");
+        ui.weak("Uses procedural textures, which can't be edited yet.");
     }
 }

@@ -45,7 +45,11 @@ crates/
                channels take the texture),
                scene (Scene = objects + SceneSky +
                selection; objects are addressed by ObjectId, never list index; snapshot History over objects
-               and sky; `edit_settled`), camera (orbit Camera, `ray` takes NDC), project (`.vybe` read/write,
+               and sky; `edit_settled`), camera (orbit Camera, `ray` takes NDC), plane (infinite
+               ground/water/cloud planes: `Source::Plane`, height only, left out of bounds and
+               picking; the ray tracer hits them exactly, the viewport draws a big square with a
+               repeating texture tile), names (placeholder preset names like "Untitled Preset" aren't shown: `preset_label` falls
+               back to library + number; `tidy_file_name` for CD models/terrains), project (`.vybe` read/write,
                docs/formats/vybe.md; library assets are referenced, never embedded), import (OBJ/DXF/TIFF →
                Mesh, CD asset scan), assets (AssetCache: shared mesh cache, `safe_join`, library-relative
                Sources). Errors: thiserror `Error` + a `Context` trait; `e.chain()` gives the full message
@@ -53,7 +57,14 @@ crates/
                docs/formats/texture.md). `Tables` come from the user's exe (`fallback()` without it).
                tests/cd_previews.rs renders every .brt preset against Bryce's own previews
                (`VYBE_TEXTURE_SHEET=<dir>` writes comparison images)
-  (planned) vybe-terrain, vybe-sky, vybe-anim, vybe-render (CPU ray tracer, rayon)
+  vybe-render  CPU ray tracer (rayon) with Bryce's shading model (docs/formats/shading.md): bvh, surface
+               (material + flags + textured channels → Surface), shade (trace: lighting, shadows through
+               transparent layers, reflection, refraction), scene (RenderScene from a vybe-core Scene),
+               sky (Background, shared `palette` with the viewport), mapping (texture spaces per Bryce
+               mapping mode, `mapping_scale`), preview (Bryce's material preview scene, measured).
+               tests/cd_material_previews.rs renders every standard material preset against Bryce's
+               thumbnails (`VYBE_MATERIAL_SHEET=<file.ppm>` writes a comparison sheet)
+  (planned) vybe-terrain, vybe-sky, vybe-anim
   vybe-app     the editor (eframe 0.38 + wgpu 30), binary `vybe3d [files…]`. Scene builder: primitives, CD
                models and terrain maps, material presets, picking/drag-move, undo, sky editor.
                app.rs: `App` = doc (Scene + History + Camera) · file (document::FileState) · library (skies,
@@ -68,14 +79,16 @@ crates/
                in egui-wgpu's `prepare` (shadow map → sky/ground → meshes, 4× MSAA, reverse-Z) and blits in
                `paint`; textures.rs bakes each textured object's material into a 64³ volume over its
                bounds (background Task, cached by mesh + texture, + size for World Space mappings; the
-               scale per Bryce mapping mode is `textures::mapping_scale`) that the mesh shader samples in
+               scale per Bryce mapping mode is `vybe_render::mapping::mapping_scale`) that the mesh shader samples in
                object space; scene.wgsl is a preview look, not Bryce's renderer. thumbs.rs renders Library
                thumbnails in the background. task.rs: `Task<T>`, the one way to run background work (thread +
                channel + repaint; dropping it tells the worker to stop): use it for any new async job.
                document.rs is the File workflow (New/Open/Open Recent/Save/Save As/Revert, save-changes
                prompt, native dialogs via rfd, thumbnail from a viewport screenshot); export.rs is File →
                Export Image (PNG via `renderer::render_image`: off-screen render at any size + readback;
-               `--export FILE --size WxH` renders and quits, handy for testing); disc.rs is File → Import
+               `--export FILE --size WxH [--render]` renders and quits, handy for testing); render.rs is
+               Render (Ctrl+R): vybe-render in a Task, band by band, shown over the viewport until the
+               scene or camera changes; disc.rs is File → Import
                Bryce 3D CD (vybe-import in a Task with progress, then `App::use_library` reloads in place)
 docs/formats/  one markdown spec per reverse-engineered format
 re/ghidra/     headless analysis scripts (analyze.sh, ExportDecompiled.java)

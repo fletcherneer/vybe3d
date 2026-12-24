@@ -8,6 +8,7 @@ use vybe_formats::sky::{Sky, SkyPreset, SunLight};
 
 use crate::material::ObjectMaterial;
 use crate::mesh::{Mesh, Primitive};
+use crate::plane::{PlaneKind, plane_mesh};
 use crate::project::PresetRef;
 
 /// An object's permanent identity within its scene. It survives reordering, renaming,
@@ -31,6 +32,8 @@ pub enum Source {
     Library(String),
     /// Geometry stored inside the project: files the user imported from elsewhere.
     Embedded,
+    /// An infinite plane (`plane.rs`): only its height counts.
+    Plane(PlaneKind),
 }
 
 /// The scene's sky: every setting, plus the preset it started from (by library and name, so it
@@ -48,6 +51,7 @@ impl SceneSky {
             Some(PresetRef {
                 library: library.into(),
                 name: p.name.clone(),
+                id: Some(p.id),
             }),
             p.sky.clone(),
             p.sun.clone(),
@@ -152,7 +156,44 @@ impl Object {
         o
     }
 
+    /// A new infinite plane of `kind` at its usual height, in its default material.
+    pub fn plane(kind: PlaneKind) -> Self {
+        Self {
+            id: ObjectId::NONE,
+            source: Source::Plane(kind),
+            name: kind.name().into(),
+            mesh: plane_mesh(),
+            position: Vec3::new(0.0, kind.default_height(), 0.0),
+            rotation: Vec3::ZERO,
+            scale: Vec3::ONE,
+            material: ObjectMaterial {
+                preset: None,
+                material: kind.default_material(),
+                preview_color: None,
+            },
+            visible: true,
+            locked: false,
+        }
+    }
+
+    /// The kind of infinite plane this is, if it is one.
+    pub fn plane_kind(&self) -> Option<PlaneKind> {
+        match self.source {
+            Source::Plane(k) => Some(k),
+            _ => None,
+        }
+    }
+
+    /// An infinite plane: level, endless, placed by its height alone.
+    pub fn is_infinite(&self) -> bool {
+        self.plane_kind().is_some()
+    }
+
+    /// Object to world. A plane ignores everything but its height.
     pub fn matrix(&self) -> Mat4 {
+        if self.is_infinite() {
+            return Mat4::from_translation(Vec3::Y * self.position.y);
+        }
         let r = self.rotation.map(f32::to_radians);
         Mat4::from_scale_rotation_translation(
             self.scale,
@@ -161,8 +202,14 @@ impl Object {
         )
     }
 
-    /// World-space bounding box (of the transformed local box corners).
+    /// World-space bounding box (of the transformed local box corners). A plane's is a
+    /// default object's width around the middle of the world at its height, for framing it.
     pub fn bounds(&self) -> (Vec3, Vec3) {
+        if self.is_infinite() {
+            let s = DEFAULT_OBJECT_SCALE;
+            let y = self.position.y;
+            return (Vec3::new(-s, y, -s), Vec3::new(s, y, s));
+        }
         let m = self.matrix();
         let (a, b) = (self.mesh.min, self.mesh.max);
         let mut lo = Vec3::splat(f32::MAX);
@@ -182,6 +229,9 @@ impl Object {
 
     /// Moves the object vertically so its lowest point rests on the ground (y = 0).
     pub fn drop_to_ground(&mut self) {
+        if self.is_infinite() {
+            return; // A plane stays at its height.
+        }
         // Exact for the transformed vertices, not just the box: rotated spheres stay put.
         let m = self.matrix();
         let low = self
@@ -281,10 +331,12 @@ impl Scene {
     }
 
     /// The nearest visible, unlocked object along a world-space ray, and the distance to it.
+    /// Infinite planes are seen through: clicking the ground or the water means the empty
+    /// scene (to deselect or orbit), and objects under water stay reachable.
     pub fn pick(&self, origin: Vec3, dir: Vec3) -> Option<(ObjectId, f32)> {
         self.objects
             .iter()
-            .filter(|o| o.visible && !o.locked)
+            .filter(|o| o.visible && !o.locked && !o.is_infinite())
             .filter_map(|o| o.raycast(origin, dir).map(|t| (o.id, t)))
             .min_by(|a, b| a.1.total_cmp(&b.1))
     }
@@ -338,11 +390,19 @@ impl Scene {
         self.objects.insert(to, o);
     }
 
-    /// The box around every visible object, if there are any.
+    /// A visible ground plane, standing in for the default ground.
+    pub fn has_ground_plane(&self) -> bool {
+        self.objects
+            .iter()
+            .any(|o| o.visible && o.plane_kind() == Some(PlaneKind::Ground))
+    }
+
+    /// The box around every visible object, if there are any. Infinite planes have no box and
+    /// are left out.
     pub fn visible_bounds(&self) -> Option<(Vec3, Vec3)> {
         self.objects
             .iter()
-            .filter(|o| o.visible)
+            .filter(|o| o.visible && !o.is_infinite())
             .map(Object::bounds)
             .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
     }
@@ -416,6 +476,55 @@ pub fn edit_settled(pointer_down: bool, typing: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn planes_are_level_endless_and_placed_by_height() {
+        use crate::plane::PlaneKind;
+        let mut p = Object::plane(PlaneKind::Cloud);
+        assert_eq!(p.plane_kind(), Some(PlaneKind::Cloud));
+        assert!(p.is_infinite() && p.name == "Cloud plane");
+        assert_eq!(p.position.y, PlaneKind::Cloud.default_height());
+        // Turning, sizing or sliding it changes nothing; only the height counts.
+        p.rotation = Vec3::new(30.0, 40.0, 50.0);
+        p.scale = Vec3::splat(7.0);
+        p.position = Vec3::new(5.0, 80.0, -9.0);
+        assert_eq!(
+            p.matrix(),
+            Mat4::from_translation(Vec3::new(0.0, 80.0, 0.0))
+        );
+        p.drop_to_ground();
+        assert_eq!(p.position.y, 80.0, "a plane stays at its height");
+        let (lo, hi) = p.bounds();
+        assert_eq!((lo.y, hi.y), (80.0, 80.0));
+        assert!(
+            hi.x - lo.x <= 2.0 * DEFAULT_OBJECT_SCALE,
+            "a box to frame, not the plane"
+        );
+        assert!(!Object::new("Ball", Primitive::Sphere.mesh(), 1.0).is_infinite());
+    }
+
+    #[test]
+    fn planes_are_left_out_of_bounds_and_picking() {
+        use crate::plane::PlaneKind;
+        let mut s = Scene::default();
+        s.add(Object::plane(PlaneKind::Water));
+        assert_eq!(s.visible_bounds(), None);
+        assert!(!s.has_ground_plane());
+        let ball = s.add(Object::new("Ball", Primitive::Sphere.mesh(), 1.0));
+        let (lo, hi) = s.visible_bounds().unwrap();
+        assert!(hi.x - lo.x < 3.0, "the ball's box only");
+        // Straight down onto the water: nothing picked, the water is seen through...
+        assert_eq!(s.pick(Vec3::new(50.0, 20.0, 50.0), -Vec3::Y), None);
+        // ...to the ball beneath it.
+        assert_eq!(
+            s.pick(Vec3::new(0.0, 20.0, 0.0), -Vec3::Y).map(|h| h.0),
+            Some(ball)
+        );
+        let g = s.add(Object::plane(PlaneKind::Ground));
+        assert!(s.has_ground_plane());
+        s.get_mut(g).unwrap().visible = false;
+        assert!(!s.has_ground_plane(), "a hidden ground plane doesn't count");
+    }
     use crate::mesh::Primitive;
 
     fn names(s: &Scene) -> Vec<&str> {
@@ -523,6 +632,7 @@ mod tests {
             Some(PresetRef {
                 library: "Sky 1".into(),
                 name: name.into(),
+                id: None,
             }),
             Sky::default(),
             None,

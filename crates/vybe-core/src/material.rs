@@ -37,6 +37,7 @@ impl ObjectMaterial {
             preset: Some(PresetRef {
                 library: library.into(),
                 name: p.name.clone(),
+                id: Some(p.id),
             }),
             material: p.material.clone(),
             preview_color: p.preview.as_ref().map(preview_color),
@@ -142,25 +143,29 @@ impl ObjectMaterial {
             Source::Column(c) => Some(c),
             _ => None,
         };
-        let slot = |c: u8, slots: &vybe_formats::material::Slots| match slots.get(c as usize) {
-            Some(Some(TextureRef::Procedural(id))) => Some(*id),
+        // Whatever the column, the channel's texture sits in its first slot (`material.md`).
+        let slot = |slots: &vybe_formats::material::Slots| match slots[0] {
+            Some(TextureRef::Procedural(id)) => Some(id),
             _ => None,
         };
         let channels = [
             (column(m.diffuse_color.source), &m.diffuse_color.textures),
             (column(m.ambient_color.source), &m.ambient_color.textures),
             (column(m.transparency.source), &m.transparency.textures),
+            (column(m.specular_color.source), &m.specular_color.textures),
+            (column(m.bump.source), &m.bump.textures),
         ];
         let (texture, col) = channels
             .iter()
-            .find_map(|&(c, slots)| Some((slot(c?, slots)?, c?)))?;
-        let uses =
-            |i: usize| channels[i].0 == Some(col) && slot(col, channels[i].1) == Some(texture);
+            .find_map(|&(c, slots)| Some((slot(slots)?, c?)))?;
+        let uses = |i: usize| channels[i].0 == Some(col) && slot(channels[i].1) == Some(texture);
         Some(TextureUse {
             texture,
             diffuse: uses(0),
             ambient: uses(1),
             transparency: uses(2),
+            specular: uses(3),
+            bump: uses(4),
         })
     }
 
@@ -184,6 +189,14 @@ impl ObjectMaterial {
             transparent: m.transparent_color.color.0,
             transparency: m.transparency.value.clamp(0.0, 1.0),
             ambience: m.ambience.value,
+            specularity: m.specularity.value,
+            bump: m.bump.value,
+            shininess: shininess(m.halo_color.color),
+            refraction: if m.flags & NO_REFRACTION_FLAG != 0 {
+                1.0
+            } else {
+                m.refraction
+            },
         }
     }
 }
@@ -196,6 +209,10 @@ pub struct TextureUse {
     pub diffuse: bool,
     pub ambient: bool,
     pub transparency: bool,
+    /// The highlight takes the texture's colour (× specularity).
+    pub specular: bool,
+    /// The surface is bumped by the texture's value (× the bump amount).
+    pub bump: bool,
 }
 
 /// What the viewport's preview shading needs from a material. Not Bryce's renderer: an
@@ -217,6 +234,28 @@ pub struct Shading {
     pub transparency: f32,
     /// The ambience on its own, for a texture that supplies the ambient colour.
     pub ambience: f32,
+    /// The specularity on its own, for a texture that supplies the specular colour.
+    pub specularity: f32,
+    /// Bump height, for a texture that bumps the surface.
+    pub bump: f32,
+    /// The highlight's sharpness: Bryce's exponent 255·(1 − halo), so a bright halo colour
+    /// spreads the highlight over the whole lit side (docs/formats/shading.md). The viewport
+    /// uses the halo's average.
+    pub shininess: f32,
+    /// Refraction index, 1 when the material's no-refraction flag is set: see-through surfaces
+    /// reflect more towards grazing angles the higher it is (Bryce's Fresnel term).
+    pub refraction: f32,
+}
+
+/// Material flag: light passes straight through, unbent (docs/formats/shading.md).
+const NO_REFRACTION_FLAG: u32 = 0x8;
+
+/// Bryce's specular exponent for a halo colour, averaged over the channels.
+fn shininess(halo: Rgb) -> f32 {
+    /// Bryce's exponent at a black halo.
+    const SHARPEST: f32 = 255.0;
+    let h = halo.0.iter().sum::<f32>() / 3.0;
+    SHARPEST * (1.0 - h.clamp(0.0, 1.0))
 }
 
 /// The middle of a material preview, where Bryce's sample sphere is, as a fraction of each side.
@@ -265,6 +304,16 @@ mod tests {
             preview: p,
             textures: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_preset_material_records_where_it_came_from() {
+        let o = ObjectMaterial::from_preset("Metals", &preset("Gold", Material::default(), None));
+        let p = o.preset.unwrap();
+        assert_eq!(
+            (p.library.as_str(), p.name.as_str(), p.id),
+            ("Metals", "Gold", Some(1))
+        );
     }
 
     #[test]
@@ -323,21 +372,41 @@ mod tests {
             diffuse: false,
             ambient: true,
             transparency: true,
+            specular: false,
+            bump: false,
         };
         assert_eq!(o.texture_use(), Some(want));
         // The diffuse colour's texture wins; a channel on another column keeps its own value.
+        // A column B channel still keeps its texture in slot A, as every CD material does.
         m.diffuse_color.source = Source::Column(1);
-        m.diffuse_color.textures[1] = Some(TextureRef::Procedural(9));
+        m.diffuse_color.textures[0] = Some(TextureRef::Procedural(9));
         let o = ObjectMaterial::from_preset("L", &preset("P", m.clone(), None));
         let want = TextureUse {
             texture: 9,
             diffuse: true,
             ambient: false,
             transparency: false,
+            specular: false,
+            bump: false,
         };
         assert_eq!(o.texture_use(), Some(want));
+        // Highlights and bumps can take the same texture: a dark, shiny, bumpy preset.
+        let mut shiny = m.clone();
+        shiny.specular_color.source = Source::Column(1);
+        shiny.specular_color.textures[0] = Some(TextureRef::Procedural(9));
+        shiny.bump.source = Source::Column(1);
+        shiny.bump.textures[0] = Some(TextureRef::Procedural(9));
+        let o = ObjectMaterial::from_preset("L", &preset("P", shiny.clone(), None));
+        let u = o.texture_use().unwrap();
+        assert!(u.diffuse && u.specular && u.bump, "{u:?}");
+        // On another column, or another texture, they keep their own.
+        shiny.bump.source = Source::Column(2);
+        shiny.specular_color.textures[0] = Some(TextureRef::Procedural(8));
+        let o = ObjectMaterial::from_preset("L", &preset("P", shiny, None));
+        let u = o.texture_use().unwrap();
+        assert!(u.diffuse && !u.specular && !u.bump, "{u:?}");
         // Pictures and empty slots aren't drawn yet.
-        m.diffuse_color.textures[1] = Some(TextureRef::Picture(9));
+        m.diffuse_color.textures[0] = Some(TextureRef::Picture(9));
         m.ambient_color.textures[0] = None;
         m.transparency.textures[0] = None;
         let o = ObjectMaterial::from_preset("L", &preset("P", m, None));
@@ -369,6 +438,18 @@ mod tests {
         // A metal's highlight takes its colour.
         o.material.metallicity.value = 1.0;
         assert_eq!(o.shading().specular, [0.5, 0.25, 0.0]);
+        // The halo sets the highlight's spread: black is Bryce's sharpest, white spreads it all over.
+        o.material.halo_color.color = Rgb([0.0; 3]);
+        assert_eq!(o.shading().shininess, 255.0);
+        o.material.halo_color.color = Rgb([1.0, 0.5, 0.0]);
+        assert_eq!(o.shading().shininess, 127.5);
+        o.material.halo_color.color = Rgb([2.0; 3]);
+        assert_eq!(o.shading().shininess, 0.0, "out-of-range halo clamps");
+        // The refraction index, unless the material lets light through unbent.
+        o.material.refraction = 1.33;
+        assert_eq!(o.shading().refraction, 1.33);
+        o.material.flags |= 0x8;
+        assert_eq!(o.shading().refraction, 1.0);
         assert!(ObjectMaterial::default().shading().mesh_colors);
     }
 

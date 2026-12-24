@@ -6,7 +6,7 @@ use glam::camera::rh::{proj::directx as proj, view::look_at_mat4};
 use glam::{Mat4, Vec3};
 use vybe_core::scene::ObjectId;
 use vybe_formats::Rgb;
-use vybe_formats::sky::{Sky, SkyMode};
+use vybe_formats::sky::SkyMode;
 
 use crate::app::App;
 use crate::renderer;
@@ -188,7 +188,12 @@ impl App {
                 0.0,
                 if view.grid { 1.0 } else { 0.0 },
                 if view.shadows { 1.0 } else { 0.0 },
-                0.0,
+                // The default ground shows unless the scene has a ground plane of its own.
+                if self.doc.scene.has_ground_plane() {
+                    0.0
+                } else {
+                    1.0
+                },
             ],
             light: [1.0; 4],
             stratus: [1.0, 1.0, 1.0, 1.0],
@@ -197,7 +202,7 @@ impl App {
         if let Some(cur) = &self.doc.scene.sky {
             let (s, sun) = (&cur.sky, &cur.sun);
             let rgb = |c: Rgb, w: f64| [c.0[0], c.0[1], c.0[2], w as f32];
-            let (zenith, horizon) = sky_palette(s, sd.y);
+            let (zenith, horizon) = vybe_render::sky::palette(s, sd.y);
             let off = s.mode() == SkyMode::AtmosphereOff;
             g.sun_dir[3] = sun.intensity as f32;
             g.sun_color = rgb(sun.disc_color, 0.0);
@@ -238,6 +243,8 @@ impl App {
                     .volume(o.id)
                     .cloned()
                     .zip(o.material.texture_use()),
+                infinite: o.is_infinite(),
+                grid: o.plane_kind() == Some(vybe_core::plane::PlaneKind::Ground),
             })
             .collect();
         renderer::Frame {
@@ -355,6 +362,22 @@ impl App {
                 theme::TEXT_MUTED,
             );
         }
+        // A render covers the live view as its rows come in.
+        if let Some(r) = &self.ui_state.render
+            && let Some(tex) = r.texture()
+        {
+            let f = r.progress();
+            let shown = egui::Rect::from_min_max(
+                rect.min,
+                egui::pos2(rect.max.x, rect.min.y + rect.height() * f),
+            );
+            ui.painter().image(
+                tex.id(),
+                shown,
+                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, f)),
+                egui::Color32::WHITE,
+            );
+        }
         let hint = if self.file.capturing() {
             ""
         } else {
@@ -385,29 +408,6 @@ impl App {
     fn pan_by(&mut self, delta: egui::Vec2) {
         let d = delta * self.doc.camera.distance * controls::PAN;
         self.doc.camera.pan(-d.x, d.y);
-    }
-}
-
-/// Zenith and horizon colours for the sky's mode (docs/formats/sky.md). `e` is the sun's
-/// elevation (direction y). The Soft/Darker fit comes from Bryce's own thumbnails of cloudless,
-/// low-haze presets: the sun-driven colour is the zenith, lifted slightly towards white when the
-/// sun is high. Darker mode differs mainly near the horizon.
-fn sky_palette(s: &Sky, e: f32) -> (Rgb, Rgb) {
-    let mix =
-        |a: Rgb, b: [f32; 3], t: f32| Rgb(std::array::from_fn(|i| a.0[i] + (b[i] - a.0[i]) * t));
-    let scale = |c: Rgb, k: f32| Rgb(c.0.map(|v| v * k));
-    match s.mode() {
-        // The guide calls Custom's horizon colour "the least obviously used": a thin band only.
-        SkyMode::Custom => (s.base_color, mix(s.base_color, s.horizon_color.0, 0.3)),
-        SkyMode::AtmosphereOff => (s.default_color, s.default_color),
-        mode @ (SkyMode::Soft | SkyMode::Darker) => {
-            let lift = 0.25 * e.max(0.0).powi(2);
-            let zenith = scale(mix(Sky::sun_sky_color(f64::from(e)), [1.0; 3], lift), 0.85);
-            let glow = Sky::sun_horizon_color(f64::from(e)).0;
-            let horizon = mix(mix(zenith, glow, 0.2), [1.0; 3], 0.15);
-            let k = if mode == SkyMode::Darker { 0.85 } else { 1.0 };
-            (zenith, scale(horizon, k))
-        }
     }
 }
 

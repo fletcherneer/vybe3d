@@ -57,6 +57,12 @@ impl App {
                             }
                         }
                         ui.separator();
+                        for k in vybe_core::plane::PlaneKind::ALL {
+                            if ui.button(k.name()).on_hover_text(k.description()).clicked() {
+                                self.add_plane(k);
+                            }
+                        }
+                        ui.separator();
                         if ui.button("Models…").clicked() {
                             self.ui_state.tab = Tab::Models;
                         }
@@ -377,7 +383,12 @@ impl App {
         let thumb = Rect::from_min_size(rect.min + vec2(50.0, 5.0), vec2(39.0, 26.0));
         let (name, tex) = match &self.doc.scene.sky {
             Some(c) => (
-                format!("Sky · {}", c.name().trim()),
+                format!(
+                    "Sky · {}",
+                    c.preset
+                        .as_ref()
+                        .map_or_else(|| c.name().to_owned(), |p| self.library.sky_label(p))
+                ),
                 c.preset
                     .as_ref()
                     .and_then(|p| self.library.find_preset(p))

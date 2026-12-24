@@ -13,6 +13,7 @@ use vybe_core::camera::Camera;
 use vybe_core::import::{self, Asset, AssetKind};
 use vybe_core::material::ObjectMaterial;
 use vybe_core::mesh::Primitive;
+use vybe_core::plane::PlaneKind;
 use vybe_core::scene::{self, History, Object, ObjectId, Scene, SceneSky, Source};
 
 use crate::library::{self, MaterialLibrary, SkyLibrary};
@@ -53,6 +54,8 @@ pub struct Library {
     pub material_thumbs: ui::PresetThumbs,
     /// Pictures of the basic shapes, made on first use.
     pub shape_thumbs: Vec<egui::TextureHandle>,
+    /// Pictures of the infinite planes, made on first use.
+    pub plane_thumbs: Vec<egui::TextureHandle>,
     /// Pictures of the models and terrains, rendered in the background on first use.
     pub model_thumbs: thumbs::AssetThumbs,
     pub terrain_thumbs: thumbs::AssetThumbs,
@@ -63,12 +66,22 @@ pub struct Library {
 impl Library {
     /// The (library, preset) indices of a sky preset, found by name so it survives reloads.
     pub fn find_preset(&self, preset: &vybe_core::project::PresetRef) -> Option<(usize, usize)> {
-        library::find_preset(&self.skies, &preset.library, &preset.name)
+        library::find_preset(&self.skies, preset)
     }
 
     /// The same for a material preset.
     pub fn find_material(&self, preset: &vybe_core::project::PresetRef) -> Option<(usize, usize)> {
-        library::find_preset(&self.materials, &preset.library, &preset.name)
+        library::find_preset(&self.materials, preset)
+    }
+
+    /// What to call a sky preset: its name, or its library and number when it has no real one.
+    pub fn sky_label(&self, preset: &vybe_core::project::PresetRef) -> String {
+        label(self.find_preset(preset), preset)
+    }
+
+    /// The same for a material preset.
+    pub fn material_label(&self, preset: &vybe_core::project::PresetRef) -> String {
+        label(self.find_material(preset), preset)
     }
 
     pub fn has_data(&self) -> bool {
@@ -97,6 +110,8 @@ pub struct UiState {
     pub uniform_scale: bool,
     /// Seconds of cloud animation.
     pub time: f32,
+    /// A ray-traced render showing over the viewport (Render, Ctrl+R).
+    pub render: Option<crate::render::RenderView>,
 }
 
 impl Default for UiState {
@@ -115,6 +130,7 @@ impl Default for UiState {
             animate_clouds: false,
             uniform_scale: true,
             time: 0.0,
+            render: None,
         }
     }
 }
@@ -283,7 +299,11 @@ impl App {
             return false;
         };
         o.material = ObjectMaterial::from_preset(&lib.name, preset);
-        self.ui_state.status = format!("{} is now {}", o.name, preset.name);
+        let label = vybe_core::names::preset_label(&lib.name, index, &preset.name);
+        self.ui_state.status = match library::material_tip(&lib.name, preset, o.plane_kind()) {
+            Some(tip) => format!("{} is now {label}. {tip}", o.name),
+            None => format!("{} is now {label}", o.name),
+        };
         true
     }
 
@@ -302,6 +322,19 @@ impl App {
             o.position.y = scene::FLAT_SHAPE_LIFT;
         }
         self.add_object(o);
+    }
+
+    /// Adds an infinite plane at its usual height, in the library's first material made for it
+    /// (clouds for a cloud plane, water for a water plane) when there is one.
+    pub(crate) fn add_plane(&mut self, kind: PlaneKind) {
+        let mut o = Object::plane(kind);
+        if let Some((l, i)) = library::plane_preset(&self.library.materials, kind) {
+            let lib = &self.library.materials[l];
+            o.material = ObjectMaterial::from_preset(&lib.name, &lib.presets[i]);
+        }
+        self.ui_state.status = format!("Added {}", o.name);
+        self.doc.scene.add(o);
+        self.ui_state.sky_selected = false;
     }
 
     pub(crate) fn add_file(&mut self, path: &Path) {
@@ -371,6 +404,8 @@ impl App {
                 self.command(Command::Import);
             } else if pressed(M::COMMAND, Key::E) {
                 self.open_export();
+            } else if pressed(M::COMMAND, Key::R) {
+                self.start_render(ctx);
             } else if pressed(M::COMMAND, Key::Q) {
                 self.command(Command::Intent(Intent::Quit));
             }
@@ -402,7 +437,7 @@ impl App {
         if pressed(M::NONE, Key::F) {
             self.frame_selected();
         }
-        if pressed(M::NONE, Key::Escape) {
+        if pressed(M::NONE, Key::Escape) && !self.close_render() {
             self.doc.scene.selected = None;
             self.ui_state.sky_selected = false;
         }
@@ -439,6 +474,7 @@ impl eframe::App for App {
         let lib = &mut self.library;
         lib.textures
             .update(&ctx, &self.doc.scene, &lib.materials, false);
+        self.render_frame(&ctx);
 
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
         egui::Panel::bottom("status").show(ui, |ui| {
@@ -502,6 +538,16 @@ impl eframe::App for App {
 
 const RECENT_KEY: &str = "recent_files";
 
+/// A preset's label, given where it is in its library (if it was found there).
+fn label(at: Option<(usize, usize)>, preset: &vybe_core::project::PresetRef) -> String {
+    match at {
+        Some((_, i)) => vybe_core::names::preset_label(&preset.library, i, &preset.name),
+        None => vybe_core::names::meaningful(&preset.name)
+            .unwrap_or(&preset.library)
+            .to_owned(),
+    }
+}
+
 /// Where to put a new object near `at` (x/z; its height is kept): stepped sideways until it
 /// doesn't overlap anything visible already there.
 fn place_beside(scene: &Scene, mut o: Object, at: Vec3) -> Vec3 {
@@ -534,6 +580,20 @@ fn is_project(p: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn presets_without_real_names_are_labelled_by_library_and_number() {
+        let r = |name: &str| vybe_core::project::PresetRef {
+            library: "Sky 10".into(),
+            name: name.into(),
+            id: None,
+        };
+        assert_eq!(label(Some((4, 2)), &r("Untitled Preset")), "Sky 10 · 3");
+        assert_eq!(label(Some((4, 2)), &r("Dusk")), "Dusk");
+        // Not in the library (it was removed): the name if it has one, else the library.
+        assert_eq!(label(None, &r("Dusk")), "Dusk");
+        assert_eq!(label(None, &r("Untitled Preset")), "Sky 10");
+    }
 
     #[test]
     fn new_objects_step_aside_from_visible_ones() {

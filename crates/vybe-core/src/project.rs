@@ -27,12 +27,14 @@ use zip::write::SimpleFileOptions;
 
 use crate::material::ObjectMaterial;
 use crate::mesh::{Mesh, Primitive};
+use crate::plane::PlaneKind;
 use crate::scene::{Object, ObjectId, Scene, SceneSky, Source};
 
 pub const EXTENSION: &str = "vybe";
 const FORMAT: &str = "vybe3d project";
 /// 2 added object materials (version 1 stored a colour per object; it still loads).
-const VERSION: u32 = 2;
+/// 3 added infinite planes (`"kind": "plane"` sources), which older readers can't show.
+const VERSION: u32 = 3;
 
 const MANIFEST: &str = "manifest.json";
 const SCENE: &str = "scene.json";
@@ -97,6 +99,10 @@ enum SourceDoc {
     Library {
         path: String,
     },
+    /// An infinite plane, by [`PlaneKind::name`]: its geometry is implied.
+    Plane {
+        name: String,
+    },
     /// Name of a mesh entry in this zip.
     Embedded {
         mesh: String,
@@ -157,11 +163,16 @@ impl From<MaterialDoc> for ObjectMaterial {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PresetRef {
     /// Library name, e.g. "Sky Presets" or "Sky 3".
     pub library: String,
     pub name: String,
+    /// The preset's resource id in its library file. Names aren't unique (many CD libraries
+    /// call every preset the same), ids are. Missing in projects saved before it was recorded:
+    /// those find the preset by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
@@ -246,6 +257,9 @@ fn write_zip<W: Write + Seek>(w: W, project: &Project<'_>) -> Result<W> {
                 name: p.name().into(),
             },
             Source::Library(path) => SourceDoc::Library { path: path.clone() },
+            Source::Plane(k) => SourceDoc::Plane {
+                name: k.name().into(),
+            },
             Source::Embedded => {
                 let key = Arc::as_ptr(&o.mesh);
                 let name = match embedded.iter().find(|(k, _)| *k == key) {
@@ -322,6 +336,11 @@ fn read_zip<R: Read + Seek>(r: R, assets: &mut dyn Assets) -> Result<Loaded> {
                 let p = Primitive::from_name(&name)
                     .with_context(|| format!("unknown shape \"{name}\""))?;
                 (Source::Primitive(p), assets.primitive(p))
+            }
+            SourceDoc::Plane { name } => {
+                let k = PlaneKind::from_name(&name)
+                    .with_context(|| format!("unknown plane \"{name}\""))?;
+                (Source::Plane(k), crate::plane::plane_mesh())
             }
             SourceDoc::Library { path } => {
                 let found = library
@@ -599,6 +618,7 @@ mod tests {
             Some(PresetRef {
                 library: "Sky 3".into(),
                 name: "Arctic Horizon".into(),
+                id: Some(7),
             }),
             sky,
             Some(SunLight {
@@ -627,6 +647,34 @@ mod tests {
             thumbnail: thumb,
         };
         write_zip(Cursor::new(Vec::new()), &p).unwrap().into_inner()
+    }
+
+    #[test]
+    fn planes_round_trip_by_name() {
+        let mut cloud = Object::plane(crate::plane::PlaneKind::Cloud);
+        cloud.position.y = 222.0;
+        let bytes = write(&[cloud], None);
+        let mut zip = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
+        let json = String::from_utf8(read_entry(&mut zip, SCENE, MAX_JSON).unwrap()).unwrap();
+        assert!(
+            json.contains(r#""kind": "plane""#) && json.contains("Cloud plane"),
+            "{json}"
+        );
+        let l = read_zip(Cursor::new(&bytes), &mut TestAssets { known: vec![] }).unwrap();
+        let o = &l.scene.objects[0];
+        assert_eq!(o.plane_kind(), Some(crate::plane::PlaneKind::Cloud));
+        assert_eq!(o.position.y, 222.0);
+        assert!(Arc::ptr_eq(&o.mesh, &crate::plane::plane_mesh()));
+        // An unknown kind of plane is a clear error, not a panic.
+        let bad = with_scene_json(
+            3,
+            r#"{"id":1,"name":"P","source":{"kind":"plane","name":"Lava plane"},
+            "position":[0,0,0],"rotation":[0,0,0],"scale":[1,1,1],"material":{"material":{}}}"#,
+        );
+        let Err(e) = read_zip(Cursor::new(&bad), &mut TestAssets { known: vec![] }) else {
+            panic!("an unknown plane loaded");
+        };
+        assert!(e.chain().contains("Lava plane"), "{}", e.chain());
     }
 
     #[test]
@@ -726,9 +774,27 @@ mod tests {
         let ball = &doc["objects"][0];
         assert!(ball.get("color").is_none(), "no version 1 colour field");
         assert_eq!(ball["material"]["preset"]["library"], "Metals");
+        // The preset's resource id too: names repeat within a library.
+        assert_eq!(ball["material"]["preset"]["id"], 3);
         let m: Manifest =
             serde_json::from_slice(&read_entry(&mut zip, MANIFEST, MAX_JSON).unwrap()).unwrap();
-        assert_eq!(m.version, 2);
+        assert_eq!(m.version, 3);
+    }
+
+    #[test]
+    fn presets_saved_without_an_id_still_load() {
+        let doc =
+            r#""material":{"preset":{"library":"Metals","name":"Polished Gold"},"material":{}}"#;
+        let f = with_scene_json(2, &format!("{{{BALL},{doc}}}"));
+        let l = read_zip(Cursor::new(&f), &mut TestAssets { known: vec![] }).unwrap();
+        let p = l.scene.objects[0].material.preset.clone().unwrap();
+        assert_eq!(
+            (p.library.as_str(), p.name.as_str(), p.id),
+            ("Metals", "Polished Gold", None)
+        );
+        // And no id means none written back.
+        let json = serde_json::to_string(&p).unwrap();
+        assert!(!json.contains("id"), "{json}");
     }
 
     #[test]

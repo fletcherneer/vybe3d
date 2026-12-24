@@ -18,7 +18,9 @@ use crate::textures::Volume;
 const SAMPLES: u32 = 4;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const SHADOW_SIZE: u32 = 2048;
-const OBJECT_STRIDE: u64 = 256;
+/// Bytes between objects' uniforms: room for `ObjectUniform`, in steps of the 256-byte offset
+/// alignment every wgpu device accepts.
+const OBJECT_STRIDE: u64 = 512;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
@@ -60,18 +62,24 @@ struct ObjectUniform {
     specular: [f32; 4],
     /// Transparent colour; w = transparency.
     transparent: [f32; 4],
-    /// x = 1 to multiply in the mesh's own colours, y = metallicity.
+    /// x = 1 to multiply in the mesh's own colours, y = metallicity, z = specularity,
+    /// w = bump.
     extra: [f32; 4],
     /// The texture volume's corner in object space; w = texture flags (`TEX_*`).
     tex_min: [f32; 4],
     /// 1 / the volume's size in object space; w = ambience.
     tex_scale: [f32; 4],
+    /// x = the highlight's exponent, y = 1 to draw the ground grid on it (a ground plane),
+    /// z = 1 for an infinite plane, w = refraction index.
+    shine: [f32; 4],
 }
 
 /// Which channels the object's texture volume supplies (bits of `tex_min.w`; see scene.wgsl).
 const TEX_DIFFUSE: u32 = 1;
 const TEX_AMBIENT: u32 = 2;
 const TEX_TRANSPARENCY: u32 = 4;
+const TEX_SPECULAR: u32 = 8;
+const TEX_BUMP: u32 = 16;
 
 // Every object's uniforms sit in one buffer, OBJECT_STRIDE apart.
 const _: () = assert!(size_of::<ObjectUniform>() as u64 <= OBJECT_STRIDE);
@@ -83,6 +91,11 @@ pub struct Draw {
     pub selected: bool,
     /// The material's baked texture and the channels that take it.
     pub texture: Option<(Arc<Volume>, TextureUse)>,
+    /// An infinite plane: left out of the shadow map (a cloud plane would shadow everything,
+    /// as the shadow map doesn't see through textures), and selected with an even tint.
+    pub infinite: bool,
+    /// Carries the ground grid (a ground plane, standing in for the default ground).
+    pub grid: bool,
 }
 
 /// Everything needed to render one frame.
@@ -104,13 +117,15 @@ fn object_uniform(d: &Draw) -> ObjectUniform {
         ambient: v4(s.ambient, s.diffusion),
         specular: v4(s.specular, s.reflection),
         transparent: v4(s.transparent, s.transparency),
-        extra: [flag(s.mesh_colors), s.metallicity, 0.0, 0.0],
+        extra: [flag(s.mesh_colors), s.metallicity, s.specularity, s.bump],
         tex_min: match &d.texture {
             Some((v, u)) => {
                 let bit = |on: bool, b: u32| if on { b } else { 0 };
                 let flags = bit(u.diffuse, TEX_DIFFUSE)
                     | bit(u.ambient, TEX_AMBIENT)
-                    | bit(u.transparency, TEX_TRANSPARENCY);
+                    | bit(u.transparency, TEX_TRANSPARENCY)
+                    | bit(u.specular, TEX_SPECULAR)
+                    | bit(u.bump, TEX_BUMP);
                 [v.min.x, v.min.y, v.min.z, flags as f32]
             }
             None => [0.0; 4],
@@ -122,6 +137,7 @@ fn object_uniform(d: &Draw) -> ObjectUniform {
             }
             None => [1.0, 1.0, 1.0, s.ambience],
         },
+        shine: [s.shininess, flag(d.grid), flag(d.infinite), s.refraction],
     }
 }
 
@@ -475,7 +491,7 @@ pub fn init(rs: &egui_wgpu::RenderState) {
             resource: globals.as_entire_binding(),
         }],
     });
-    let no_volume = volume_bind_group(device, &rs.queue, &volume_bgl, 1, &[255; 4]);
+    let no_volume = volume_bind_group(device, &rs.queue, &volume_bgl, 1, &[255; 4], false);
     let object_capacity = 64;
     let (objects, objects_bg) = objects_buffer(device, &object_bgl, object_capacity);
     rs.renderer.write().callback_resources.insert(Gpu {
@@ -502,13 +518,15 @@ pub fn init(rs: &egui_wgpu::RenderState) {
     });
 }
 
-/// Uploads a `size³` RGBA volume and binds it with a clamped, linearly filtered sampler.
+/// Uploads a `size³` RGBA volume and binds it with a linearly filtered sampler: clamped at
+/// the edges, or mirrored beyond them when `tiled`.
 fn volume_bind_group(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     layout: &wgpu::BindGroupLayout,
     size: u32,
     rgba: &[u8],
+    tiled: bool,
 ) -> wgpu::BindGroup {
     let extent = wgpu::Extent3d {
         width: size,
@@ -531,8 +549,16 @@ fn volume_bind_group(
         wgpu::util::TextureDataOrder::LayerMajor,
         rgba,
     );
+    let address = if tiled {
+        wgpu::AddressMode::MirrorRepeat
+    } else {
+        wgpu::AddressMode::ClampToEdge
+    };
     let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
         label: Some("texture volume"),
+        address_mode_u: address,
+        address_mode_v: address,
+        address_mode_w: address,
         mag_filter: wgpu::FilterMode::Linear,
         min_filter: wgpu::FilterMode::Linear,
         ..Default::default()
@@ -664,7 +690,8 @@ impl Gpu {
             .retain(|id, _| draws.iter().any(|d| ids(d) == Some(*id)));
         for (v, _) in draws.iter().filter_map(|d| d.texture.as_ref()) {
             if !self.volumes.contains_key(&v.id) {
-                let bg = volume_bind_group(device, queue, &self.volume_bgl, v.size, &v.rgba);
+                let bg =
+                    volume_bind_group(device, queue, &self.volume_bgl, v.size, &v.rgba, v.tiled);
                 self.volumes.insert(v.id, bg);
             }
         }
@@ -677,6 +704,9 @@ impl Gpu {
             let Some(m) = self.meshes.get(&d.mesh.id) else {
                 continue;
             };
+            if !textured && d.infinite {
+                continue;
+            }
             pass.set_bind_group(1, &self.objects_bg, &[(i as u64 * OBJECT_STRIDE) as u32]);
             if textured {
                 let volume = d
@@ -976,6 +1006,7 @@ mod tests {
             rgba: vec![0; 4],
             min: glam::Vec3::new(-1.0, 0.0, -2.0),
             extent: glam::Vec3::new(2.0, 4.0, 8.0),
+            tiled: false,
         });
         let m = vybe_core::material::ObjectMaterial::default();
         let u = TextureUse {
@@ -983,6 +1014,8 @@ mod tests {
             diffuse: false,
             ambient: true,
             transparency: true,
+            specular: false,
+            bump: true,
         };
         let d = Draw {
             mesh: vybe_core::mesh::Primitive::Cube.mesh(),
@@ -990,11 +1023,18 @@ mod tests {
             shading: m.shading(),
             selected: false,
             texture: Some((v, u)),
+            infinite: false,
+            grid: false,
         };
         let o = object_uniform(&d);
         assert_eq!(
             o.tex_min,
-            [-1.0, 0.0, -2.0, (TEX_AMBIENT | TEX_TRANSPARENCY) as f32]
+            [
+                -1.0,
+                0.0,
+                -2.0,
+                (TEX_AMBIENT | TEX_TRANSPARENCY | TEX_BUMP) as f32
+            ]
         );
         assert_eq!(o.tex_scale, [0.5, 0.25, 0.125, m.material.ambience.value]);
         let plain = object_uniform(&Draw { texture: None, ..d });
@@ -1008,12 +1048,15 @@ mod tests {
         m.material.reflection.value = 0.25;
         m.material.transparency.value = 0.125;
         m.material.metallicity.value = 1.0;
+        m.material.bump.value = 0.75;
         let d = Draw {
             mesh: vybe_core::mesh::Primitive::Cube.mesh(),
             model: Mat4::from_translation(glam::Vec3::X),
             shading: m.shading(),
             selected: true,
             texture: None,
+            infinite: false,
+            grid: true,
         };
         let u = object_uniform(&d);
         assert_eq!(u.color, [0.25, 0.5, 0.75, 1.0]);
@@ -1030,9 +1073,18 @@ mod tests {
         assert_eq!(u.transparent, [1.0, 1.0, 1.0, 0.125]);
         assert_eq!(
             u.extra,
-            [1.0, 1.0, 0.0, 0.0],
-            "mesh colours on: no preset yet"
+            [1.0, 1.0, 0.5, 0.75],
+            "mesh colours on (no preset yet), metallicity, specularity, bump"
         );
         assert_eq!(u.model[3][0], 1.0);
+        assert_eq!(u.shine[0], m.shading().shininess);
+        assert_eq!(u.shine[1], 1.0, "carries the ground grid");
+        assert_eq!(u.shine[2], 0.0, "not an infinite plane");
+        assert_eq!(u.shine[3], m.shading().refraction);
+        let plane = object_uniform(&Draw {
+            infinite: true,
+            ..d
+        });
+        assert_eq!(plane.shine[2], 1.0);
     }
 }
