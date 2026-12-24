@@ -203,7 +203,7 @@ fn renders_match_bryces_renders_of_the_cd_scenes() {
     println!("{} scenes, median error {median:.1}", errors.len());
     if only.is_none() {
         // A ratchet, lowered as scenes improve. Measured 43.4 with meshes, picture textures,
-        // volumes and the camera's pan still missing.
+        // and volumes still missing.
         assert!(median < 45.0, "median error {median:.1}");
     }
 }

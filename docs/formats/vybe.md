@@ -57,6 +57,8 @@ the target, so a crash never leaves a half-written project.
   `point` or `spot`; `matrix` (four columns) places the light, and for a spotlight shapes its
   cone (apex at y = 1, base of radius 1 at y = −1, shining down); `falloff` is how a spotlight
   fades towards its edge. Unknown kinds and numbers that aren't finite are refused.
+- `camera.shift` (optional, version 4): lens shift `[x, y]` in normalised device coordinates
+  (2 is the whole width or height), from a Bryce camera's pan. Absent means none.
 - `ground` (optional, version 4): `false` when there's no ground at y = 0 unless a ground plane
   is added, as in Bryce's scenes. Absent means the usual vybe3d ground.
 - `rotation` is in degrees, applied Y, then X, then Z.

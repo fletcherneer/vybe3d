@@ -1,6 +1,6 @@
 //! The orbit camera: it circles a target point at some distance, never dipping below ground.
 
-use glam::Vec3;
+use glam::{Vec2, Vec3};
 
 use crate::project::CameraDoc;
 
@@ -14,6 +14,10 @@ pub struct Camera {
     pub target: Vec3,
     /// Vertical field of view.
     pub fov_deg: f32,
+    /// Lens shift: the picture is a window moved off the view axis by this much, in normalised
+    /// device coordinates (2 = the whole width or height), so verticals stay parallel. Bryce's
+    /// camera pan.
+    pub shift: Vec2,
 }
 
 impl Default for Camera {
@@ -24,6 +28,7 @@ impl Default for Camera {
             distance: 120.0,
             target: Vec3::new(0.0, 8.0, 0.0),
             fov_deg: 55.0,
+            shift: Vec2::ZERO,
         }
     }
 }
@@ -96,12 +101,14 @@ impl Camera {
         let (f, r, u) = self.basis();
         (
             self.position(),
-            (f + r * x * tan * aspect + u * y * tan).normalize(),
+            (f + r * (x + self.shift.x) * tan * aspect + u * (y + self.shift.y) * tan).normalize(),
         )
     }
 
     /// Aims at the centre of the box `lo..hi` from far enough away to see all of it.
     pub fn frame_bounds(&mut self, lo: Vec3, hi: Vec3) {
+        // Centred: a shifted window could miss what's being framed.
+        self.shift = Vec2::ZERO;
         self.target = (lo + hi) * 0.5;
         let r = ((hi - lo).length() * 0.5).max(1.0);
         let fit = r / (self.fov_deg.to_radians() * 0.5).sin() * Self::FRAME_MARGIN;
@@ -129,6 +136,7 @@ impl Camera {
             distance: self.distance,
             target: self.target.to_array(),
             fov_deg: self.fov_deg,
+            shift: self.shift.to_array(),
         }
     }
 
@@ -142,6 +150,7 @@ impl Camera {
             distance: finite(c.distance, d.distance).clamp(Self::MIN_DISTANCE, Self::MAX_DISTANCE),
             target: Vec3::from_array(c.target.map(|v| finite(v, 0.0))),
             fov_deg: finite(c.fov_deg, d.fov_deg).clamp(Self::MIN_FOV, Self::MAX_FOV),
+            shift: Vec2::from_array(c.shift.map(|v| finite(v, 0.0))),
         }
     }
 }
@@ -160,6 +169,24 @@ mod tests {
         let (_, right, up) = c.basis();
         assert!(c.ray(1.0, 0.0, 1.5).1.dot(right) > 0.1);
         assert!(c.ray(0.0, 1.0, 1.5).1.dot(up) > 0.1);
+    }
+
+    #[test]
+    fn a_shifted_lens_moves_the_window_not_the_view_direction() {
+        let c = Camera {
+            shift: Vec2::new(0.5, -0.25),
+            ..Camera::default()
+        };
+        let plain = Camera::default();
+        assert_eq!(c.position(), plain.position());
+        assert_eq!(c.basis(), plain.basis());
+        // A point of the shifted picture sees what the plain one sees that far over.
+        assert!((c.ray(0.0, 0.0, 1.5).1 - plain.ray(0.5, -0.25, 1.5).1).length() < 1e-6);
+        // Framing recentres; projects keep the shift.
+        assert_eq!(Camera::from_doc(&c.to_doc()).shift, c.shift);
+        let mut framed = c;
+        framed.frame_bounds(Vec3::ZERO, Vec3::ONE);
+        assert_eq!(framed.shift, Vec2::ZERO);
     }
 
     #[test]
@@ -205,6 +232,7 @@ mod tests {
             distance: 80.0,
             target: Vec3::new(1.0, 2.0, 3.0),
             fov_deg: 40.0,
+            shift: Vec2::new(0.25, -0.5),
         };
         assert_eq!(Camera::from_doc(&c.to_doc()), c);
         let bad = CameraDoc {
@@ -213,6 +241,7 @@ mod tests {
             distance: 1e9,
             target: [f32::NAN, 1.0, 2.0],
             fov_deg: 1.0,
+            shift: [f32::NAN, 0.5],
         };
         let c = Camera::from_doc(&bad);
         assert_eq!(c.yaw, Camera::default().yaw);
@@ -220,6 +249,7 @@ mod tests {
         assert_eq!(c.distance, Camera::MAX_DISTANCE);
         assert_eq!(c.target, Vec3::new(0.0, 1.0, 2.0));
         assert_eq!(c.fov_deg, Camera::MIN_FOV);
+        assert_eq!(c.shift, Vec2::new(0.0, 0.5));
     }
 
     #[test]

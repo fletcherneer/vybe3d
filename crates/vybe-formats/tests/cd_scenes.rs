@@ -48,6 +48,7 @@ fn every_scene_decodes() {
     let (mut objects, mut missing_materials, mut groups, mut linked) = (0, 0, 0, 0);
     for p in &files {
         let s = read(p);
+        assert!(s.size.is_some(), "{}: no document size", p.display());
         let what = p.display();
         // The standard views plus any saved camera positions (one may be linked into the
         // object tree instead).

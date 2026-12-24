@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use glam::{EulerRot, Mat3, Mat4, Vec3};
+use glam::{EulerRot, Mat3, Mat4, Vec2, Vec3};
 use vybe_formats::scene::{self as bryce, Kind, Matrix, transform_point};
 
 use crate::camera::Camera;
@@ -22,7 +22,7 @@ use crate::scene::{
 pub const UNIT: f32 = DEFAULT_OBJECT_SCALE;
 
 /// The shape Bryce's documents have unless set otherwise (640 × 480).
-pub const ASPECT: f32 = 4.0 / 3.0;
+pub const DEFAULT_ASPECT: f32 = 4.0 / 3.0;
 
 /// Bryce's torus radii, in its own space, to the radii of our torus mesh (whose other
 /// primitives match Bryce's unit size).
@@ -215,7 +215,7 @@ pub fn open(b: &bryce::Scene) -> Opened {
     }
     Opened {
         scene,
-        camera: b.camera().map(camera),
+        camera: b.camera().map(|c| camera(c, aspect(b.size))),
         skipped,
         terrains,
     }
@@ -391,8 +391,13 @@ pub fn decompose(m: Mat3) -> (glam::Quat, Vec3, Mat3) {
     (glam::Quat::from_mat3(&r).normalize(), scale, skew)
 }
 
+/// The picture's width over its height, from the document size.
+fn aspect(size: Option<[u32; 2]>) -> f32 {
+    size.map_or(DEFAULT_ASPECT, |[w, h]| w as f32 / h as f32)
+}
+
 /// Bryce's camera as an orbit camera looking the same way from the same place.
-pub fn camera(c: &bryce::Camera) -> Camera {
+pub fn camera(c: &bryce::Camera, aspect: f32) -> Camera {
     let eye = point(c.eye()) * UNIT;
     let forward = point(c.forward()).normalize_or(Vec3::NEG_Z);
     // Orbit cameras sit at target + (sin yaw cos pitch, sin pitch, cos yaw cos pitch) · distance.
@@ -407,9 +412,16 @@ pub fn camera(c: &bryce::Camera) -> Camera {
     }
     .clamp(Camera::MIN_FRAME_DISTANCE, Camera::MAX_FRAME_DISTANCE);
     // Bryce's field of view spans the picture's diagonal; vybe3d's is vertical.
-    let half_diagonal = (c.fov as f32 * 0.5).tan();
-    let vertical = 2.0 * (half_diagonal / (1.0 + ASPECT * ASPECT).sqrt()).atan();
+    // Zoom scales how much the picture spans: above 1 shows more, below 1 magnifies.
+    let zoom = Some(c.zoom[0] as f32)
+        .filter(|z| z.is_finite() && *z > 0.0)
+        .unwrap_or(1.0);
+    let half_diagonal = (c.fov as f32 * 0.5).tan() * zoom;
+    let vertical = 2.0 * (half_diagonal / (1.0 + aspect * aspect).sqrt()).atan();
+    // Pan moves the picture by that fraction of its width to the right and of its height down.
+    let shift = Vec2::new(-2.0 * c.pan[0] as f32, 2.0 * c.pan[1] as f32);
     Camera {
+        shift: if shift.is_finite() { shift } else { Vec2::ZERO },
         yaw,
         pitch: pitch.clamp(Camera::MIN_PITCH, Camera::MAX_PITCH),
         distance,
@@ -544,6 +556,7 @@ mod tests {
             cameras: Vec::new(),
             sky: None,
             sun: None,
+            size: None,
             materials: Vec::new(),
             textures: Vec::new(),
         };
@@ -562,6 +575,48 @@ mod tests {
                 (Some(PlaneKind::Ground), 7.5)
             ]
         );
+    }
+
+    #[test]
+    fn a_wider_picture_has_a_narrower_vertical_view() {
+        let b = bryce_camera([0.0; 3], Vec3::Z, 1.571);
+        let square = camera(&b, aspect(Some([200, 200])));
+        let wide = camera(&b, aspect(Some([400, 183])));
+        assert!(wide.fov_deg < square.fov_deg);
+        // The diagonal stays the same.
+        let diagonal =
+            |c: &Camera, a: f32| (c.fov_deg.to_radians() * 0.5).tan() * (1.0 + a * a).sqrt();
+        assert!((diagonal(&square, 1.0) - diagonal(&wide, 400.0 / 183.0)).abs() < 1e-5);
+        assert_eq!(aspect(None), DEFAULT_ASPECT);
+    }
+
+    #[test]
+    fn camera_zoom_scales_the_view() {
+        let mut b = bryce_camera([0.0; 3], Vec3::Z, 1.0);
+        let tan = |c: &Camera| (c.fov_deg.to_radians() * 0.5).tan();
+        let plain = tan(&camera(&b, DEFAULT_ASPECT));
+        b.zoom = [2.0, 2.0];
+        assert!((tan(&camera(&b, DEFAULT_ASPECT)) - 2.0 * plain).abs() < 1e-5);
+        for bad in [0.0, -1.0, f64::NAN] {
+            b.zoom = [bad, bad];
+            assert!(
+                (tan(&camera(&b, DEFAULT_ASPECT)) - plain).abs() < 1e-5,
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn camera_pan_becomes_a_lens_shift() {
+        let mut b = bryce_camera([0.0; 3], Vec3::Z, 1.0);
+        assert_eq!(camera(&b, DEFAULT_ASPECT).shift, Vec2::ZERO);
+        b.pan = [0.25, 0.1];
+        let c = camera(&b, DEFAULT_ASPECT);
+        assert_eq!(c.shift, Vec2::new(-0.5, 0.2));
+        // What was in the middle of the picture now sits a quarter of its width to the right
+        // and a tenth of its height down.
+        let ahead = c.basis().0;
+        assert!((c.ray(0.5, -0.2, DEFAULT_ASPECT).1 - ahead).length() < 1e-5);
     }
 
     #[test]
@@ -586,6 +641,7 @@ mod tests {
             cameras: Vec::new(),
             sky: None,
             sun: None,
+            size: None,
             materials: vec![(7, material)],
             textures: Vec::new(),
         };
@@ -642,7 +698,7 @@ mod tests {
     #[test]
     fn cameras_keep_their_eye_and_direction() {
         let f = Vec3::new(-1.0, -0.2, 1.0).normalize();
-        let c = camera(&bryce_camera([10.0, 3.0, -10.0], f, 1.047));
+        let c = camera(&bryce_camera([10.0, 3.0, -10.0], f, 1.047), DEFAULT_ASPECT);
         // In vybe3d's frame z changes sign.
         assert!(
             (c.position() - Vec3::new(100.0, 30.0, 100.0)).length() < 0.01,
@@ -712,6 +768,7 @@ mod tests {
             cameras: Vec::new(),
             sky: None,
             sun: None,
+            size: None,
             materials: Vec::new(),
             textures: Vec::new(),
         };

@@ -182,6 +182,20 @@ A camera is an object (its matrices place it; it looks along its own +z axis) fo
 
 The payload is 0x328 (808) bytes.
 
+**Zoom** (both values are equal in every CD camera) multiplies the tangent of the half field of
+view: above 1 shows more, below 1 magnifies. Evidence: with it, the coast of B3d_Box_anim (zoom
+2.25), old canyon's peaks (0.60) and Calypso SpaceBase's towers (1.21) fall where Bryce renders
+them. Whether zoom also scales the pan is not settled (they differ by a few pixels at most).
+
+**The picture's shape** comes from the document settings: the second entry of the `brycedocset`
+resource (416 bytes) starts with width and height as u32s, big-endian in all 54 CD scenes; their
+ratio equals the shape of Bryce's render of each (4:3, 1:1, 5:3, 1.74 and 2.19 occur). The field
+of view is along the diagonal, so the vertical angle depends on it.
+
+**Pan** slides the picture without turning the camera: by `panX` of the picture's width to the
+right and `panY` of its height down. Evidence: TheLight's camera has pan (0.256, 0.101), and its
+glass sphere sits that far right of and below where an unpanned camera puts it.
+
 ### Which camera renders
 The camera list has a fixed layout in nearly every scene: 0 is the camera object (`perspective`,
 flag 0x10000), 1–6 the orthographic views (`top`, `right`, …, FOV 0.175), 7 the Director's view

@@ -77,6 +77,7 @@ impl PreviewScene {
             distance: self.distance * r,
             target: Vec3::new(0.0, r * (1.0 - self.eye_below), 0.0),
             fov_deg: self.fov_deg,
+            shift: Default::default(),
         };
         // With yaw 0 the camera sits on +z looking down −z, so camera axes are world axes.
         let sun = self.sun.normalize_or(Vec3::Y);

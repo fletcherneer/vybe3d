@@ -162,16 +162,19 @@ impl App {
         let pos = c.position();
         let (fwd, right, up) = c.basis();
         let tan = (c.fov_deg.to_radians() * 0.5).tan();
-        let view_proj =
-            proj::perspective_infinite_reverse(c.fov_deg.to_radians(), aspect, NEAR_PLANE)
-                * look_at_mat4(pos, c.target, Vec3::Y);
+        // The lens shift slides the picture; the sky's rays start from a forward vector
+        // shifted to match.
+        let aim = fwd + right * (c.shift.x * tan * aspect) + up * (c.shift.y * tan);
+        let view_proj = Mat4::from_translation(-c.shift.extend(0.0))
+            * proj::perspective_infinite_reverse(c.fov_deg.to_radians(), aspect, NEAR_PLANE)
+            * look_at_mat4(pos, c.target, Vec3::Y);
         let v4 = |v: Vec3, w: f32| [v.x, v.y, v.z, w];
         let sd = self.sun_dir();
         let mut g = renderer::Globals {
             view_proj: view_proj.to_cols_array_2d(),
             light_vp: self.light_matrix().to_cols_array_2d(),
             cam_pos: v4(pos, 0.0),
-            cam_fwd: v4(fwd, tan),
+            cam_fwd: v4(aim, tan),
             cam_right: v4(right, aspect),
             cam_up: v4(up, self.ui_state.time),
             sun_dir: v4(sd, 1.0),

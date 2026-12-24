@@ -260,6 +260,13 @@ pub struct CameraDoc {
     pub distance: f32,
     pub target: [f32; 3],
     pub fov_deg: f32,
+    /// Version 4: lens shift; absent means none.
+    #[serde(default, skip_serializing_if = "no_shift")]
+    pub shift: [f32; 2],
+}
+
+fn no_shift(s: &[f32; 2]) -> bool {
+    *s == [0.0; 2]
 }
 
 /// An RGBA image, row-major.
@@ -735,6 +742,7 @@ mod tests {
                 distance: 80.0,
                 target: [1.0, 2.0, 3.0],
                 fov_deg: 50.0,
+                shift: [0.0; 2],
             }),
             thumbnail: thumb,
         };

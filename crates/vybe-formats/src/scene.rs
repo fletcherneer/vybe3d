@@ -15,6 +15,9 @@ use crate::texture::Texture;
 /// `p` maps to `p.x·m[0] + p.y·m[1] + p.z·m[2] + m[3]`.
 pub type Matrix = [[f64; 3]; 4];
 
+/// The largest width or height a document size is believed.
+const MAX_DOCUMENT_SIZE: u32 = 20_000;
+
 /// The identity transform.
 pub const IDENTITY: Matrix = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0; 3]];
 
@@ -226,6 +229,9 @@ pub struct Scene {
     pub cameras: Vec<Camera>,
     pub sky: Option<Sky>,
     pub sun: Option<SunLight>,
+    /// The picture's width and height as the document sets them; only their ratio matters to
+    /// the camera. `None` when the file doesn't say.
+    pub size: Option<[u32; 2]>,
     /// Every material in the file, by resource id.
     pub materials: Vec<(u32, Material)>,
     /// Every procedural texture in the file, by resource id.
@@ -539,7 +545,12 @@ pub fn read(file: &CcmfFile) -> Result<Scene> {
             _ => {}
         }
     }
+    let size = first("brycedocset")
+        .map(|r| file.entry(r.aux_entry))
+        .transpose()?
+        .and_then(|d| decode_document_size(&d));
     Ok(Scene {
+        size,
         objects,
         cameras,
         sky,
@@ -547,6 +558,21 @@ pub fn read(file: &CcmfFile) -> Result<Scene> {
         materials,
         textures,
     })
+}
+
+/// Width and height from the start of the document settings (a `brycedocset` resource's
+/// second entry). Big-endian in every CD file; a little-endian pair is accepted if the
+/// big-endian one makes no sense.
+fn decode_document_size(d: &[u8]) -> Option<[u32; 2]> {
+    let word = |o: usize| d.get(o..o + 4).and_then(|b| <[u8; 4]>::try_from(b).ok());
+    let (w, h) = (word(0)?, word(4)?);
+    let sane = |s: &[u32; 2]| s.iter().all(|v| (1..=MAX_DOCUMENT_SIZE).contains(v));
+    [
+        [u32::from_be_bytes(w), u32::from_be_bytes(h)],
+        [u32::from_le_bytes(w), u32::from_le_bytes(h)],
+    ]
+    .into_iter()
+    .find(sane)
 }
 
 fn read_object(
@@ -624,6 +650,19 @@ mod tests {
         let mut m = IDENTITY;
         m[3] = t;
         m
+    }
+
+    #[test]
+    fn document_sizes_in_either_byte_order() {
+        let pair = |a: [u8; 4], b: [u8; 4]| [a, b].concat();
+        let be = pair(400u32.to_be_bytes(), 183u32.to_be_bytes());
+        assert_eq!(decode_document_size(&be), Some([400, 183]));
+        let le = pair(640u32.to_le_bytes(), 480u32.to_le_bytes());
+        assert_eq!(decode_document_size(&le), Some([640, 480]));
+        assert_eq!(decode_document_size(&[0; 8]), None);
+        assert_eq!(decode_document_size(&[0xff; 8]), None);
+        assert_eq!(decode_document_size(&be[..7]), None);
+        assert_eq!(decode_document_size(&[]), None);
     }
 
     #[test]
@@ -730,6 +769,7 @@ mod tests {
             decode_camera(1, &data).unwrap()
         };
         let mut s = Scene {
+            size: None,
             objects: Vec::new(),
             cameras: vec![
                 cam("perspective", 0x801_0040),
