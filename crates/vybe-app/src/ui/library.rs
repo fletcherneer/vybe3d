@@ -145,10 +145,12 @@ impl App {
         };
         thumbs.start(ui.ctx(), paths);
         let mut add = None;
+        let mut model = None;
         egui::ScrollArea::vertical()
             .id_salt(kind)
             .auto_shrink(false)
             .show(ui, |ui| {
+                model = self.library_models(ui, needle, kind == AssetKind::Terrain);
                 let items: Vec<_> = self
                     .library
                     .assets
@@ -158,7 +160,13 @@ impl App {
                             && (needle.is_empty() || a.name.to_lowercase().contains(needle))
                     })
                     .collect();
-                if items.is_empty() {
+                let in_libraries = self.library.models.iter().any(|l| {
+                    l.presets.iter().any(|p| {
+                        p.terrain == (kind == AssetKind::Terrain)
+                            && (needle.is_empty() || p.name.to_lowercase().contains(needle))
+                    })
+                });
+                if items.is_empty() && !in_libraries {
                     ui.weak("Nothing matches.");
                 }
                 let (cols, cell) = grid_cells(ui.available_width());
@@ -195,6 +203,51 @@ impl App {
         if let Some(p) = add {
             self.add_file(&p);
         }
+        if let Some((l, i)) = model {
+            self.add_library_model(l, i);
+        }
+    }
+
+    /// The models (or the terrains) of the CD's object libraries, under each library's name,
+    /// with Bryce's pictures. Returns the (library, model) clicked.
+    fn library_models(
+        &mut self,
+        ui: &mut egui::Ui,
+        needle: &str,
+        terrain: bool,
+    ) -> Option<(usize, usize)> {
+        let mut clicked = None;
+        let (cols, cell) = grid_cells(ui.available_width());
+        for (li, lib) in self.library.models.iter().enumerate() {
+            let found: Vec<usize> = (0..lib.presets.len())
+                .filter(|&i| {
+                    let p = &lib.presets[i];
+                    p.terrain == terrain
+                        && (needle.is_empty() || p.name.to_lowercase().contains(needle))
+                })
+                .collect();
+            if found.is_empty() {
+                continue;
+            }
+            ui.add_space(theme::SPACE_S);
+            ui.strong(&lib.name);
+            for row in found.chunks(cols) {
+                ui.horizontal(|ui| {
+                    for &i in row {
+                        let pic = preset_thumb(&self.library.library_model_thumbs, (li, i))
+                            .map_or(TileImage::Failed, TileImage::Ready);
+                        if thumb_tile(ui, cell, pic, None)
+                            .on_hover_text(&lib.presets[i].name)
+                            .clicked()
+                        {
+                            clicked = Some((li, i));
+                        }
+                    }
+                });
+                ui.add_space(theme::SPACE_XS);
+            }
+        }
+        clicked
     }
 
     /// Bryce's sky presets; clicking one makes it the scene's sky.
@@ -439,6 +492,7 @@ mod tests {
 
     fn library(name: &str, presets: &[&str]) -> MaterialLibrary {
         PresetLibrary {
+            file: Default::default(),
             name: name.into(),
             presets: presets
                 .iter()

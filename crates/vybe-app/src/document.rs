@@ -521,6 +521,7 @@ impl App {
         };
         self.doc.scene = loaded.scene;
         library::restore_pictures(&mut self.doc.scene, &self.library.materials);
+        library::restore_clouds(&mut self.doc.scene, &self.library.skies);
         self.doc.history.reset(&self.doc.scene);
         self.doc.camera = loaded
             .camera

@@ -256,6 +256,12 @@ impl App {
             g.cumulus = rgb(s.cumulus_color, s.shadow_intensity);
             g.extra[0] = s.fog_height as f32;
         }
+        let selection = self
+            .doc
+            .scene
+            .selected
+            .map(|id| self.doc.scene.members(id))
+            .unwrap_or_default();
         let draws = self
             .doc
             .scene
@@ -266,7 +272,7 @@ impl App {
                 mesh: o.mesh.clone(),
                 model: o.matrix(),
                 shading: o.material.shading(),
-                selected: view.selection && self.doc.scene.selected == Some(o.id),
+                selected: view.selection && selection.contains(&o.id),
                 texture: self
                     .library
                     .textures
@@ -330,10 +336,12 @@ impl App {
                 .grab
                 .as_ref()
                 .zip(pointer)
-                .and_then(|(g, p)| Some((g, p, self.doc.scene.get_mut(g.object)?)));
+                .and_then(|(g, p)| Some((g, p, self.doc.scene.get(g.object)?)));
             match grabbed {
                 Some((g, p, obj)) => {
-                    obj.position = g.moved(obj.position, ray(p), p.y, camera.distance);
+                    let by = g.moved(obj.position, ray(p), p.y, camera.distance) - obj.position;
+                    let id = obj.id;
+                    self.doc.scene.translate(id, by);
                 }
                 _ if hand => self.pan_by(resp.drag_delta()),
                 _ => {

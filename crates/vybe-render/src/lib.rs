@@ -13,6 +13,7 @@ pub mod scene;
 pub mod shade;
 pub mod sky;
 pub mod surface;
+pub mod volume;
 
 use glam::Vec3;
 use rayon::prelude::*;
@@ -206,7 +207,7 @@ mod tests {
         // Straight down onto the top of the sphere: the mirror shows the sky above.
         let from = Vec3::new(0.0, 40.0, 0.0);
         let seen = scene.trace(from, -Vec3::Y, &quick(), 0, Vec3::ONE, 1.0);
-        let sky = scene.background.color(Vec3::Y);
+        let sky = scene.background.color(Vec3::ZERO, Vec3::Y);
         assert!((seen - sky).length() < 0.05, "{seen} vs {sky}");
         let off = Settings {
             reflections: false,

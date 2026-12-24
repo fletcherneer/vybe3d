@@ -8,6 +8,7 @@ use vybe_materials::Sample;
 use crate::bvh::Hit;
 use crate::scene::{RenderObject, RenderScene};
 use crate::surface::{FLAG_ADDITIVE, Surface, Textures};
+use crate::volume::FLAG_VOLUME;
 
 /// What to compute, like Bryce's render options.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -184,10 +185,27 @@ impl RenderScene {
         medium: f32,
     ) -> Vec3 {
         let Some(h) = self.hit(origin, dir) else {
-            return self.background.color(dir);
+            return self.background.color(origin, dir);
         };
-        let (s, normal) = self.surface(&h, settings);
         let view = -dir;
+        if let Some(object) = h.object.filter(|_| is_volume(h.material)) {
+            let beyond = h.point + dir * offset(h.point);
+            let entering = h.geometric.dot(dir) < 0.0;
+            let behind = if depth < settings.max_depth {
+                self.trace(beyond, dir, settings, depth + 1, weight, medium)
+            } else {
+                self.background.color(beyond, dir)
+            };
+            // The far side of a volume is nothing to see.
+            if !entering {
+                return behind;
+            }
+            let length = self.hit(beyond, dir).map_or(0.0, |exit| exit.t);
+            let matter = self.matter(object, h.point, dir, length, settings.textures);
+            let c = behind.lerp(matter.color, matter.alpha);
+            return self.background.atmosphere(c, h.t, h.point.y);
+        }
+        let (s, normal) = self.surface(&h, settings);
         // Face the viewer, as Bryce does before lighting.
         let n = if normal.dot(view) < 0.0 {
             -normal
@@ -340,7 +358,13 @@ impl RenderScene {
 
     /// What reaches `p` from a light along `dir`, `distance` away: its colour and amount after
     /// passing through whatever is in the way (zero behind anything opaque).
-    fn shadow(&self, p: Vec3, dir: Vec3, distance: f32, settings: &Settings) -> (Vec3, f32) {
+    pub(crate) fn shadow(
+        &self,
+        p: Vec3,
+        dir: Vec3,
+        distance: f32,
+        settings: &Settings,
+    ) -> (Vec3, f32) {
         let mut origin = p;
         let mut color = Vec3::ONE;
         let mut amount = 1.0;
@@ -349,6 +373,19 @@ impl RenderScene {
             let Some(h) = self.hit_within(origin, dir, left) else {
                 return (color, amount);
             };
+            if let Some(object) = h.object.filter(|_| is_volume(h.material)) {
+                let beyond = h.point + dir * offset(h.point);
+                if h.geometric.dot(dir) < 0.0 {
+                    let length = self.hit(beyond, dir).map_or(0.0, |exit| exit.t);
+                    let matter = self.matter(object, h.point, dir, length, settings.textures);
+                    amount *= 1.0 - matter.alpha;
+                    if amount <= 0.0 {
+                        return (Vec3::ZERO, 0.0);
+                    }
+                }
+                origin = beyond;
+                continue;
+            }
             let (s, n) = self.surface(&h, settings);
             if !settings.transparency || s.transparency <= 0.0 {
                 return (Vec3::ZERO, 0.0);
@@ -362,6 +399,10 @@ impl RenderScene {
         }
         (color, amount)
     }
+}
+
+fn is_volume(m: &Material) -> bool {
+    m.flags & FLAG_VOLUME != 0
 }
 
 /// `d` bent through a surface with normal `n` (facing back along `d`) at index ratio

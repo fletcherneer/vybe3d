@@ -36,8 +36,14 @@ fn drop_index(n: usize, from: usize, slot: usize) -> Option<usize> {
 impl App {
     pub(crate) fn layers_panel(&mut self, ui: &mut egui::Ui) {
         let mut actions = Vec::new();
-        let sel = self.doc.scene.selected;
-        let sel_index = sel.and_then(|id| self.doc.scene.index_of(id));
+        let layers = self.doc.scene.layers();
+        // A model is one layer, known by its first part.
+        let sel = self
+            .doc
+            .scene
+            .selected
+            .and_then(|id| self.doc.scene.members(id).first().copied());
+        let sel_index = sel.and_then(|id| layers.iter().position(|&l| l == id));
         header(ui, "Layers", |_| {});
 
         // Toolbar along the bottom edge, like a layers palette.
@@ -76,7 +82,7 @@ impl App {
                     {
                         actions.push(LayerAction::Duplicate(i));
                     }
-                    let n = self.doc.scene.objects.len();
+                    let n = layers.len();
                     let can_raise = sel_index.is_some_and(|i| i + 1 < n);
                     if icon_button(ui, Icon::Up, can_raise, "Move layer up").clicked()
                         && let (Some(id), Some(i)) = (sel, sel_index)
@@ -104,11 +110,14 @@ impl App {
             .auto_shrink(false)
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                let n = self.doc.scene.objects.len();
+                let n = layers.len();
                 // Newest layer on top, as in an image editor's layer stack.
                 let mut rows: Vec<(usize, Rect)> = Vec::with_capacity(n);
                 for i in (0..n).rev() {
-                    let rect = self.layer_row(ui, i, &mut actions);
+                    let Some(index) = self.doc.scene.index_of(layers[i]) else {
+                        continue;
+                    };
+                    let rect = self.layer_row(ui, index, &mut actions);
                     rows.push((i, rect));
                 }
                 self.sky_row(ui, &mut actions);
@@ -133,7 +142,8 @@ impl App {
                     self.doc.scene.duplicate(i);
                 }
                 LayerAction::Move { id, to } => {
-                    if let Some(from) = self.doc.scene.index_of(id) {
+                    let layers = self.doc.scene.layers();
+                    if let Some(from) = layers.iter().position(|&l| l == id) {
                         self.doc.scene.move_layer(from, to);
                     }
                 }
@@ -145,8 +155,7 @@ impl App {
         }
     }
 
-    /// One layer row: visibility, lock, swatch, name, and a delete button on hover.
-    /// One layer row (the object at list index `index`): visibility, lock, swatch, name, and a
+    /// One layer row (the object, or model, at list index `index`): visibility, lock, swatch, name, and a
     /// delete button on hover.
     fn layer_row(
         &mut self,
@@ -155,7 +164,12 @@ impl App {
         actions: &mut Vec<LayerAction>,
     ) -> Rect {
         let i = self.doc.scene.objects[index].id;
-        let selected = self.doc.scene.selected == Some(i);
+        let members = self.doc.scene.members(i);
+        let selected = self
+            .doc
+            .scene
+            .selected
+            .is_some_and(|s| members.contains(&s));
         let dragging = self.ui_state.layer_drag == Some(i);
         let (rect, resp) = ui.allocate_exact_size(
             vec2(ui.available_width(), theme::LAYER_ROW_HEIGHT),
@@ -240,9 +254,7 @@ impl App {
             Icon::Eye(o.visible),
             if o.visible { eye_col } else { theme::ICON_DIM },
         );
-        if eye_resp.clicked() {
-            o.visible = !o.visible;
-        }
+        let show = eye_resp.clicked().then_some(!o.visible);
 
         let lock_resp = ui
             .interact(lock, id.with("lock"), Sense::click())
@@ -259,22 +271,26 @@ impl App {
             };
             paint_icon(ui.painter(), lock, Icon::Lock(o.locked), c);
         }
-        if lock_resp.clicked() {
-            o.locked = !o.locked;
-        }
+        let lock_now = lock_resp.clicked().then_some(!o.locked);
 
+        let mut title = o
+            .group
+            .as_ref()
+            .map_or_else(|| o.name.clone(), |g| g.name.clone());
+        let mut renamed = false;
         if self.ui_state.renaming == Some(i) {
             let edit = ui.put(
                 name.shrink2(vec2(0.0, 5.0)),
-                egui::TextEdit::singleline(&mut o.name).id(id.with("rename")),
+                egui::TextEdit::singleline(&mut title).id(id.with("rename")),
             );
+            renamed = edit.changed() || edit.lost_focus();
             if !edit.has_focus() && !edit.lost_focus() {
                 edit.request_focus();
             }
             if edit.lost_focus() {
                 self.ui_state.renaming = None;
-                if o.name.trim().is_empty() {
-                    o.name = "Layer".into();
+                if title.trim().is_empty() {
+                    title = "Layer".into();
                 }
             }
         } else {
@@ -286,7 +302,7 @@ impl App {
                 theme::TEXT
             };
             let galley = ui.painter().layout_no_wrap(
-                o.name.clone(),
+                title.clone(),
                 egui::FontId::proportional(theme::FONT_ROW),
                 color,
             );
@@ -294,7 +310,27 @@ impl App {
             ui.painter().with_clip_rect(name).galley(pos, galley, color);
         }
 
-        if (hovered || selected) && !o.locked {
+        let locked = o.locked;
+        // The row's switches and name count for every part.
+        for &m in &members {
+            let Some(o) = self.doc.scene.get_mut(m) else {
+                continue;
+            };
+            if let Some(v) = show {
+                o.visible = v;
+            }
+            if let Some(v) = lock_now {
+                o.locked = v;
+            }
+            if renamed {
+                match &mut o.group {
+                    Some(g) => g.name = title.clone(),
+                    None => o.name = title.clone(),
+                }
+            }
+        }
+
+        if (hovered || selected) && !locked {
             let t = ui
                 .interact(trash, id.with("trash"), Sense::click())
                 .on_hover_text("Delete layer");
@@ -326,7 +362,6 @@ impl App {
             self.ui_state.layer_drag = Some(i);
             actions.push(LayerAction::Select(i));
         }
-        let locked = self.doc.scene.objects[index].locked;
         resp.on_hover_text("Click to select · double-click to rename · drag to reorder")
             .context_menu(|ui| {
                 if ui.button("Rename").clicked() {
@@ -444,7 +479,12 @@ impl App {
         let Some(id) = self.ui_state.layer_drag else {
             return;
         };
-        let Some(from) = self.doc.scene.index_of(id).filter(|_| !rows.is_empty()) else {
+        let layers = self.doc.scene.layers();
+        let Some(from) = layers
+            .iter()
+            .position(|&l| l == id)
+            .filter(|_| !rows.is_empty())
+        else {
             self.ui_state.layer_drag = None;
             return;
         };

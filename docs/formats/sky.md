@@ -69,6 +69,23 @@ The sky block starts at 0x108 with `u32 version = 2` and `u32 flags`. Offsets be
 
 Haze, fog and the dome wash are applied on top of these later in the pipeline. That part still has to be reverse engineered; the preview shader approximates it.
 
+## Cloud layers (@0x5913c0, set up at @0x58ef90)
+Only rays going up see them. Positions are in Bryce units and frame; each layer is a flat
+sheet, met at distance *t*, and sampled at
+`(u, w) = (eye + t·d + offset) · frequency · 0.00256` from the horizontal components.
+
+| layer (flag) | height | texture | third coordinate | sample point | density (clamped 0…1) |
+|---|---|---|---|---|---|
+| "cumulus" (0x20) | cloud height + 24.41 | 0x1f4 | 34.18 | (u + w/2, w) | cover + (v − ½)·amplitude |
+| "stratus" (0x40) | cloud height | 0x1f8 | 9.77 | (u + 360.3, w + 360.3) | cover + (2v − 1)·amplitude |
+
+*v* is the texture's value. The first is composited onto the sky and the second in front of
+it. Despite the names, the first takes colours worked out from the sun and fades towards the
+horizon's glow by (1 − up)², and the second is tinted with the cumulus colour, darkened where
+thick and lit at its thin edges towards the sun. vybe3d approximates the colouring: both go
+from the cirrus colour where thin to the cumulus colour where solid, dimmed when the sun is
+low. Not implemented: a further fractal break-up, whose strength isn't stored in the file.
+
 ## `C3dSunLight` (0x380 bytes)
 This class inherits from the generic object (`Obj_e*` channels 0–6, writer @0x578b60, block 0x108–0x27f; layout TBD in `object.md`) and from the light (writer @0x55e200).
 
@@ -83,7 +100,7 @@ This class inherits from the generic object (`Obj_e*` channels 0–6, writer @0x
 | 0x340 | u32 | sun block version (1) |
 | 0x344 | rgb | SunL_eDiscClr, sun disc colour |
 | 0x350 | rgb | SunL_eHaloClr, halo colour |
-| 0x35c | f64×3 | SunL_eSunVctr, unit direction to the sun |
+| 0x35c | f64×3 | SunL_eSunVctr, unit direction to the sun, in Bryce's left-handed frame (z away from the viewer). With sky flag 0x200 it's relative to the camera: x right, y up, z ahead (@0x58ef90 rotates it by the view) |
 | 0x374 | u32×3 | channel handles 11–13 |
 
 ## Library grouping

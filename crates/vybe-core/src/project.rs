@@ -35,7 +35,7 @@ use zip::write::SimpleFileOptions;
 use crate::material::ObjectMaterial;
 use crate::mesh::{Mesh, Primitive};
 use crate::plane::PlaneKind;
-use crate::scene::{Light, LightKind, Object, ObjectId, Scene, SceneSky, Source};
+use crate::scene::{Group, Light, LightKind, Object, ObjectId, Scene, SceneSky, Source};
 
 pub const EXTENSION: &str = "vybe";
 const FORMAT: &str = "vybe3d project";
@@ -43,7 +43,7 @@ const FORMAT: &str = "vybe3d project";
 /// 3 added infinite planes (`"kind": "plane"` sources), which older readers can't show.
 /// 4 added object skew (shear from scene files), `ground: false` and lights, which older
 /// readers would drop.
-const VERSION: u32 = 6;
+const VERSION: u32 = 7;
 
 const MANIFEST: &str = "manifest.json";
 const SCENE: &str = "scene.json";
@@ -168,6 +168,15 @@ struct ObjectDoc {
     visible: bool,
     #[serde(default)]
     locked: bool,
+    /// Version 7: the model this is a part of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    group: Option<GroupDoc>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct GroupDoc {
+    id: u64,
+    name: String,
 }
 
 fn yes() -> bool {
@@ -200,6 +209,12 @@ struct SkyDoc {
     preset: Option<PresetRef>,
     sky: Sky,
     sun: SunLight,
+    /// Version 7: the library scene the sky came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<String>,
+    /// Version 7: cloud textures with no library file to refer to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    clouds: Option<[Option<Texture>; 2]>,
 }
 
 impl From<&SceneSky> for SkyDoc {
@@ -208,13 +223,24 @@ impl From<&SceneSky> for SkyDoc {
             preset: s.preset.clone(),
             sky: s.sky.clone(),
             sun: s.sun.clone(),
+            origin: s.origin.clone(),
+            // A preset's or a library scene's are read back from the library.
+            clouds: (s.preset.is_none()
+                && s.origin.is_none()
+                && s.clouds.iter().any(Option::is_some))
+            .then(|| s.clouds.clone()),
         }
     }
 }
 
 impl From<SkyDoc> for SceneSky {
     fn from(d: SkyDoc) -> Self {
-        SceneSky::new(d.preset, d.sky, Some(d.sun))
+        let mut sky = SceneSky::new(d.preset, d.sky, Some(d.sun));
+        sky.origin = d.origin;
+        if let Some(clouds) = d.clouds {
+            sky.clouds = clouds.map(|t| t.filter(Texture::is_valid));
+        }
+        sky
     }
 }
 
@@ -355,6 +381,20 @@ pub fn attach_scene_textures(scene: &mut Scene, assets: &mut dyn Assets) -> Vec<
             t.attach(&mut o.material);
         }
     }
+    if let Some(sky) = &mut scene.sky
+        && let Some(path) = sky.origin.clone()
+    {
+        let found = read.remove(&path).unwrap_or_else(|| {
+            let found = assets.scene_textures(&path).ok();
+            if found.is_none() {
+                missing.push(path.clone());
+            }
+            found
+        });
+        if let Some(t) = found {
+            t.attach_clouds(sky);
+        }
+    }
     missing
 }
 
@@ -470,6 +510,10 @@ fn write_zip<W: Write + Seek>(w: W, project: &Project<'_>) -> Result<W> {
             color: None,
             visible: o.visible,
             locked: o.locked,
+            group: o.group.as_ref().map(|g| GroupDoc {
+                id: g.id,
+                name: g.name.clone(),
+            }),
         });
     }
     let doc = SceneDoc {
@@ -599,15 +643,19 @@ fn read_zip<R: Read + Seek>(r: R, assets: &mut dyn Assets) -> Result<Loaded> {
         o.material.pictures.extend(stored);
         o.visible = d.visible;
         o.locked = d.locked;
+        o.group = d.group.map(|g| Group {
+            id: g.id,
+            name: g.name,
+        });
         objects.push(o);
     }
     let mut scene = Scene::with_objects(objects);
+    scene.sky = doc.sky.map(SceneSky::from);
     for path in attach_scene_textures(&mut scene, assets) {
         if !missing.contains(&path) {
             missing.push(path);
         }
     }
-    scene.sky = doc.sky.map(SceneSky::from);
     scene.default_ground = doc.ground;
     scene.lights = doc
         .lights
@@ -1350,7 +1398,7 @@ mod tests {
         assert_eq!(ball["material"]["preset"]["id"], 3);
         let m: Manifest =
             serde_json::from_slice(&read_entry(&mut zip, MANIFEST, MAX_JSON).unwrap()).unwrap();
-        assert_eq!(m.version, 6);
+        assert_eq!(m.version, 7);
     }
 
     #[test]
@@ -1479,5 +1527,79 @@ mod tests {
         assert_eq!(l.scene.objects.len(), 4);
         assert!(l.scene.sky.is_none());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn groups_round_trip_and_older_files_have_none() {
+        let mut sc = Scene::default();
+        let parts = vec![
+            Object::new("a", Primitive::Cube.mesh(), 1.0),
+            Object::new("b", Primitive::Cube.mesh(), 1.0),
+        ];
+        let mut parts = parts;
+        parts
+            .iter_mut()
+            .for_each(|o| o.source = Source::Primitive(Primitive::Cube));
+        let first = sc.add_group("Chair", parts).unwrap();
+        let bytes = save_bytes(&sc);
+        let mut none = TestAssets { known: Vec::new() };
+        let mut loaded = read_zip(Cursor::new(&bytes), &mut none).unwrap().scene;
+        let groups = |s: &Scene| {
+            s.objects
+                .iter()
+                .map(|o| o.group.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(groups(&loaded), groups(&sc));
+        assert_eq!(loaded.members(first).len(), 2);
+        // A new group doesn't take a loaded one's id.
+        let more = vec![
+            Object::new("c", Primitive::Cube.mesh(), 1.0),
+            Object::new("d", Primitive::Cube.mesh(), 1.0),
+        ];
+        let second = loaded.add_group("Chair", more).unwrap();
+        assert_eq!(loaded.members(second).len(), 2);
+        assert_eq!(loaded.members(first).len(), 2);
+
+        let old = with_scene_json(
+            6,
+            r#"{"id":1,"name":"P","source":{"kind":"primitive","name":"Cube"},
+            "position":[0,0,0],"rotation":[0,0,0],"scale":[1,1,1],"material":{"material":{}}}"#,
+        );
+        let l = read_zip(Cursor::new(&old), &mut none).unwrap();
+        assert_eq!(l.scene.objects[0].group, None);
+    }
+
+    #[test]
+    fn cloud_textures_are_stored_only_when_no_library_file_has_them() {
+        let (textures, _) = scene_extras();
+        let mut sc = scene(&[]);
+        let sky = sc.sky.as_mut().unwrap();
+        sky.preset = None;
+        sky.sky.cloud_textures = [5, 0];
+        sky.clouds = [Some(textures[0].1.clone()), None];
+        let mut none = TestAssets { known: Vec::new() };
+        let mut load = |sc: &Scene| {
+            let bytes = save_bytes(sc);
+            read_zip(Cursor::new(&bytes), &mut none)
+                .unwrap()
+                .scene
+                .sky
+                .unwrap()
+        };
+        // From nowhere in the library: the project carries it.
+        assert_eq!(load(&sc).clouds, sc.sky.as_ref().unwrap().clouds);
+        // From a library scene: only the reference, filled back in from that file.
+        sc.sky.as_mut().unwrap().origin = Some("cd/s.br3".into());
+        assert_eq!(load(&sc).clouds, [None, None]);
+        let bytes = save_bytes(&sc);
+        let mut assets = TestAssets {
+            known: vec!["cd/s.br3"],
+        };
+        let loaded = read_zip(Cursor::new(&bytes), &mut assets).unwrap();
+        assert_eq!(
+            loaded.scene.sky.unwrap().clouds,
+            sc.sky.as_ref().unwrap().clouds
+        );
     }
 }

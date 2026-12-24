@@ -328,6 +328,7 @@ mod tests {
             textures: vec![(7, texture())],
         };
         let libs = vec![MaterialLibrary {
+            file: Default::default(),
             name: "Lib".into(),
             presets: vec![preset.clone()],
         }];
@@ -386,6 +387,7 @@ mod tests {
             )],
         };
         let libs = vec![MaterialLibrary {
+            file: Default::default(),
             name: "Lib".into(),
             presets: vec![preset.clone()],
         }];
@@ -428,6 +430,7 @@ mod tests {
             textures: vec![(3, texture())],
         };
         let libs = vec![MaterialLibrary {
+            file: Default::default(),
             name: "Lib".into(),
             presets: vec![preset.clone()],
         }];
@@ -465,6 +468,7 @@ mod tests {
             textures: vec![(3, texture())],
         };
         let libs = vec![MaterialLibrary {
+            file: Default::default(),
             name: "Lib".into(),
             presets: vec![preset.clone()],
         }];

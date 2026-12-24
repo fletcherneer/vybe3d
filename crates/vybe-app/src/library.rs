@@ -10,6 +10,7 @@ use vybe_core::scene::Scene;
 use vybe_formats::material::MaterialPreset;
 use vybe_formats::material::TextureRef;
 use vybe_formats::preview::Preview;
+use vybe_formats::scene::ModelPreset;
 use vybe_formats::sky::SkyPreset;
 
 /// A preset of any kind: what the Library panel needs to list and find one.
@@ -45,16 +46,36 @@ impl Preset for MaterialPreset {
     }
 }
 
+impl Preset for ModelPreset {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn id(&self) -> u32 {
+        self.id
+    }
+    fn preview(&self) -> Option<&Preview> {
+        self.preview.as_ref()
+    }
+}
+
 /// One preset file.
 pub struct PresetLibrary<P> {
     /// Display name, e.g. "Sky Presets" or "Metals". Unique among libraries of its kind, so a
     /// project can name the library a preset came from.
     pub name: String,
+    /// The file it was read from.
+    pub file: PathBuf,
     pub presets: Vec<P>,
 }
 
 pub type SkyLibrary = PresetLibrary<SkyPreset>;
 pub type MaterialLibrary = PresetLibrary<MaterialPreset>;
+pub type ModelLibrary = PresetLibrary<ModelPreset>;
+
+/// Loads the model lists of every object library (`.obp`) under `root`.
+pub fn load_model_libraries(root: &Path) -> (Vec<ModelLibrary>, Vec<String>) {
+    load(root, "obp", vybe_formats::scene::read_library)
+}
 
 /// The first preset named `name` (ignoring case and surrounding spaces) in any library.
 pub fn find_by_name<P: Preset>(
@@ -258,7 +279,11 @@ fn load<P>(
             .and_then(|d| CcmfFile::parse(d).map_err(|e| e.to_string()))
             .and_then(|f| read(&f).map_err(|e| e.to_string()));
         match result {
-            Ok(presets) if !presets.is_empty() => libs.push(PresetLibrary { name, presets }),
+            Ok(presets) if !presets.is_empty() => libs.push(PresetLibrary {
+                name,
+                file: p,
+                presets,
+            }),
             Ok(_) => {}
             Err(e) => errors.push(format!("{}: {e}", p.display())),
         }
@@ -305,8 +330,20 @@ fn unique_names(names: Vec<String>) -> Vec<String> {
     out
 }
 
-/// Gives materials that came from a library preset the preset's pictures again (projects store
-/// only the user's own).
+/// Gives a sky the cloud textures its preset carries, which projects don't store.
+pub fn restore_clouds(scene: &mut Scene, skies: &[SkyLibrary]) {
+    let Some(sky) = &mut scene.sky else { return };
+    let Some((l, i)) = sky.preset.as_ref().and_then(|p| find_preset(skies, p)) else {
+        return;
+    };
+    for (slot, texture) in sky.clouds.iter_mut().zip(&skies[l].presets[i].clouds) {
+        if slot.is_none() {
+            slot.clone_from(texture);
+        }
+    }
+}
+
+/// Gives materials the pictures their preset carries, which projects don't store.
 pub fn restore_pictures(scene: &mut Scene, materials: &[MaterialLibrary]) {
     for o in &mut scene.objects {
         let m = &mut o.material;
@@ -329,6 +366,7 @@ mod tests {
 
     fn materials(name: &str, flags: &[u32]) -> MaterialLibrary {
         PresetLibrary {
+            file: Default::default(),
             name: name.into(),
             presets: flags
                 .iter()
@@ -466,12 +504,14 @@ mod tests {
             name: name.into(),
             sky: Sky::default(),
             sun: None,
+            clouds: [None, None],
             preview: None,
         }
     }
 
     fn lib(name: &str, presets: &[&str]) -> SkyLibrary {
         PresetLibrary {
+            file: Default::default(),
             name: name.into(),
             presets: presets
                 .iter()
@@ -627,5 +667,16 @@ mod tests {
         if root.join(BRYCE_EXE).is_file() {
             assert!(load_texture_tables(&root).is_some(), "the user's own copy");
         }
+    }
+
+    #[test]
+    fn a_damaged_model_library_is_reported() {
+        let dir = std::env::temp_dir().join(format!("vybe-obp-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("cd/Models")).unwrap();
+        std::fs::write(dir.join("cd/Models/Gas Station.obp"), b"junk").unwrap();
+        let (libs, errors) = load_model_libraries(&dir);
+        assert!(libs.is_empty());
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

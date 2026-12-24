@@ -36,7 +36,7 @@ crates/
                Bryce's own renders, our ground truth, docs/formats/preview.md); tiff (baseline reader:
                palette/grey/RGB(A), the tiff crate can't do palette); dxf (3DFACE meshes); scene (.br3:
                object tree, placement matrices, cameras + which one renders, torus radii, embedded
-               materials/textures/sky, docs/formats/scene.md); picture (CPictTexture + C3dCImage images with
+               materials/textures/sky, and the `.obp` model libraries, docs/formats/scene.md); picture (CPictTexture + C3dCImage images with
                alpha, docs/formats/texture.md). Scenes' terrain grids, imported
                meshes and light settings are decoded too
   vybe-noise   Bryce-compatible noise tables + lattice hashes (docs/formats/noise.md)
@@ -58,15 +58,19 @@ crates/
                Mesh, CD asset scan), assets (AssetCache: shared mesh cache, `safe_join`, library-relative
                Sources), br3 (Bryce scene → Scene + Camera: z flips (Bryce is left-handed), ×10 units,
                shear → Object.skew, diagonal FOV → vertical, `default_ground` off; terrains, meshes,
-               slabs as planes and point/spot lights come across; the rest is skipped and listed). Errors: thiserror `Error` + a `Context` trait; `e.chain()` gives the full message
+               slabs as planes and point/spot lights come across, negative and intersecting objects cut their
+               group's positive ones via csg; the rest is skipped and listed; `read_model` gives one model
+               of an `.obp` library), csg (BSP-tree mesh booleans). Errors: thiserror `Error` + a `Context` trait; `e.chain()` gives the full message
   vybe-materials procedural texture evaluator (noise kernels/octaves, filters, colour maps, combination;
                docs/formats/texture.md). `Tables` come from the user's exe (`fallback()` without it).
                tests/cd_previews.rs renders every .brt preset against Bryce's own previews
                (`VYBE_TEXTURE_SHEET=<dir>` writes comparison images)
   vybe-render  CPU ray tracer (rayon) with Bryce's shading model (docs/formats/shading.md): bvh, surface
                (material + flags + textured channels → Surface), shade (trace: lighting, shadows through
-               transparent layers, reflection, refraction), scene (RenderScene from a vybe-core Scene),
-               sky (Background, shared `palette` with the viewport), mapping (texture spaces per Bryce
+               transparent layers, reflection, refraction), volume (cloud/fire materials, marched through
+               their object), scene (RenderScene from a vybe-core Scene),
+               sky (Background with haze, fog, sun and the cloud layers; shared `palette` with the
+               viewport, which draws its own simpler clouds), mapping (texture spaces per Bryce
                mapping mode, `mapping_scale`; `PictureFrame` = how pictures wrap, mirrored by
                scene.wgsl's `picture_uv`: change both together), preview (Bryce's material preview scene, measured).
                tests/cd_material_previews.rs renders every standard material preset against Bryce's

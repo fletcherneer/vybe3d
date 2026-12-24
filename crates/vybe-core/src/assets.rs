@@ -94,7 +94,7 @@ impl project::Assets for AssetCache {
             crate::error::bail!("no Bryce library is set up");
         };
         ensure!(
-            crate::br3::is_scene(Path::new(rel)),
+            crate::br3::holds_objects(Path::new(rel)),
             "{rel} isn't a scene file"
         );
         crate::br3::read_textures(&safe_join(dir, rel)?)

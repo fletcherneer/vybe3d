@@ -3,6 +3,7 @@
 
 use crate::preview::{self, Preview};
 use crate::reader::{OBJECT_HEADER, Payload};
+use crate::texture::Texture;
 use crate::{Result, Rgb};
 use vybe_ccmf::CcmfFile;
 
@@ -233,6 +234,8 @@ pub struct SkyPreset {
     pub name: String,
     pub sky: Sky,
     pub sun: Option<SunLight>,
+    /// The textures shaping the cumulus and stratus layers, where the library has them.
+    pub clouds: [Option<Texture>; 2],
     /// Bryce's own rendered thumbnail of the preset (`skyprevcimage`).
     pub preview: Option<Preview>,
 }
@@ -343,7 +346,14 @@ pub fn read_library(file: &CcmfFile) -> Result<Vec<SkyPreset>> {
             Some(i) => Some(Preview::decode(&file.resource_data(i)?, preview::SKY_SIZE)?),
             None => None,
         };
+        let mut clouds = [None, None];
+        for (slot, &id) in clouds.iter_mut().zip(&sky.cloud_textures) {
+            if let Some(t) = find("C3dTexture", id).filter(|_| id != 0) {
+                *slot = Some(Texture::decode(&file.resource_data(t)?)?);
+            }
+        }
         out.push(SkyPreset {
+            clouds,
             id: r.id,
             name,
             sky,

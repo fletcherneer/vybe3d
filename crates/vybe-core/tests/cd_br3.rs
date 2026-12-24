@@ -150,3 +150,74 @@ fn every_cd_scene_keeps_its_materials_through_a_project() {
     assert!(textured > 100, "{textured} textured objects");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn every_cd_model_opens_and_survives_a_project() {
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../re/extracted");
+    let mut libraries = Vec::new();
+    find_libraries(&data, &mut libraries);
+    if libraries.is_empty() {
+        eprintln!("skipping: no extracted CD");
+        return;
+    }
+    let mut cache = AssetCache::new(Some(data));
+    let dir = std::env::temp_dir().join(format!("vybe-br3-models-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("t.vybe");
+    let (mut models, mut parts) = (0, 0);
+    for path in libraries {
+        let ccmf = vybe_ccmf::CcmfFile::parse(std::fs::read(&path).unwrap()).unwrap();
+        for model in vybe_formats::scene::read_library(&ccmf).unwrap() {
+            assert!(!model.name.is_empty() && model.preview.is_some());
+            let objects = br3::read_model(&path, model.id, &cache.source_for(&path))
+                .unwrap_or_else(|e| panic!("{}: {}", model.name, e.chain()));
+            assert!(!objects.is_empty(), "{}: nothing in it", model.name);
+            let mut scene = vybe_core::scene::Scene::default();
+            scene.add_group(&model.name, objects);
+            let (lo, hi) = scene.visible_bounds().unwrap();
+            assert!(
+                lo.y.abs() < 0.01 && (hi - lo).max_element() < 2000.0,
+                "{}: {lo} {hi}",
+                model.name
+            );
+            let project = project::Project {
+                scene: &scene,
+                camera: None,
+                thumbnail: None,
+            };
+            project::save(&file, &project).unwrap();
+            let loaded = project::load(&file, &mut cache).unwrap();
+            assert!(
+                loaded.missing.is_empty(),
+                "{}: {:?}",
+                model.name,
+                loaded.missing
+            );
+            for (a, b) in scene.objects.iter().zip(&loaded.scene.objects) {
+                assert_eq!(a.material, b.material, "{}: {}", model.name, a.name);
+                assert_eq!(a.group, b.group, "{}", model.name);
+                assert_eq!(
+                    a.mesh.positions, b.mesh.positions,
+                    "{}: {}",
+                    model.name, a.name
+                );
+            }
+            models += 1;
+            parts += scene.objects.len();
+        }
+    }
+    println!("{models} models, {parts} parts");
+    assert!(models > 200, "{models} models");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn find_libraries(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            find_libraries(&p, out);
+        } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("obp")) {
+            out.push(p);
+        }
+    }
+}

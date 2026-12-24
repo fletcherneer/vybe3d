@@ -6,6 +6,7 @@
 pub mod assets;
 pub mod br3;
 pub mod camera;
+pub mod csg;
 pub mod error;
 pub mod import;
 pub mod material;

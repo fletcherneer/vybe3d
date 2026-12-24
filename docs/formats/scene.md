@@ -95,9 +95,29 @@ F·L·F with F = diag(1, 1, −1), which keeps rotations proper and shapes unmir
 as right-handed, every render comes out as the mirror image of Bryce's (AnimateTutor's umbrella
 and floats on the left instead of the right).
 
-Primitives are unit-sized in their own space: sphere radius 1, cube ±1, cylinder and cone
-y −1…1 with radius 1, matching Bryce's renders once placed as above (AnimateTutor's umbrella
-cone, sphere and floats line up to a few pixels at 640 × 480).
+Primitives in their own space: sphere radius 1, cylinder and cone y −1…1 with radius 1
+(AnimateTutor's umbrella cone, sphere and floats line up with Bryce's render to a few pixels at
+640 × 480), but the **cube spans ±0.5**. Evidence for the cube: in the Boolean Arches model,
+the cubes and cylinders that cut its openings have matching sizes only then (a cylinder of
+radius 1.52 and half-length 2.56 over a cube scaled 3.03 × 3.03 × 5.12), and 17 cubes in CD
+scenes rest exactly on the ground at that size, none at ±1.
+
+### Booleans
+Bits of the flags word at 0x110 say what an object does within its group: 0x08 positive,
+0x10 negative, 0x20 intersect, none of them neutral. A negative member's volume is taken from
+the group's positive members, and an intersect member limits them to its volume; neutral
+members are left alone, and negative and intersect members aren't drawn. Members may be
+groups, which are evaluated the same way first. vybe3d gives a cut face its positive object's
+material. Evidence: the model libraries' previews (the Wagon Wheel's rim is a cylinder less a
+smaller negative one; the Wrench's jaws are negative groups).
+
+### Object libraries (`.obp`)
+Each model has one `C3dRootObjList`; its `objpresetdesc` (the name, NUL-terminated) and
+`objprevcimage` (Bryce's 96 × 96 picture of it) share that resource id. Ids are unique only
+within a model: a model's resources are written together, ending with its `objpresetdesc`, so
+they are the ones whose data entry lies after the previous description's and no later than its
+own. A few resources of a model saved again lie further back (the Umbrella's group in the
+installed program's `Tutorial.obp`), so ids a model lacks are looked up in the rest of the file.
 
 ### Imported meshes: `C3dTriMeshType2`
 After the common object header and shape block, at 0x280 (all 166 on the CD, in scenes and

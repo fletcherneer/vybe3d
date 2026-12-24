@@ -18,6 +18,7 @@ use vybe_materials::{Env, Sample, Tables, TextureEval};
 use crate::bvh::{Bvh, Triangle};
 use crate::mapping::{MappingSpace, PictureFrame, bounds, texture_point};
 use crate::sky::Background;
+use crate::volume::FLAG_VOLUME;
 
 /// Sky flag: the sky's colour also lights surfaces from above (`docs/formats/sky.md`).
 const SKY_LIGHT_FLAG: u32 = 0x100;
@@ -50,7 +51,7 @@ pub(crate) struct RenderObject {
     textures: Vec<ObjectTexture>,
     pictures: Vec<(TextureRef, Picture)>,
     /// The basic shape it is, for wrapping pictures around it.
-    shape: Option<Primitive>,
+    pub shape: Option<Primitive>,
     /// The object's scale, for world mappings of pictures.
     scale: Vec3,
     /// An infinite plane, which tiles pictures.
@@ -262,7 +263,11 @@ impl RenderScene {
                 .filter(|l| l.visible)
                 .map(RenderLight::new)
                 .collect(),
-            background: scene.sky.as_ref().map(Background::new).unwrap_or_default(),
+            background: scene
+                .sky
+                .as_ref()
+                .map(|s| Background::new(s).with_clouds(s, &tables))
+                .unwrap_or_default(),
             tables,
         }
     }
@@ -279,6 +284,8 @@ impl RenderScene {
     }
 
     /// Every texture `object`'s material uses, evaluated at world point `p` with normal `n`.
+    /// Inside a volume, the textures' altitude is measured from the object's middle (matched
+    /// against Bryce's render of its fire, which is altitude filtered).
     pub(crate) fn sample_textures(
         &self,
         object: &RenderObject,
@@ -291,7 +298,14 @@ impl RenderScene {
         let local = object.to_object.transform_point3(p);
         let span = (object.local_max - object.local_min).max(Vec3::splat(1e-6));
         let env = Env {
-            altitude: f64::from(((local.y - object.local_min.y) / span.y).clamp(0.0, 1.0)),
+            altitude: f64::from(
+                ((local.y - object.local_min.y) / span.y).clamp(0.0, 1.0)
+                    - if object.material.flags & FLAG_VOLUME != 0 {
+                        0.5
+                    } else {
+                        0.0
+                    },
+            ),
             slope: f64::from((1.0 - n.y.abs()).clamp(0.0, 1.0)),
             orientation: f64::from(n.z.atan2(n.x) / std::f32::consts::TAU + 0.5),
         };

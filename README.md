@@ -34,7 +34,8 @@ What works today:
   **Add picture…** in Properties. Wrap it around the shape or lay it flat, choose how many times
   it repeats, and cut away its transparent parts. It shows in the viewport and in renders.
   Materials that come with picture textures draw theirs too
-- **Shapes and models:** built-in primitives, the CD's models and terrain maps, and your own
+- **Shapes and models:** built-in primitives, the CD's models (including its libraries of
+  ready-made objects, which move as one) and terrain maps, and your own
   OBJ, DXF and greyscale TIFF files
 - **Infinite planes:** ground, water and cloud planes that run to the horizon, from Shapes →
   Infinite planes. A cloud plane starts with a Clouds & Fogs material and casts soft cloud
@@ -49,9 +50,11 @@ What works today:
 - **Viewport:** a real-time preview with shadows (not Bryce's renderer)
 - **Ray-traced rendering:** Render → Render (Ctrl+R) ray traces the view on the CPU using
   Bryce's shading: highlights, reflections, glass that bends light, see-through shadows and
-  textured channels. Esc goes back to the live view. Tested against Bryce's own material previews
+  textured channels. Cloud, fire and smoke materials fill their object (the live view shows
+  it solid). Esc goes back to the live view. Tested against Bryce's own material previews
   and close to most of them. Radial lights and spotlights from Bryce scenes light the render
-  (vybe3d can't add lights itself yet). Sky lighting and haze are simpler than Bryce's, and soft
+  (vybe3d can't add lights itself yet). Cloud layers use the sky's own cloud textures. Sky colours, lighting
+  and haze are simpler than Bryce's, and soft
   shadows and blurred reflections aren't done yet
 - **Image export:** save the view as a PNG at up to 8K, ray traced or preview quality, from
   File → Export Image… or the command line
@@ -65,7 +68,7 @@ What works today:
 Still to come, roughly in this order:
 
 - The Material Lab and the texture editor
-- Volume materials (cloud and smoke filling an object)
+- The other volume materials (shapes cut from solid textures, visible light beams)
 - Terrain editing
 - The rest of the renderer: Bryce's sky and haze, lights, soft shadows, anti-aliasing options
 - Animation and video export

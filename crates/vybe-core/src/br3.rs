@@ -11,9 +11,11 @@ use glam::{EulerRot, Mat3, Mat4, Vec2, Vec3};
 use vybe_formats::material::TextureRef;
 use vybe_formats::picture::Picture;
 use vybe_formats::scene::{self as bryce, Kind, Matrix, transform_point};
+use vybe_formats::sky::flag;
 use vybe_formats::texture::Texture;
 
 use crate::camera::Camera;
+use crate::csg::{self, Op};
 use crate::material::ObjectMaterial;
 use crate::mesh::{Mesh, Primitive};
 use crate::plane::PlaneKind;
@@ -52,6 +54,9 @@ impl Opened {
     /// its data, when `file` says it's in the library: projects never copy CD data. A scene
     /// from anywhere else is the user's own, and they stay embedded, as imported models do.
     pub fn link(&mut self, file: &Source) {
+        if let (Source::Library(rel), Some(sky)) = (file, &mut self.scene.sky) {
+            sky.origin = Some(rel.clone());
+        }
         let Source::Library(rel) = file else {
             return;
         };
@@ -69,24 +74,180 @@ impl Opened {
     }
 }
 
+/// The file extension of object libraries.
+const LIBRARY_EXTENSION: &str = "obp";
+
+/// Splits `…/x.obp@7` into the library file and the model's id.
+fn model_reference(path: &std::path::Path) -> Option<(std::path::PathBuf, u32)> {
+    let (file, id) = path.to_str()?.rsplit_once('@')?;
+    let file = std::path::PathBuf::from(file);
+    let is_library = file
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case(LIBRARY_EXTENSION));
+    is_library.then_some((file, id.parse().ok()?))
+}
+
+/// Whether `path` names something whose objects projects can refer to: a scene, or one model
+/// of an object library (`x.obp@<model id>`).
+pub fn holds_objects(path: &std::path::Path) -> bool {
+    is_scene(path) || model_reference(path).is_some()
+}
+
 /// Splits a reference made by [`Opened::link`] into the scene file and the terrain's
 /// id. `None` for any other path.
 pub fn geometry_reference(rel: &str) -> Option<(&str, u32)> {
     let (file, id) = rel.rsplit_once('#')?;
-    Some((file, id.parse().ok()?)).filter(|(f, _)| is_scene(std::path::Path::new(f)))
+    Some((file, id.parse().ok()?)).filter(|(f, _)| holds_objects(std::path::Path::new(f)))
 }
 
-/// The geometry of the terrain or mesh with `id` in the scene file at `path`.
+/// The geometry of the terrain, mesh or cut shape with `id` in the file at `path`.
 pub fn read_geometry(path: &std::path::Path, id: u32) -> crate::Result<Arc<Mesh>> {
     let scene = decode_file(path)?;
-    let found = scene.flatten().into_iter().find(|(o, _)| o.id == id);
-    match found {
-        Some((o, _)) if o.terrain.is_some() => {
-            Ok(terrain_mesh(o.terrain.as_ref().expect("checked")))
-        }
-        Some((o, _)) if o.mesh.is_some() => Ok(triangle_mesh(o.mesh.as_ref().expect("checked"))),
-        _ => crate::error::bail!("{} has no geometry {id}", path.display()),
+    let found = parts(&scene.objects)
+        .into_iter()
+        .find(|p| p.object.id == id);
+    match found.as_ref().and_then(Part::solid) {
+        Some(o) => Ok(o.mesh),
+        None => crate::error::bail!("{} has no geometry {id}", path.display()),
     }
+}
+
+/// Bryce's cube spans ±0.5 in its own space, where its other primitives (and vybe3d's cube)
+/// span ±1.
+const CUBE_SIZE: f32 = 0.5;
+
+/// Object attribute bits (the flags word at 0x110) that make booleans within a group.
+const POSITIVE: u32 = 0x08;
+const NEGATIVE: u32 = 0x10;
+const INTERSECT: u32 = 0x20;
+
+/// An object with its place in the world, and what its group's negative and intersecting
+/// members cut from it.
+#[derive(Clone)]
+struct Part<'a> {
+    object: &'a bryce::Object,
+    world: Matrix,
+    cuts: Vec<(Op, Part<'a>)>,
+}
+
+/// Every object to show or light the scene with. Negative and intersecting objects aren't
+/// listed: they're recorded on the positive parts of their group.
+fn parts(objects: &[bryce::Object]) -> Vec<Part<'_>> {
+    fn role(o: &bryce::Object) -> Option<Op> {
+        if o.flags2 & NEGATIVE != 0 {
+            Some(Op::Subtract)
+        } else if o.flags2 & INTERSECT != 0 {
+            Some(Op::Intersect)
+        } else {
+            None
+        }
+    }
+    fn walk<'a>(o: &'a bryce::Object, parent: &Matrix) -> Vec<Part<'a>> {
+        let world = bryce::compose(&o.local(), parent);
+        let mut out = vec![Part {
+            object: o,
+            world,
+            cuts: Vec::new(),
+        }];
+        out.extend(group(&o.children, &world));
+        out
+    }
+    fn group<'a>(members: &'a [bryce::Object], parent: &Matrix) -> Vec<Part<'a>> {
+        let (mut shown, mut cutters) = (Vec::new(), Vec::new());
+        for o in members {
+            match role(o) {
+                Some(op) => cutters.extend(walk(o, parent).into_iter().map(|p| (op, p))),
+                None => {
+                    let cut = o.flags2 & POSITIVE != 0;
+                    shown.extend(walk(o, parent).into_iter().map(|p| (cut, p)));
+                }
+            }
+        }
+        // Flat containers have nothing to cut with.
+        cutters.retain(|(_, p)| !matches!(p.object.kind, Kind::Group));
+        shown
+            .into_iter()
+            .map(|(cut, mut p)| {
+                if cut {
+                    p.cuts.extend(cutters.iter().cloned());
+                }
+                p
+            })
+            .collect()
+    }
+    group(objects, &bryce::IDENTITY)
+}
+
+impl Part<'_> {
+    /// The object as vybe3d shows it: its shape, place and cuts (not its material). `None` if
+    /// it isn't a solid or surface, or nothing is left of it. A cut shape keeps no
+    /// [`crate::scene::Source`] of its own; it's linked by id.
+    fn solid(&self) -> Option<Object> {
+        let mut obj = shape(self.object, &self.world)?;
+        if self.cuts.is_empty() {
+            return Some(obj);
+        }
+        let to_base = obj.matrix().inverse();
+        let cuts: Vec<_> = self
+            .cuts
+            .iter()
+            .filter_map(|(op, c)| {
+                let c = c.solid()?;
+                Some((*op, c.mesh.clone(), to_base * c.matrix()))
+            })
+            .collect();
+        obj.mesh = csg::cut(&obj.mesh, &cuts)?;
+        obj.source = crate::scene::Source::Embedded;
+        Some(obj)
+    }
+}
+
+/// The uncut shape of a primitive, terrain or imported mesh, placed by `m`.
+fn shape(o: &bryce::Object, m: &Matrix) -> Option<Object> {
+    let primitive = match &o.kind {
+        Kind::Cube => Primitive::Cube,
+        Kind::Sphere => Primitive::Sphere,
+        Kind::Cone => Primitive::Cone,
+        Kind::Cylinder => Primitive::Cylinder,
+        Kind::Torus => Primitive::Torus,
+        Kind::Pyramid => Primitive::Pyramid,
+        Kind::Disc => Primitive::Disc,
+        Kind::Square => Primitive::Square,
+        Kind::Terrain => {
+            let t = o.terrain.as_ref()?;
+            let mut obj = Object::new(o.name.clone(), terrain_mesh(t), 1.0);
+            obj.source = crate::scene::Source::Embedded;
+            place(&mut obj, &bryce::compose(&terrain_frame(t), m));
+            return Some(obj);
+        }
+        Kind::Mesh => {
+            let t = o.mesh.as_ref().filter(|t| !t.faces.is_empty())?;
+            let mut obj = Object::new(o.name.clone(), triangle_mesh(t), 1.0);
+            obj.source = crate::scene::Source::Embedded;
+            place(&mut obj, m);
+            return Some(obj);
+        }
+        _ => return None,
+    };
+    let mut obj = match o.torus {
+        // A reshaped torus has geometry of its own (kept in the project when saved).
+        Some([tube, ring]) => {
+            let mesh = crate::mesh::torus(ring as f32 * TORUS_SCALE, tube as f32 * TORUS_SCALE);
+            let mut t = Object::new(o.name.clone(), mesh, 1.0);
+            t.source = crate::scene::Source::Embedded;
+            t
+        }
+        None => {
+            let mut p = Object::new(o.name.clone(), primitive.mesh(), 1.0);
+            p.source = crate::scene::Source::Primitive(primitive);
+            p
+        }
+    };
+    place(&mut obj, m);
+    if o.kind == Kind::Cube {
+        obj.scale *= CUBE_SIZE;
+    }
+    Some(obj)
 }
 
 /// The file extension of Bryce scenes.
@@ -106,31 +267,58 @@ pub fn read_file(path: &std::path::Path) -> crate::Result<Opened> {
 fn decode_file(path: &std::path::Path) -> crate::Result<bryce::Scene> {
     use crate::Context;
     let what = || format!("can't open {}", path.display());
-    let data = std::fs::read(path).with_context(what)?;
+    let model = model_reference(path);
+    let data = std::fs::read(model.as_ref().map_or(path, |(f, _)| f)).with_context(what)?;
     let file = vybe_ccmf::CcmfFile::parse(data)
         .map_err(vybe_formats::Error::from)
         .with_context(what)?;
-    bryce::read(&file).with_context(what)
+    match model {
+        Some((_, id)) => bryce::read_model(&file, id),
+        None => bryce::read(&file),
+    }
+    .with_context(what)
 }
 
 /// Converts a decoded Bryce scene.
 pub fn open(b: &bryce::Scene) -> Opened {
-    let sky = b.sky.clone().map(|s| SceneSky::new(None, s, b.sun.clone()));
+    let sky = b.sky.clone().map(|s| {
+        let mut sky = SceneSky::new(None, s, b.sun.clone());
+        sky.clouds = sky.sky.cloud_textures.map(|id| b.texture(id).cloned());
+        sky
+    });
     let mut scene = Scene::default();
     scene.sky = sky;
     scene.default_ground = false;
+    let mut out = convert(b, parts(&b.objects), scene);
+    out.camera = b.camera().map(|c| camera(c, aspect(b.size)));
+    if let (Some(sky), Some(camera)) = (&mut out.scene.sky, &out.camera) {
+        unlink_sun(sky, camera);
+    }
+    out
+}
+
+/// Some skies give the sun's direction relative to the camera (x right, y up, z ahead), so it
+/// keeps its place in the picture. vybe3d can't follow the camera yet: the direction is turned
+/// into the world's once, for the scene's own camera.
+fn unlink_sun(sky: &mut SceneSky, camera: &Camera) {
+    if !sky.sky.has(flag::SUN_LINKED_TO_VIEW) {
+        return;
+    }
+    let [x, y, z] = sky.sun.direction.map(|v| v as f32);
+    let (forward, right, up) = camera.basis();
+    let world = right * x + up * y + forward * z;
+    // Stored in Bryce's frame, like any sun.
+    sky.sun.direction = [world.x, world.y, -world.z].map(f64::from);
+    sky.sky.set(flag::SUN_LINKED_TO_VIEW, false);
+}
+
+/// Adds the parts of `b` to `scene`.
+fn convert(b: &bryce::Scene, parts: Vec<Part>, mut scene: Scene) -> Opened {
     let mut skipped = Vec::new();
     let mut linked = Vec::new();
-    for (o, m) in b.flatten() {
-        let primitive = match &o.kind {
-            Kind::Cube => Primitive::Cube,
-            Kind::Sphere => Primitive::Sphere,
-            Kind::Cone => Primitive::Cone,
-            Kind::Cylinder => Primitive::Cylinder,
-            Kind::Torus => Primitive::Torus,
-            Kind::Pyramid => Primitive::Pyramid,
-            Kind::Disc => Primitive::Disc,
-            Kind::Square => Primitive::Square,
+    for part in parts {
+        let (o, m) = (part.object, part.world);
+        match &o.kind {
             Kind::Plane | Kind::Slab => {
                 // A slab is a thick plane (y −1..1 in its own space): seen from above, the
                 // plane at its top. They're water on the CD unless named otherwise.
@@ -156,31 +344,20 @@ pub fn open(b: &bryce::Scene) -> Opened {
             }
             // Containers and helpers: their members are already in the walk.
             Kind::Group | Kind::Camera | Kind::Path => continue,
-            Kind::Terrain => {
-                let Some(t) = &o.terrain else { continue };
-                let mut obj = Object::new(o.name.clone(), terrain_mesh(t), 1.0);
-                obj.source = crate::scene::Source::Embedded;
-                place(&mut obj, &bryce::compose(&terrain_frame(t), &m));
-                if let Some(mat) = material(b, o) {
-                    obj.material = mat;
-                }
-                linked.push((scene.add(obj), o.id));
+            Kind::Mesh if o.mesh.as_ref().is_none_or(|t| t.faces.is_empty()) => {
+                skipped.push((o.name.clone(), "empty meshes aren't shown"));
                 continue;
             }
-            Kind::Mesh => {
-                let Some(t) = o.mesh.as_ref().filter(|t| !t.faces.is_empty()) else {
-                    skipped.push((o.name.clone(), "empty meshes aren't shown"));
-                    continue;
-                };
-                let mut obj = Object::new(o.name.clone(), triangle_mesh(t), 1.0);
-                obj.source = crate::scene::Source::Embedded;
-                place(&mut obj, &m);
-                if let Some(mat) = material(b, o) {
-                    obj.material = mat;
-                }
-                linked.push((scene.add(obj), o.id));
-                continue;
-            }
+            Kind::Terrain
+            | Kind::Mesh
+            | Kind::Cube
+            | Kind::Sphere
+            | Kind::Cone
+            | Kind::Cylinder
+            | Kind::Torus
+            | Kind::Pyramid
+            | Kind::Disc
+            | Kind::Square => {}
             Kind::Light(class) => {
                 let kind = match (class.as_str(), &o.light) {
                     ("C3dSphereLight", Some(_)) => LightKind::Point,
@@ -212,29 +389,22 @@ pub fn open(b: &bryce::Scene) -> Opened {
                 continue;
             }
         };
-        let mut obj = match o.torus {
-            // A reshaped torus has geometry of its own (kept in the project when saved).
-            Some([tube, ring]) => {
-                let mesh = crate::mesh::torus(ring as f32 * TORUS_SCALE, tube as f32 * TORUS_SCALE);
-                let mut t = Object::new(o.name.clone(), mesh, 1.0);
-                t.source = crate::scene::Source::Embedded;
-                t
-            }
-            None => {
-                let mut p = Object::new(o.name.clone(), primitive.mesh(), 1.0);
-                p.source = crate::scene::Source::Primitive(primitive);
-                p
-            }
+        let Some(mut obj) = part.solid() else {
+            continue;
         };
-        place(&mut obj, &m);
         if let Some(mat) = material(b, o) {
             obj.material = mat;
         }
-        scene.add(obj);
+        // Shapes with geometry of their own are read back from the file by id.
+        let own = !part.cuts.is_empty() || matches!(o.kind, Kind::Terrain | Kind::Mesh);
+        let id = scene.add(obj);
+        if own {
+            linked.push((id, o.id));
+        }
     }
     Opened {
         scene,
-        camera: b.camera().map(|c| camera(c, aspect(b.size))),
+        camera: None,
         skipped,
         linked,
     }
@@ -266,6 +436,28 @@ fn triangle_mesh(t: &bryce::TriMesh) -> Arc<Mesh> {
         }
     }
     Mesh::new(positions, Some(normals), None, indices)
+}
+
+/// One model of an object library as objects standing on the ground at the middle of the world,
+/// ready to add as a group. `file` is how a project refers to the library file.
+pub fn read_model(path: &std::path::Path, id: u32, file: &Source) -> crate::Result<Vec<Object>> {
+    let mut reference = path.as_os_str().to_owned();
+    reference.push(format!("@{id}"));
+    let model = decode_file(std::path::Path::new(&reference))?;
+    let mut opened = convert(&model, parts(&model.objects), Scene::default());
+    if let Source::Library(rel) = file {
+        opened.link(&Source::Library(format!("{rel}@{id}")));
+    }
+    let mut parts = opened.scene.objects;
+    let bounds = parts
+        .iter()
+        .map(Object::bounds)
+        .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)));
+    if let Some((lo, hi)) = bounds {
+        let base = Vec3::new((lo.x + hi.x) * 0.5, lo.y, (lo.z + hi.z) * 0.5);
+        parts.iter_mut().for_each(|o| o.position -= base);
+    }
+    Ok(parts)
 }
 
 /// A terrain's mesh: the grid at its own resolution, as Bryce renders it (flat triangles, fixed
@@ -357,6 +549,19 @@ pub struct SceneTextures {
 impl SceneTextures {
     pub fn new(textures: Vec<(u32, Texture)>, pictures: Vec<(u32, Picture)>) -> Self {
         Self { textures, pictures }
+    }
+
+    /// Gives a library scene's sky its cloud textures.
+    pub fn attach_clouds(&self, sky: &mut SceneSky) {
+        for (slot, id) in sky.clouds.iter_mut().zip(sky.sky.cloud_textures) {
+            if slot.is_none() && id != 0 {
+                *slot = self
+                    .textures
+                    .iter()
+                    .find(|(i, _)| *i == id)
+                    .map(|(_, t)| t.clone());
+            }
+        }
     }
 
     /// Gives `m` the ones its channels use. One that isn't in the file is left out.
@@ -859,12 +1064,19 @@ mod tests {
             geometry_reference("cd/a #1/x.BR3#42"),
             Some(("cd/a #1/x.BR3", 42))
         );
+        assert_eq!(
+            geometry_reference("cd/x.obp@7#42"),
+            Some(("cd/x.obp@7", 42))
+        );
         for other in [
             "cd/x.br3",
             "cd/x.obj#4",
             "cd/x.br3#",
             "cd/x.br3#-1",
             "cd/x#1.tif",
+            "cd/x.obp#4",
+            "cd/x.obp@#4",
+            "cd/x.obj@1#4",
         ] {
             assert_eq!(geometry_reference(other), None, "{other}");
         }
@@ -931,5 +1143,141 @@ mod tests {
         };
         let o = open(&b);
         assert!(o.scene.objects.is_empty() && o.camera.is_none() && o.skipped.is_empty());
+    }
+
+    fn member(kind: Kind, flags2: u32, scale: [f64; 3], at: [f64; 3]) -> bryce::Object {
+        let mut o = bryce_camera([0.0; 3], Vec3::Z, 1.0).body;
+        o.kind = kind;
+        o.flags2 = flags2;
+        o.placement = [
+            [scale[0], 0.0, 0.0],
+            [0.0, scale[1], 0.0],
+            [0.0, 0.0, scale[2]],
+            at,
+        ];
+        o
+    }
+
+    fn document(objects: Vec<bryce::Object>) -> bryce::Scene {
+        bryce::Scene {
+            objects,
+            cameras: Vec::new(),
+            size: None,
+            sky: None,
+            sun: None,
+            materials: Vec::new(),
+            textures: Vec::new(),
+            pictures: Vec::new(),
+        }
+    }
+
+    fn volume(o: &Object) -> f32 {
+        let m = o.matrix();
+        o.mesh
+            .indices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|t| {
+                let [a, b, c] =
+                    [0, 1, 2].map(|i| m.transform_point3(o.mesh.positions[t[i] as usize]));
+                a.dot(b.cross(c)) / 6.0
+            })
+            .sum()
+    }
+
+    #[test]
+    fn bryces_cube_is_half_the_size_of_its_other_primitives() {
+        let cube = member(Kind::Cube, 0, [2.0; 3], [0.0; 3]);
+        let ball = member(Kind::Sphere, 0, [2.0; 3], [0.0; 3]);
+        let o = open(&document(vec![cube, ball]));
+        let [cube, ball] = [0, 1].map(|i| o.scene.objects[i].bounds());
+        assert!((cube.1.x - UNIT).abs() < 1e-3, "{}", cube.1);
+        assert!((ball.1.x - 2.0 * UNIT).abs() < 0.05, "{}", ball.1);
+    }
+
+    #[test]
+    fn negative_and_intersecting_members_cut_the_positive_ones() {
+        let solid = member(Kind::Cube, POSITIVE, [2.0; 3], [0.0; 3]);
+        let hole = member(Kind::Cube, NEGATIVE, [1.0, 4.0, 1.0], [0.0; 3]);
+        let half = member(Kind::Cube, INTERSECT, [2.0; 3], [1.0, 0.0, 0.0]);
+        let neutral = member(Kind::Cube, 0, [2.0; 3], [0.0; 3]);
+        let mut group = member(Kind::Group, 0, [1.0; 3], [0.0; 3]);
+        let whole = 8.0 * UNIT.powi(3);
+
+        group.children = vec![solid.clone(), hole.clone(), neutral.clone()];
+        let o = open(&document(vec![group.clone()]));
+        assert_eq!(o.scene.objects.len(), 2, "the cutter isn't shown");
+        let cut = &o.scene.objects[0];
+        assert_eq!(cut.source, Source::Embedded);
+        assert!((volume(cut) - whole * 0.75).abs() < 1.0, "{}", volume(cut));
+        assert!((volume(&o.scene.objects[1]) - whole).abs() < 1.0, "neutral");
+        assert_eq!(o.linked.len(), 1, "a cut shape is linked to the file");
+
+        group.children = vec![solid.clone(), half];
+        let o = open(&document(vec![group.clone()]));
+        assert!((volume(&o.scene.objects[0]) - whole * 0.5).abs() < 1.0);
+
+        // A negative group takes away everything positive in it.
+        let mut holes = member(Kind::Group, NEGATIVE, [1.0; 3], [0.0; 3]);
+        holes.children = vec![member(Kind::Cube, POSITIVE, [1.0, 4.0, 1.0], [0.0; 3])];
+        group.children = vec![solid, holes];
+        let o = open(&document(vec![group.clone()]));
+        assert!((volume(&o.scene.objects[0]) - whole * 0.75).abs() < 1.0);
+
+        // With nothing positive to cut, there's nothing to show.
+        group.children = vec![hole];
+        assert!(open(&document(vec![group])).scene.objects.is_empty());
+    }
+
+    #[test]
+    fn library_model_references() {
+        let p = std::path::Path::new;
+        assert!(holds_objects(p("cd/Misc.OBP@12")));
+        for other in ["cd/Misc.obp", "cd/Misc.obp@", "cd/Misc.obp@x", "cd/x.br3@1"] {
+            assert!(!holds_objects(p(other)), "{other}");
+        }
+        assert!(read_model(p("/no/such.obp"), 1, &Source::Embedded).is_err());
+    }
+
+    #[test]
+    fn a_sun_linked_to_the_view_is_placed_by_the_camera() {
+        let mut sky = SceneSky::new(None, Default::default(), None);
+        sky.sun.direction = [0.0, 0.0, 1.0];
+        let camera = Camera {
+            yaw: std::f32::consts::FRAC_PI_2,
+            pitch: 0.0,
+            ..Camera::default()
+        };
+        let before = sky.clone();
+        unlink_sun(&mut sky, &camera);
+        assert_eq!(sky, before, "not linked: left alone");
+        sky.sky.set(flag::SUN_LINKED_TO_VIEW, true);
+        unlink_sun(&mut sky, &camera);
+        // Straight ahead of the camera.
+        assert!((sky.sun_dir() - camera.basis().0).length() < 1e-5);
+        assert!(!sky.sky.has(flag::SUN_LINKED_TO_VIEW));
+    }
+
+    #[test]
+    fn library_scenes_refer_to_their_clouds_and_others_carry_them() {
+        let texture = Texture {
+            components: vec![Default::default()],
+            ..Texture::default()
+        };
+        let mut sky = SceneSky::new(None, Default::default(), None);
+        sky.sky.cloud_textures = [9, 0];
+        SceneTextures::new(vec![(9, texture.clone())], Vec::new()).attach_clouds(&mut sky);
+        assert_eq!(sky.clouds, [Some(texture), None]);
+
+        let mut o = Opened {
+            scene: Scene::default(),
+            camera: None,
+            skipped: Vec::new(),
+            linked: Vec::new(),
+        };
+        o.scene.sky = Some(sky);
+        o.link(&Source::Library("cd/s.br3".into()));
+        assert_eq!(o.scene.sky.unwrap().origin.as_deref(), Some("cd/s.br3"));
     }
 }

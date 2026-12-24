@@ -106,6 +106,17 @@ impl Textures<'_> {
         self.mix(c.source, &c.textures, |s| s.value as f32)
     }
 
+    /// How much matter a volume material has here, 0..1: what its density leaves, or with a
+    /// textured density, how far the texture rises above it (@0x561a30).
+    pub(crate) fn opacity(&self, m: &Material) -> f32 {
+        let own = m.volume_density.value;
+        let density = match self.value(&m.volume_density) {
+            Some(t) => 1.0 - t + own,
+            None => own,
+        };
+        (1.0 - density).clamp(0.0, 1.0)
+    }
+
     /// The texture's bump gradient for the bump channel.
     fn gradient(&self, c: &ValueChannel) -> Option<Vec3> {
         self.mix(c.source, &c.textures, |s| {
@@ -439,5 +450,32 @@ mod tests {
         assert_eq!(s.diffuse, Vec3::splat(0.5));
         assert_eq!(s.transparency, 0.2);
         assert_eq!(bump, Vec3::ZERO);
+    }
+
+    #[test]
+    fn a_volume_holds_what_its_density_leaves_or_the_texture_adds() {
+        let mut m = Material::default();
+        m.volume_density.value = 0.75;
+        let none = |_: TextureRef| None;
+        let bright = |_: TextureRef| {
+            Some(Sample {
+                color: [0; 3],
+                value: 0.9,
+                gradient: [0.0; 3],
+            })
+        };
+        let opacity = |m: &Material, sample: &dyn Fn(TextureRef) -> Option<Sample>| {
+            Textures {
+                sample,
+                height: 0.0,
+            }
+            .opacity(m)
+        };
+        assert_eq!(opacity(&m, &none), 0.25);
+        m.volume_density.source = Source::Column(0);
+        m.volume_density.textures[0] = Some(TextureRef::Procedural(1));
+        assert!((opacity(&m, &bright) - 0.15).abs() < 1e-6);
+        m.volume_density.value = 0.95;
+        assert_eq!(opacity(&m, &bright), 0.0);
     }
 }

@@ -99,5 +99,26 @@ by (point height / scene height)², source 4 by column C's value clamped to 0..1
 
 ## Not decoded yet
 The sky and atmosphere seen by rays that miss (@0x5913c0), haze and fog along rays (@0x594620),
-light gels, volume materials (flags 0x100/0x200/0x400), soft shadows and blurred reflections.
+light gels, volume modes 0x200/0x400, soft shadows and blurred reflections.
 vybe3d draws these with the viewport's preview model for now.
+
+## Volumes (@0x5e7ce0, material flag 0x100)
+The object holds matter rather than having a surface. Samples are taken along the ray from
+where it enters to where it leaves, in the object's own space. The step is
+0.001 + 0.999·e^(8·log₁₀ *quality*) (so a higher stored "quality" is coarser). At each sample
+the textures are evaluated there, and:
+
+1. *density* = the `HTDensity` value, or with a textured density min(1, 1 − *t* + value);
+   the opacity starts at *a* = 1 − *density*.
+2. *a* is multiplied by 1 − e^(−(e^(6·(1−*edge*)) + 5)·*d*), where *d* comes from a method of
+   the object given the point (taken to be the depth below its surface).
+3. Past 100 units along the ray, *a* fades out by 200.
+4. *a* = *a*^*sharpness*, at most 1; the step then adds 1 − (1 − *a*)^(20·step) of what is still
+   visible, in the sample's diffuse colour, and the march stops at 0.999.
+
+The march returns that colour and the total opacity, and no lighting is applied to it: it is
+laid straight over what's behind. Inside a volume vybe3d measures the textures' altitude from
+the object's middle (−½ to ½), which is what makes the CD's altitude-filtered fire match
+Bryce's render; it isn't confirmed in the code. vybe3d leaves out step 3, and takes at least
+24 samples. The other volume modes (0x200, shapes cut from a solid texture; 0x400, light
+beams) aren't implemented: they render as surfaces.

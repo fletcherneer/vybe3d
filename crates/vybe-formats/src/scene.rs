@@ -1,13 +1,14 @@
 //! Scene documents (`.br3`): the object tree, objects and their placement, cameras, plus the
 //! sky, sun, materials and textures they use. Layout: `docs/formats/scene.md`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use vybe_ccmf::{CcmfFile, Resource};
 
 use crate::Result;
 use crate::material::Material;
 use crate::picture::{self, Picture};
+use crate::preview::{self, Preview};
 use crate::reader::{Error, OBJECT_HEADER, Payload};
 use crate::sky::{Sky, SunLight};
 use crate::texture::Texture;
@@ -436,6 +437,9 @@ fn decode_tri_mesh(data: &[u8]) -> Result<TriMesh> {
     let list = |start: usize, n: usize| -> Result<Vec<[f32; 3]>> {
         (0..n).map(|i| vector(start + VECTOR_LEN * i)).collect()
     };
+    // A degenerate face has no normal, and Bryce stored what the division gave: take it as
+    // none (zero).
+    let normal = |o: usize| -> [f32; 3] { vector(o).unwrap_or_default() };
     let normal_start = MESH_DATA + VECTOR_LEN * points;
     let face_start = normal_start + VECTOR_LEN * normals + UV_LEN * uvs;
     let faces = (0..faces)
@@ -444,7 +448,7 @@ fn decode_tri_mesh(data: &[u8]) -> Result<TriMesh> {
             let face = Face {
                 points: std::array::from_fn(|k| p.u32(o + 4 * k)),
                 normals: std::array::from_fn(|k| p.u32(o + 12 + 4 * k)),
-                normal: vector(o + face_normal)?,
+                normal: normal(o + face_normal),
             };
             let inside = |ids: [u32; 3], n: usize| ids.iter().all(|&i| (i as usize) < n);
             if !inside(face.points, points) || (normals > 0 && !inside(face.normals, normals)) {
@@ -455,7 +459,9 @@ fn decode_tri_mesh(data: &[u8]) -> Result<TriMesh> {
         .collect::<Result<_>>()?;
     Ok(TriMesh {
         points: list(MESH_DATA, points)?,
-        normals: list(normal_start, normals)?,
+        normals: (0..normals)
+            .map(|i| normal(normal_start + VECTOR_LEN * i))
+            .collect(),
         faces,
     })
 }
@@ -597,18 +603,22 @@ fn decode_list(data: &[u8]) -> Result<Vec<Entry>> {
 
 /// Reads a scene document.
 pub fn read(file: &CcmfFile) -> Result<Scene> {
-    let resources = file.resources()?;
+    read_resources(file, &file.resources()?)
+}
+
+/// Reads the document made of `resources`: a whole scene file, or one model of a library.
+fn read_resources(file: &CcmfFile, resources: &[Resource]) -> Result<Scene> {
     // Object payloads by id; ids are unique across the document's objects.
     let mut by_id: HashMap<u32, &Resource> = HashMap::new();
     let mut lists: HashMap<u32, &Resource> = HashMap::new();
     let mut root = None;
-    for r in &resources {
+    for r in resources {
         match r.type_name.as_str() {
             "C3dRootObjList" => root = Some(r),
             "C3dObjList" => {
                 lists.insert(r.id, r);
             }
-            t if t.starts_with("C3d") => {
+            t if is_object_class(t) => {
                 by_id.entry(r.id).or_insert(r);
             }
             _ => {}
@@ -638,7 +648,7 @@ pub fn read(file: &CcmfFile) -> Result<Scene> {
         .transpose()?;
     let mut materials = Vec::new();
     let mut textures = Vec::new();
-    for r in &resources {
+    for r in resources {
         match r.type_name.as_str() {
             "C3dBaseMaterial" => materials.push((r.id, Material::decode(&file.resource_data(r)?)?)),
             "C3dTexture" => textures.push((r.id, Texture::decode(&file.resource_data(r)?)?)),
@@ -651,7 +661,7 @@ pub fn read(file: &CcmfFile) -> Result<Scene> {
         .and_then(|d| decode_document_size(&d));
     let mut pictures = Vec::new();
     for r in resources.iter().filter(|r| r.type_name == "CPictTexture") {
-        if let Some(p) = picture::load(file, &resources, r)? {
+        if let Some(p) = picture::load(file, resources, r)? {
             pictures.push((r.id, p));
         }
     }
@@ -665,6 +675,135 @@ pub fn read(file: &CcmfFile) -> Result<Scene> {
         materials,
         textures,
     })
+}
+
+/// Whether resources of this class can be an object in a list. Images, textures and materials
+/// are `C3d` classes too, and their ids can clash with objects'.
+fn is_object_class(class: &str) -> bool {
+    class.starts_with("C3d") && !matches!(class, "C3dCImage" | "C3dTexture" | "C3dBaseMaterial")
+}
+
+/// One model of an object library (`.obp`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelPreset {
+    /// The id its root list, description and preview share.
+    pub id: u32,
+    pub name: String,
+    /// Bryce's own render of the model.
+    pub preview: Option<Preview>,
+    /// It's terrains only, so it belongs with the terrains.
+    pub terrain: bool,
+}
+
+/// What a library model is made of, or `None` for an animation path, which has no shapes of
+/// its own to place.
+fn model_content(resources: &[Resource]) -> Option<bool> {
+    let has = |classes: &[&str]| {
+        resources
+            .iter()
+            .any(|r| classes.contains(&r.type_name.as_str()))
+    };
+    if has(&["C3dPath"]) {
+        return None;
+    }
+    let shapes = has(&[
+        "C3dCube",
+        "C3dSphere",
+        "C3dCylinder",
+        "C3dCone",
+        "C3dPyramid",
+        "C3dTorusType",
+        "C3dCircle",
+        "C3dSquare",
+        "C3dTriMeshType2",
+    ]);
+    let terrain = has(&["C3dHeightField"]);
+    (shapes || terrain).then_some(!shapes)
+}
+
+/// The models of an object library, without their geometry (see [`read_model`]). Animation
+/// paths are left out.
+pub fn read_library(file: &CcmfFile) -> Result<Vec<ModelPreset>> {
+    let resources = file.resources()?;
+    let find = |ty: &str, id: u32| resources.iter().find(|r| r.type_name == ty && r.id == id);
+    let mut out = Vec::new();
+    for r in resources.iter().filter(|r| r.type_name == "C3dRootObjList") {
+        let name = match find("objpresetdesc", r.id) {
+            Some(d) => {
+                let d = file.resource_data(d)?;
+                let end = d.iter().position(|&b| b == 0).unwrap_or(d.len());
+                String::from_utf8_lossy(&d[..end]).trim().to_owned()
+            }
+            None => String::new(),
+        };
+        let preview = match find("objprevcimage", r.id) {
+            Some(i) => Some(Preview::decode(
+                &file.resource_data(i)?,
+                preview::SWATCH_SIZE,
+            )?),
+            None => None,
+        };
+        // Only what's written with the model says what it is.
+        let own = model_resources(&resources, r.id);
+        let Some(terrain) = own.ok().and_then(|own| model_content(&own.held)) else {
+            continue;
+        };
+        out.push(ModelPreset {
+            id: r.id,
+            name,
+            preview,
+            terrain,
+        });
+    }
+    Ok(out)
+}
+
+/// The library model `id` as a scene of its own: its objects, materials, textures and
+/// pictures. Ids are only unique within a model, so its own resources come before any others.
+pub fn read_model(file: &CcmfFile, id: u32) -> Result<Scene> {
+    let resources = file.resources()?;
+    read_resources(file, &model_resources(&resources, id)?.all)
+}
+
+/// A model's resources are written together, ending with its description: everything whose
+/// data lies after the previous description and no later than its own.
+fn model_resources(resources: &[Resource], id: u32) -> Result<ModelResources> {
+    let descriptions = || resources.iter().filter(|r| r.type_name == "objpresetdesc");
+    let own = descriptions()
+        .find(|r| r.id == id)
+        .ok_or_else(|| Error::Scene(format!("no model {id}")))?;
+    let after = descriptions()
+        .map(|r| r.data_entry.max(r.aux_entry))
+        .filter(|&end| end < own.data_entry)
+        .max();
+    let end = own.data_entry.max(own.aux_entry);
+    let within = |r: &&Resource| after.is_none_or(|a| r.data_entry > a) && r.data_entry <= end;
+    let others_root = |r: &Resource| r.type_name == "C3dRootObjList" && r.id != id;
+    let held: Vec<Resource> = resources
+        .iter()
+        .filter(within)
+        .filter(|r| !others_root(r))
+        .cloned()
+        .collect();
+    let mut out = held.clone();
+    // A few models were saved again and left something further back in the file: anything
+    // the model doesn't hold itself is taken from there, the latest first.
+    let own: HashSet<(&str, u32)> = held.iter().map(|r| (r.type_name.as_str(), r.id)).collect();
+    out.extend(
+        resources
+            .iter()
+            .filter(|r| !within(r) && !own.contains(&(r.type_name.as_str(), r.id)))
+            .filter(|r| r.type_name.starts_with("C3d") && !others_root(r))
+            .cloned(),
+    );
+    Ok(ModelResources { held, all: out })
+}
+
+/// The resources a model is read from: those written with it, and then the rest of the file
+/// for what it lacks.
+struct ModelResources {
+    held: Vec<Resource>,
+    all: Vec<Resource>,
 }
 
 /// Width and height from the start of the document settings (a `brycedocset` resource's
@@ -1040,6 +1179,16 @@ mod tests {
             assert!(decode_object("C3dTriMeshType2", 1, &data[..data.len() - 1]).is_err());
         }
         assert!(decode_object("C3dTriMeshType2", 1, &tri_mesh(true, 1, 3)).is_err());
+        // A degenerate face's normal isn't a number; a point must be one.
+        let nan = f64::NAN.to_be_bytes();
+        let mut flat = tri_mesh(true, 1, 2);
+        let normal = flat.len() - 16 - 24;
+        flat[normal..normal + 8].copy_from_slice(&nan);
+        let m = decode_object("C3dTriMeshType2", 1, &flat).unwrap().mesh;
+        assert_eq!(m.unwrap().faces[0].normal, [0.0; 3]);
+        let mut broken = tri_mesh(true, 1, 2);
+        broken[MESH_DATA..MESH_DATA + 8].copy_from_slice(&nan);
+        assert!(decode_object("C3dTriMeshType2", 1, &broken).is_err());
         // Counts far past the data must not be trusted.
         let mut huge = tri_mesh(true, 1, 2);
         huge[MESH_FACES..MESH_FACES + 4].copy_from_slice(&u32::MAX.to_be_bytes());
@@ -1190,5 +1339,53 @@ mod tests {
         let mut data = object(false, "x", IDENTITY, IDENTITY, 0);
         data[0x114..0x118].copy_from_slice(&0u32.to_le_bytes());
         assert_eq!(decode_object("C3dCube", 1, &data).unwrap().material, None);
+    }
+
+    #[test]
+    fn a_models_resources_end_with_its_description() {
+        let res = |type_name: &str, id, data_entry| Resource {
+            type_name: type_name.into(),
+            id,
+            name: String::new(),
+            data_entry,
+            aux_entry: data_entry + 1,
+            user: Default::default(),
+        };
+        // Two models whose cylinders share an id.
+        let all = [
+            res("C3dCylinder", 7, 10),
+            res("objpresetdesc", 100, 12),
+            res("C3dCylinder", 7, 20),
+            res("objpresetdesc", 200, 22),
+        ];
+        let data = |id| {
+            model_resources(&all, id)
+                .unwrap()
+                .held
+                .iter()
+                .map(|r| r.data_entry)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(data(100), [10, 12]);
+        assert_eq!(data(200), [20, 22]);
+        // What a model lacks is looked for elsewhere.
+        let all = [
+            res("C3dGroupType", 9, 2),
+            res("objpresetdesc", 100, 4),
+            res("objpresetdesc", 200, 8),
+        ];
+        let found = model_resources(&all, 200).unwrap();
+        assert!(found.held.iter().all(|r| r.id != 9));
+        assert!(found.all.iter().any(|r| r.id == 9));
+
+        let of = |classes: &[&str]| {
+            let r: Vec<_> = classes.iter().map(|c| res(c, 1, 1)).collect();
+            model_content(&r)
+        };
+        assert_eq!(of(&["C3dCube", "C3dHeightField"]), Some(false));
+        assert_eq!(of(&["C3dHeightField", "C3dGroupType"]), Some(true));
+        assert_eq!(of(&["C3dPath", "C3dCylinder"]), None);
+        assert_eq!(of(&["C3dGroupType"]), None);
+        assert!(model_resources(&all, 300).is_err());
     }
 }

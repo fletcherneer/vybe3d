@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use eframe::egui;
 use glam::Vec3;
 use vybe_core::assets::AssetCache;
+use vybe_core::br3;
 use vybe_core::camera::Camera;
 use vybe_core::import::{self, Asset, AssetKind};
 use vybe_core::material::ObjectMaterial;
@@ -17,7 +18,7 @@ use vybe_core::plane::PlaneKind;
 use vybe_core::project;
 use vybe_core::scene::{self, History, Object, ObjectId, Scene, SceneSky, Source};
 
-use crate::library::{self, MaterialLibrary, SkyLibrary};
+use crate::library::{self, MaterialLibrary, ModelLibrary, SkyLibrary};
 use crate::{disc, document, export, textures, thumbs, ui, viewport};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -45,6 +46,10 @@ pub struct Library {
     pub skies: Vec<SkyLibrary>,
     /// Material preset libraries (`.mat` files).
     pub materials: Vec<MaterialLibrary>,
+    /// The CD's object libraries (`.obp`), each a list of models.
+    pub models: Vec<ModelLibrary>,
+    /// Bryce's picture of each of those models.
+    pub library_model_thumbs: ui::PresetThumbs,
     /// Models and terrain maps found on the imported CD.
     pub assets: Vec<Asset>,
     /// Loaded meshes, and the library folder.
@@ -96,6 +101,8 @@ pub struct UiState {
     pub search: String,
     /// The sky layer is selected (its settings show in Properties).
     pub sky_selected: bool,
+    /// Properties: the selected model's group id and how far it has been turned.
+    pub group_turn: (u64, f32),
     /// Layers panel: the layer being dragged to a new position.
     pub layer_drag: Option<ObjectId>,
     /// Layers panel: the layer whose name is being edited.
@@ -121,6 +128,7 @@ impl Default for UiState {
             tab: Tab::Shapes,
             search: String::new(),
             sky_selected: false,
+            group_turn: (0, 0.0),
             layer_drag: None,
             renaming: None,
             grab: None,
@@ -237,6 +245,11 @@ impl App {
             .map(library::load_materials)
             .unwrap_or_default();
         errors.extend(material_errors);
+        let (models, model_errors) = dir
+            .as_deref()
+            .map(library::load_model_libraries)
+            .unwrap_or_default();
+        errors.extend(model_errors);
         let assets = dir
             .as_deref()
             .map(|d| import::scan(&d.join("cd")))
@@ -247,12 +260,18 @@ impl App {
                 .to_owned()
         } else {
             let count = |k| assets.iter().filter(|a: &&Asset| a.kind == k).count();
+            let library_count = |libs: &[ModelLibrary], terrain: bool| {
+                libs.iter()
+                    .flat_map(|l| &l.presets)
+                    .filter(|p| p.terrain == terrain)
+                    .count()
+            };
             format!(
                 "Loaded {} skies, {} materials, {} models and {} terrain maps",
                 skies.iter().map(|l| l.presets.len()).sum::<usize>(),
                 materials.iter().map(|l| l.presets.len()).sum::<usize>(),
-                count(AssetKind::Model),
-                count(AssetKind::Terrain),
+                count(AssetKind::Model) + library_count(&models, false),
+                count(AssetKind::Terrain) + library_count(&models, true),
             )
         };
         self.ui_state.status = errors
@@ -267,6 +286,8 @@ impl App {
             ),
             sky_thumbs: ui::preset_thumbnails(ctx, "sky", &skies),
             material_thumbs: ui::preset_thumbnails(ctx, "material", &materials),
+            library_model_thumbs: ui::preset_thumbnails(ctx, "model", &models),
+            models,
             skies,
             materials,
             assets,
@@ -293,10 +314,14 @@ impl App {
     /// there was a library. Not an edit: nothing to undo or save.
     fn reattach_textures(&mut self) {
         let Library {
-            materials, cache, ..
+            materials,
+            skies,
+            cache,
+            ..
         } = &mut self.library;
         let mut attach = |scene: &mut Scene| {
             library::restore_pictures(scene, materials);
+            library::restore_clouds(scene, skies);
             project::attach_scene_textures(scene, cache);
         };
         attach(&mut self.doc.scene);
@@ -315,14 +340,24 @@ impl App {
     pub(crate) fn apply_material(&mut self, library: usize, index: usize) -> bool {
         let lib = &self.library.materials[library];
         let preset = &lib.presets[index];
-        let Some(o) = self.doc.scene.selected_object_mut().filter(|o| !o.locked) else {
+        let Some(o) = self.doc.scene.selected_object().filter(|o| !o.locked) else {
             return false;
         };
-        o.material = ObjectMaterial::from_preset(&lib.name, preset);
+        let (id, plane) = (o.id, o.plane_kind());
+        let what = o
+            .group
+            .as_ref()
+            .map_or_else(|| o.name.clone(), |g| g.name.clone());
+        // On a model it covers every part.
+        for m in self.doc.scene.members(id) {
+            if let Some(o) = self.doc.scene.get_mut(m) {
+                o.material = ObjectMaterial::from_preset(&lib.name, preset);
+            }
+        }
         let label = vybe_core::names::preset_label(&lib.name, index, &preset.name);
-        self.ui_state.status = match library::material_tip(&lib.name, preset, o.plane_kind()) {
-            Some(tip) => format!("{} is now {label}. {tip}", o.name),
-            None => format!("{} is now {label}", o.name),
+        self.ui_state.status = match library::material_tip(&lib.name, preset, plane) {
+            Some(tip) => format!("{what} is now {label}. {tip}"),
+            None => format!("{what} is now {label}"),
         };
         true
     }
@@ -381,10 +416,29 @@ impl App {
         }
     }
 
+    /// Adds a model from an object library in the middle of the world, as one layer.
+    pub(crate) fn add_library_model(&mut self, library: usize, index: usize) {
+        let lib = &self.library.models[library];
+        let model = &lib.presets[index];
+        let path = lib.file.clone();
+        let file = self.library.cache.source_for(&path);
+        match br3::read_model(&path, model.id, &file) {
+            Ok(parts) if !parts.is_empty() => {
+                let name = model.name.clone();
+                self.doc.scene.add_group(&name, parts);
+                self.ui_state.sky_selected = false;
+                self.ui_state.status = format!("Added {name}");
+                self.frame_selected();
+            }
+            Ok(_) => self.ui_state.status = "That model is empty".into(),
+            Err(e) => self.file.error = Some(e.chain()),
+        }
+    }
+
     /// Frames the selected object, or everything visible.
     pub(crate) fn frame_selected(&mut self) {
         let bounds = match self.doc.scene.selected_object() {
-            Some(o) => Some(o.bounds()),
+            Some(o) => self.doc.scene.group_bounds(o.id),
             None => self.doc.scene.visible_bounds(),
         };
         if let Some((lo, hi)) = bounds {
@@ -503,7 +557,7 @@ impl eframe::App for App {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.weak(format!(
                         "{} layers · {} triangles",
-                        self.doc.scene.objects.len() + 1,
+                        self.doc.scene.layers().len() + 1,
                         self.doc
                             .scene
                             .objects

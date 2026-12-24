@@ -391,7 +391,7 @@ impl Builder {
             for t in 0..tube {
                 let a = base + s * (tube + 1) + t;
                 let b = a + tube + 1;
-                self.i.extend([a, b, a + 1, a + 1, b, b + 1]);
+                self.i.extend([a, a + 1, b, a + 1, b + 1, b]);
             }
         }
     }
@@ -559,6 +559,22 @@ mod tests {
         let m = Primitive::Cube.mesh();
         for (p, n) in m.positions.iter().zip(&m.normals) {
             assert!(p.dot(*n) > 0.0);
+        }
+    }
+
+    #[test]
+    fn every_primitive_is_wound_to_face_outwards() {
+        for p in Primitive::ALL {
+            let m = p.mesh();
+            for t in m.indices.as_chunks::<3>().0.iter() {
+                let [a, b, c] = [0, 1, 2].map(|i| m.positions[t[i] as usize]);
+                let face = (b - a).cross(c - a);
+                if face.length() < 1e-6 {
+                    continue;
+                }
+                let normal: Vec3 = t.iter().map(|&i| m.normals[i as usize]).sum();
+                assert!(face.dot(normal) > 0.0, "{p:?}");
+            }
         }
     }
 }

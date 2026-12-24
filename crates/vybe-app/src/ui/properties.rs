@@ -15,8 +15,12 @@ impl App {
             .auto_shrink(false)
             .show(ui, |ui| {
                 padded(ui, |ui| {
-                    if self.doc.scene.selected_object().is_some() {
-                        self.object_editor(ui);
+                    if let Some(o) = self.doc.scene.selected_object() {
+                        if o.group.is_some() {
+                            self.group_editor(ui);
+                        } else {
+                            self.object_editor(ui);
+                        }
                     } else if self.ui_state.sky_selected {
                         self.sky_editor(ui);
                     } else {
@@ -121,6 +125,93 @@ impl App {
         }
     }
 
+    /// A whole model: it moves, turns and grows as one.
+    fn group_editor(&mut self, ui: &mut egui::Ui) {
+        let scene = &mut self.doc.scene;
+        let Some(o) = scene.selected_object() else {
+            return;
+        };
+        let (id, locked) = (o.id, o.locked);
+        let Some(group) = &o.group else {
+            return;
+        };
+        let (mut name, dial) = (group.name.clone(), &mut self.ui_state.group_turn);
+        // How far this model has been turned since it was selected.
+        if dial.0 != group.id {
+            *dial = (group.id, 0.0);
+        }
+        let members = scene.members(id);
+        let triangles: usize = members
+            .iter()
+            .filter_map(|&m| scene.get(m))
+            .map(|o| o.mesh.triangle_count())
+            .sum();
+        if ui
+            .add(egui::TextEdit::singleline(&mut name).desired_width(f32::INFINITY))
+            .changed()
+        {
+            for &m in &members {
+                if let Some(g) = scene.get_mut(m).and_then(|o| o.group.as_mut()) {
+                    g.name = name.clone();
+                }
+            }
+        }
+        ui.weak(format!("{} parts, {triangles} triangles", members.len()));
+        ui.add_space(theme::SPACE_S);
+        let Some(pivot) = scene.pivot(id) else {
+            return;
+        };
+        let (lo, hi) = scene.group_bounds(id).unwrap_or((pivot, pivot));
+        let size = (hi - lo).max_element();
+        let (mut position, mut turn, mut new_size) = (pivot, dial.1, size);
+        let (mut ground, mut ungroup) = (false, false);
+        ui.add_enabled_ui(!locked, |ui| {
+            section(ui, "Transform", |ui| {
+                row(ui, "Position", |ui| {
+                    vec3_edit(ui, &mut position, 0.25, None);
+                    ui.response()
+                });
+                row(ui, "Turn", |ui| {
+                    ui.add(egui::DragValue::new(&mut turn).speed(1.0).suffix("°"))
+                        .on_hover_text("Turns the model about its middle")
+                });
+                row(ui, "Size", |ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut new_size)
+                            .speed(0.1)
+                            .range(0.01..=10000.0),
+                    )
+                });
+            });
+            ui.add_space(theme::SPACE_S);
+            ui.horizontal_wrapped(|ui| {
+                ground = ui.button("Drop to ground").clicked();
+                ungroup = ui
+                    .button("Ungroup")
+                    .on_hover_text("Edit the parts one by one")
+                    .clicked();
+            });
+        });
+        ui.add_space(theme::SPACE_S);
+        ui.weak("Pick a material in the Library to cover the whole model.");
+        if position != pivot {
+            scene.translate(id, position - pivot);
+        }
+        if turn != dial.1 {
+            scene.turn(id, turn - dial.1);
+            dial.1 = turn;
+        }
+        if (new_size - size).abs() > 1e-4 && size > 0.0 {
+            scene.resize(id, new_size / size);
+        }
+        if ground && let Some((lo, _)) = scene.group_bounds(id) {
+            scene.translate(id, Vec3::new(0.0, -lo.y, 0.0));
+        }
+        if ungroup {
+            scene.ungroup(id);
+        }
+    }
+
     fn sky_editor(&mut self, ui: &mut egui::Ui) {
         let Some(cur) = &mut self.doc.scene.sky else {
             ui.weak("Using a default sky. Extract the CD to browse Bryce's sky presets.");
@@ -196,7 +287,9 @@ impl App {
         }
 
         section(ui, "Sun", |ui| {
-            let d = sun.direction;
+            // The stored direction is in Bryce's frame: z turned round.
+            let [x, y, z] = sun.direction;
+            let d = [x, y, -z];
             let mut elev = d[1].clamp(-1.0, 1.0).asin().to_degrees();
             let mut azim = d[0].atan2(d[2]).to_degrees();
             let mut changed = row(ui, "Azimuth", |ui| {
@@ -209,7 +302,7 @@ impl App {
             .changed();
             if changed {
                 let (e, a) = (elev.to_radians(), azim.to_radians());
-                sun.direction = [e.cos() * a.sin(), e.sin(), e.cos() * a.cos()];
+                sun.direction = [e.cos() * a.sin(), e.sin(), -e.cos() * a.cos()];
             }
             slider(ui, "Intensity", &mut sun.intensity, 0.0..=3.0);
             color(ui, "Light", &mut sun.light_color);

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use glam::{EulerRot, Mat3, Mat4, Quat, Vec3};
 use vybe_formats::Rgb;
 use vybe_formats::sky::{Sky, SkyPreset, SunLight};
+use vybe_formats::texture::Texture;
 
 use crate::material::ObjectMaterial;
 use crate::mesh::{Mesh, Primitive};
@@ -43,11 +44,16 @@ pub struct SceneSky {
     pub preset: Option<PresetRef>,
     pub sky: Sky,
     pub sun: SunLight,
+    /// The textures shaping the cumulus and stratus layers ([`Sky::cloud_textures`]).
+    pub clouds: [Option<Texture>; 2],
+    /// For a sky out of a library scene, that file (relative to the library): where its cloud
+    /// textures are read from, so projects needn't copy them.
+    pub origin: Option<String>,
 }
 
 impl SceneSky {
     pub fn from_preset(library: &str, p: &SkyPreset) -> Self {
-        Self::new(
+        let mut out = Self::new(
             Some(PresetRef {
                 library: library.into(),
                 name: p.name.clone(),
@@ -55,7 +61,9 @@ impl SceneSky {
             }),
             p.sky.clone(),
             p.sun.clone(),
-        )
+        );
+        out.clouds.clone_from(&p.clouds);
+        out
     }
 
     /// A sky with `sun`, or a default sun when it's missing or has no direction.
@@ -63,7 +71,13 @@ impl SceneSky {
         let sun = sun
             .filter(|s| s.direction.iter().any(|v| *v != 0.0))
             .unwrap_or_else(default_sun);
-        Self { preset, sky, sun }
+        Self {
+            preset,
+            sky,
+            sun,
+            clouds: [None, None],
+            origin: None,
+        }
     }
 
     /// The preset's name, or "Custom sky".
@@ -73,10 +87,11 @@ impl SceneSky {
             .map_or("Custom sky", |p| p.name.as_str())
     }
 
-    /// Unit vector towards the sun.
+    /// Unit vector towards the sun. [`SunLight::direction`] is kept as Bryce stores it, in its
+    /// left-handed frame, so z turns round here.
     pub fn sun_dir(&self) -> Vec3 {
         let d = self.sun.direction;
-        Vec3::new(d[0] as f32, d[1] as f32, d[2] as f32).normalize_or(Vec3::Y)
+        Vec3::new(d[0] as f32, d[1] as f32, -d[2] as f32).normalize_or(Vec3::Y)
     }
 }
 
@@ -100,7 +115,7 @@ pub fn default_sun() -> SunLight {
         intensity: 1.0,
         disc_color: Rgb([1.0; 3]),
         halo_color: Rgb([1.0; 3]),
-        direction: [-0.5, 0.5, -0.7],
+        direction: [-0.5, 0.5, 0.7],
         gel_texture: 0,
     }
 }
@@ -124,6 +139,15 @@ pub struct Object {
     pub visible: bool,
     /// Locked layers can't be picked, moved or deleted from the viewport.
     pub locked: bool,
+    /// Parts of one model move, copy and go as one. Members sit together in the list.
+    pub group: Option<Group>,
+}
+
+/// What the parts of one model share.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Group {
+    pub id: u64,
+    pub name: String,
 }
 
 impl PartialEq for Object {
@@ -139,6 +163,7 @@ impl PartialEq for Object {
             && self.material == o.material
             && self.visible == o.visible
             && self.locked == o.locked
+            && self.group == o.group
     }
 }
 
@@ -157,6 +182,7 @@ impl Object {
             material,
             visible: true,
             locked: false,
+            group: None,
         };
         o.drop_to_ground();
         o
@@ -183,6 +209,7 @@ impl Object {
             },
             visible: true,
             locked: false,
+            group: None,
         }
     }
 
@@ -337,7 +364,8 @@ impl Scene {
             if o.id == ObjectId::NONE || s.objects.iter().any(|x| x.id == o.id) {
                 o.id = ObjectId::NONE;
             }
-            s.next_id = s.next_id.max(o.id.0);
+            let group = o.group.as_ref().map_or(0, |g| g.id);
+            s.next_id = s.next_id.max(o.id.0).max(group);
             s.objects.push(o);
         }
         for i in 0..s.objects.len() {
@@ -407,14 +435,135 @@ impl Scene {
             .min_by(|a, b| a.1.total_cmp(&b.1))
     }
 
-    /// Removes the object unless it's locked.
-    pub fn delete(&mut self, id: ObjectId) {
-        let Some(i) = self.index_of(id) else { return };
-        if self.objects[i].locked {
+    /// The object and the others of its group, bottom first.
+    pub fn members(&self, id: ObjectId) -> Vec<ObjectId> {
+        let group = self.get(id).and_then(|o| o.group.as_ref()).map(|g| g.id);
+        self.objects
+            .iter()
+            .filter(|o| {
+                o.id == id || group.is_some_and(|g| o.group.as_ref().is_some_and(|x| x.id == g))
+            })
+            .map(|o| o.id)
+            .collect()
+    }
+
+    /// The layers as listed: one id for each loose object or whole group, bottom first.
+    pub fn layers(&self) -> Vec<ObjectId> {
+        let mut seen = Vec::new();
+        self.objects
+            .iter()
+            .filter(|o| match &o.group {
+                Some(g) if seen.contains(&g.id) => false,
+                Some(g) => {
+                    seen.push(g.id);
+                    true
+                }
+                None => true,
+            })
+            .map(|o| o.id)
+            .collect()
+    }
+
+    /// Adds `parts` on top as one group (a single part stays loose) and selects it.
+    pub fn add_group(&mut self, name: &str, parts: Vec<Object>) -> Option<ObjectId> {
+        let grouped = parts.len() > 1;
+        let base = if name.is_empty() { "Model" } else { name };
+        let mut unique = base.to_owned();
+        let mut n = 1;
+        while self
+            .objects
+            .iter()
+            .any(|o| o.name == unique || o.group.as_ref().is_some_and(|g| g.name == unique))
+        {
+            n += 1;
+            unique = format!("{base} {n}");
+        }
+        self.next_id += 1;
+        let group = Group {
+            id: self.next_id,
+            name: unique.clone(),
+        };
+        let mut first = None;
+        for mut o in parts {
+            if grouped {
+                o.group = Some(group.clone());
+            } else {
+                o.name = unique.clone();
+            }
+            let id = self.add(o);
+            first.get_or_insert(id);
+        }
+        self.selected = first.or(self.selected);
+        first
+    }
+
+    /// Makes the parts of `id`'s group separate layers.
+    pub fn ungroup(&mut self, id: ObjectId) {
+        for m in self.members(id) {
+            if let Some(o) = self.get_mut(m) {
+                o.group = None;
+            }
+        }
+    }
+
+    /// The box around `id` and its group.
+    pub fn group_bounds(&self, id: ObjectId) -> Option<(Vec3, Vec3)> {
+        self.members(id)
+            .into_iter()
+            .filter_map(|m| self.get(m))
+            .map(Object::bounds)
+            .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+    }
+
+    /// Where a group turns and grows from: the middle of its base.
+    pub fn pivot(&self, id: ObjectId) -> Option<Vec3> {
+        let (lo, hi) = self.group_bounds(id)?;
+        Some(Vec3::new((lo.x + hi.x) * 0.5, lo.y, (lo.z + hi.z) * 0.5))
+    }
+
+    fn each_member(&mut self, id: ObjectId, mut change: impl FnMut(&mut Object)) {
+        for m in self.members(id) {
+            if let Some(o) = self.get_mut(m) {
+                change(o);
+            }
+        }
+    }
+
+    /// Moves `id` and its group.
+    pub fn translate(&mut self, id: ObjectId, by: Vec3) {
+        self.each_member(id, |o| o.position += by);
+    }
+
+    /// Turns `id` and its group about the upright axis through [`Scene::pivot`].
+    pub fn turn(&mut self, id: ObjectId, degrees: f32) {
+        let Some(pivot) = self.pivot(id) else { return };
+        let spin = Quat::from_rotation_y(degrees.to_radians());
+        self.each_member(id, |o| {
+            o.position = pivot + spin * (o.position - pivot);
+            o.rotation.y = (o.rotation.y + degrees).rem_euclid(360.0);
+        });
+    }
+
+    /// Scales `id` and its group about [`Scene::pivot`].
+    pub fn resize(&mut self, id: ObjectId, factor: f32) {
+        let Some(pivot) = self.pivot(id) else { return };
+        if !(factor.is_finite() && factor > 0.0) {
             return;
         }
-        self.objects.remove(i);
-        if self.selected == Some(id) {
+        self.each_member(id, |o| {
+            o.position = pivot + (o.position - pivot) * factor;
+            o.scale *= factor;
+        });
+    }
+
+    /// Removes the object, with its group, unless it's locked.
+    pub fn delete(&mut self, id: ObjectId) {
+        if self.get(id).is_none_or(|o| o.locked) {
+            return;
+        }
+        let gone = self.members(id);
+        self.objects.retain(|o| !gone.contains(&o.id));
+        if self.selected.is_some_and(|s| gone.contains(&s)) {
             self.selected = None;
         }
     }
@@ -427,6 +576,24 @@ impl Scene {
 
     /// Adds a copy beside the object and selects it.
     pub fn duplicate(&mut self, id: ObjectId) -> Option<ObjectId> {
+        if let Some(group) = self.get(id)?.group.clone() {
+            let (lo, hi) = self.group_bounds(id)?;
+            let parts = self
+                .members(id)
+                .into_iter()
+                .filter_map(|m| self.get(m).cloned())
+                .map(|mut o| {
+                    o.position.x += (hi.x - lo.x) * DUPLICATE_OFFSET;
+                    o.locked = false;
+                    o
+                })
+                .collect();
+            let base = match group.name.rsplit_once(' ') {
+                Some((base, n)) if n.parse::<u32>().is_ok() => base,
+                _ => &group.name,
+            };
+            return self.add_group(base, parts);
+        }
         let mut o = self.get(id)?.clone();
         let (lo, hi) = o.bounds();
         o.position.x += (hi.x - lo.x) * DUPLICATE_OFFSET;
@@ -446,14 +613,27 @@ impl Scene {
         }
     }
 
-    /// Moves the layer at `from` so it ends up at index `to` (clamped).
+    /// Moves the layer at `from` so it ends up at `to` (clamped), both counting [`layers`]:
+    /// a group moves whole.
+    ///
+    /// [`layers`]: Scene::layers
     pub fn move_layer(&mut self, from: usize, to: usize) {
-        if from >= self.objects.len() {
+        let mut blocks: Vec<Vec<ObjectId>> = self
+            .layers()
+            .into_iter()
+            .map(|id| self.members(id))
+            .collect();
+        if from >= blocks.len() {
             return;
         }
-        let to = to.min(self.objects.len() - 1);
-        let o = self.objects.remove(from);
-        self.objects.insert(to, o);
+        let block = blocks.remove(from);
+        blocks.insert(to.min(blocks.len()), block);
+        let mut old = std::mem::take(&mut self.objects);
+        for id in blocks.into_iter().flatten() {
+            if let Some(i) = old.iter().position(|o| o.id == id) {
+                self.objects.push(old.remove(i));
+            }
+        }
     }
 
     /// A visible ground plane, standing in for the default ground.
@@ -827,6 +1007,56 @@ mod tests {
     }
 
     #[test]
+    fn a_groups_parts_move_copy_and_go_together() {
+        let mut s = Scene::default();
+        let loose = s.add(Object::new("floor", Primitive::Cube.mesh(), 1.0));
+        let mut a = Object::new("leg", Primitive::Cube.mesh(), 1.0);
+        a.position = Vec3::new(9.0, 1.0, 0.0);
+        let mut b = a.clone();
+        b.position.x = 11.0;
+        let first = s.add_group("Table", vec![a, b]).unwrap();
+        assert_eq!(s.members(first).len(), 2);
+        assert_eq!(s.layers(), [loose, first]);
+        assert_eq!(s.pivot(first), Some(Vec3::new(10.0, 0.0, 0.0)));
+
+        s.translate(first, Vec3::Z);
+        s.turn(first, 90.0);
+        let p: Vec<Vec3> = s
+            .members(first)
+            .iter()
+            .map(|&m| s.get(m).unwrap().position)
+            .collect();
+        assert!((p[0] - Vec3::new(10.0, 1.0, 2.0)).length() < 1e-4, "{p:?}");
+        assert!((p[1] - Vec3::new(10.0, 1.0, 0.0)).length() < 1e-4, "{p:?}");
+        s.resize(first, 2.0);
+        assert_eq!(
+            s.group_bounds(first).unwrap().0.y,
+            0.0,
+            "stays on the ground"
+        );
+        s.resize(first, -1.0);
+
+        let copy = s.duplicate(first).unwrap();
+        assert_eq!(s.get(copy).unwrap().group.as_ref().unwrap().name, "Table 2");
+        assert_eq!(s.layers().len(), 3);
+        s.move_layer(2, 0);
+        assert_eq!(s.layers(), [copy, loose, first], "the whole group moved");
+        assert_eq!(s.members(copy).len(), 2);
+
+        s.delete(copy);
+        assert_eq!(s.objects.len(), 3);
+        s.ungroup(first);
+        assert_eq!(s.layers().len(), 3);
+        // One part doesn't make a group.
+        let one = s.add_group(
+            "Ball",
+            vec![Object::new("x", Primitive::Sphere.mesh(), 1.0)],
+        );
+        assert_eq!(s.get(one.unwrap()).unwrap().group, None);
+        assert_eq!(s.get(one.unwrap()).unwrap().name, "Ball");
+    }
+
+    #[test]
     fn history_is_capped() {
         let mut s = Scene::default();
         let mut h = History::default();
@@ -858,5 +1088,13 @@ mod tests {
         );
         assert!((s.sun_dir().length() - 1.0).abs() < 1e-5);
         assert_eq!(sky("Dawn").name(), "Dawn");
+    }
+
+    #[test]
+    fn the_suns_direction_is_turned_out_of_bryces_frame() {
+        let mut sun = default_sun();
+        sun.direction = [0.0, 0.6, 0.8];
+        let sky = SceneSky::new(None, Sky::default(), Some(sun));
+        assert!((sky.sun_dir() - Vec3::new(0.0, 0.6, -0.8)).length() < 1e-5);
     }
 }

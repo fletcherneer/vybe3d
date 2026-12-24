@@ -9,7 +9,7 @@ A standard zip archive (deflate) with the extension `.vybe`. Any zip tool can op
 
 | Entry            | Required | Contents                                                       |
 |------------------|----------|----------------------------------------------------------------|
-| `manifest.json`  | yes      | `{"format": "vybe3d project", "version": 6, "generator": "vybe3d 0.1.0"}` |
+| `manifest.json`  | yes      | `{"format": "vybe3d project", "version": 7, "generator": "vybe3d 0.1.0"}` |
 | `scene.json`     | yes      | the scene (below)                                              |
 | `thumbnail.png`  | no       | RGBA/RGB PNG of the viewport at save time, ≤ 320 px wide (Open Recent shows it) |
 | `meshes/<n>.mesh`| no       | geometry for `embedded` objects (below)                        |
@@ -17,7 +17,8 @@ A standard zip archive (deflate) with the extension `.vybe`. Any zip tool can op
 
 Readers refuse a `format` other than `"vybe3d project"`. They also refuse a `version` newer
 than the one they write, with a "made by a newer vybe3d" message. Version 2 added object
-materials; version 1 files still load (below). Version 3 added infinite planes, version 4 object skew, `ground` and lights, version 5 pictures, version 6 scene textures. Entries they don't know are
+materials; version 1 files still load (below). Version 3 added infinite planes, version 4 object skew, `ground` and lights, version 5 pictures, version 6 scene textures, version 7 groups and, on the sky, `origin` (the library scene it came from) and `clouds`
+(cloud textures that no library file holds). Entries they don't know are
 ignored. Size caps: JSON 64 MiB, a mesh 1 GiB, the thumbnail 8 MiB,
 a picture 64 MiB.
 
@@ -64,6 +65,9 @@ the target, so a crash never leaves a half-written project.
 - `ground` (optional, version 4): `false` when there's no ground at y = 0 unless a ground plane
   is added, as in Bryce's scenes. Absent means the usual vybe3d ground.
 - `rotation` is in degrees, applied Y, then X, then Z.
+- `group` (optional, version 7) is `{"id": …, "name": …}`: objects sharing an id are the parts
+  of one model. A `library` path may name part of a file: `scene.br3#<object id>`, or
+  `models.obp@<model id>#<object id>` for a model library.
 - `skew` (optional, version 4) is a 3×3 matrix as three columns, applied in the object's own
   space before `scale`: shear from a Bryce scene that rotation and scale can't express. Absent
   means none.
