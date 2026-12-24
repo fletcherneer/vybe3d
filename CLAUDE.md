@@ -37,7 +37,8 @@ crates/
                palette/grey/RGB(A), the tiff crate can't do palette); dxf (3DFACE meshes); scene (.br3:
                object tree, placement matrices, cameras + which one renders, torus radii, embedded
                materials/textures/sky, docs/formats/scene.md); picture (CPictTexture + C3dCImage images with
-               alpha, docs/formats/texture.md). Planned: terrain/mesh/light payloads
+               alpha, docs/formats/texture.md). Scenes' terrain grids, imported
+               meshes and light settings are decoded too
   vybe-noise   Bryce-compatible noise tables + lattice hashes (docs/formats/noise.md)
   vybe-import  builds the user's private asset library from THEIR OWN CD: image file, raw device or mounted
                folder; verifies it's the Bryce CD (data.1 holds "Bryce 3D.exe"), skips third-party installers,
@@ -57,7 +58,7 @@ crates/
                Mesh, CD asset scan), assets (AssetCache: shared mesh cache, `safe_join`, library-relative
                Sources), br3 (Bryce scene → Scene + Camera: z flips (Bryce is left-handed), ×10 units,
                shear → Object.skew, diagonal FOV → vertical, `default_ground` off; terrains, meshes,
-               slabs and lights are skipped and listed). Errors: thiserror `Error` + a `Context` trait; `e.chain()` gives the full message
+               slabs as planes and point/spot lights come across; the rest is skipped and listed). Errors: thiserror `Error` + a `Context` trait; `e.chain()` gives the full message
   vybe-materials procedural texture evaluator (noise kernels/octaves, filters, colour maps, combination;
                docs/formats/texture.md). `Tables` come from the user's exe (`fallback()` without it).
                tests/cd_previews.rs renders every .brt preset against Bryce's own previews

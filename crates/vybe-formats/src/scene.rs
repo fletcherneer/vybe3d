@@ -127,6 +127,8 @@ pub struct Object {
     pub torus: Option<[f64; 2]>,
     /// A terrain's (or lattice's) height grid.
     pub terrain: Option<HeightField>,
+    /// An imported mesh's triangles.
+    pub mesh: Option<TriMesh>,
     /// A light's settings.
     pub light: Option<LightBlock>,
     /// A group's members, or the objects linked to this one: both are placed relative to it.
@@ -173,6 +175,24 @@ impl HeightField {
         let h = f64::from(h);
         h >= self.clip[0] && h <= self.clip[1]
     }
+}
+
+/// An imported triangle mesh (`C3dTriMeshType2`), in its object's own space.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TriMesh {
+    pub points: Vec<[f32; 3]>,
+    /// Smoothing normals; empty for a faceted mesh.
+    pub normals: Vec<[f32; 3]>,
+    pub faces: Vec<Face>,
+}
+
+/// One triangle. Its points run so that (b − a) × (c − a) points along `normal`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Face {
+    pub points: [u32; 3],
+    /// Indices into [`TriMesh::normals`]; meaningless when there are none.
+    pub normals: [u32; 3],
+    pub normal: [f32; 3],
 }
 
 impl Object {
@@ -281,6 +301,18 @@ impl Scene {
     }
 }
 
+/// The mesh block: a version, then the counts, the bounds, and from `MESH_DATA` the arrays.
+const MESH_BLOCK: usize = 0x280;
+const MESH_POINTS: usize = 0x284;
+const MESH_NORMALS: usize = 0x288;
+const MESH_FACES: usize = 0x28c;
+const MESH_UVS: usize = 0x290;
+const MESH_DATA: usize = 0x35c;
+const VECTOR_LEN: usize = 24;
+const UV_LEN: usize = 8;
+const FACE_LEN: usize = 64;
+const FACE_LEN_UV: usize = 76;
+
 /// End of the object block (the last field is the u32 at 0x200).
 const OBJECT_LEN: usize = 0x204;
 const ORIGIN_MATRIX: usize = 0x11c;
@@ -341,6 +373,11 @@ pub fn decode_object(class: &str, id: u32, data: &[u8]) -> Result<Object> {
     } else {
         None
     };
+    let mesh = if kind == Kind::Mesh {
+        Some(decode_tri_mesh(data)?)
+    } else {
+        None
+    };
     let light = match &kind {
         Kind::Light(class) => Some(decode_light(class == "C3dConeLight", data)?),
         _ => None,
@@ -358,8 +395,68 @@ pub fn decode_object(class: &str, id: u32, data: &[u8]) -> Result<Object> {
         tracks: std::array::from_fn(|i| p.u32(TRACKS + 4 * i)),
         torus,
         terrain,
+        mesh,
         light,
         children: Vec::new(),
+    })
+}
+
+/// Decodes a `C3dTriMeshType2`'s triangles: points, smoothing normals, picture coordinates
+/// (skipped) and faces, one after another.
+fn decode_tri_mesh(data: &[u8]) -> Result<TriMesh> {
+    let bad = |what: String| Error::Scene(format!("mesh: {what}"));
+    let p = Payload::new("C3dTriMeshType2", data, MESH_DATA)?;
+    let version = p.expect_version(MESH_BLOCK, &[1, 2])?;
+    let [points, normals, faces, uvs] =
+        [MESH_POINTS, MESH_NORMALS, MESH_FACES, MESH_UVS].map(|o| p.u32(o) as usize);
+    let face_len = if version == 2 { FACE_LEN_UV } else { FACE_LEN };
+    // Version 2 faces carry three picture-coordinate indices before the normal.
+    let face_normal = if version == 2 { 36 } else { 24 };
+    let need = [
+        (points, VECTOR_LEN),
+        (normals, VECTOR_LEN),
+        (uvs, UV_LEN),
+        (faces, face_len),
+    ]
+    .iter()
+    .try_fold(MESH_DATA, |sum, &(n, len)| {
+        n.checked_mul(len).and_then(|b| sum.checked_add(b))
+    })
+    .filter(|&n| n <= data.len())
+    .ok_or_else(|| bad("counts run past the end".into()))?;
+    let p = Payload::new("C3dTriMeshType2", data, need)?;
+    let vector = |o: usize| -> Result<[f32; 3]> {
+        let v = p.vec3d(o).map(|c| c as f32);
+        if v.iter().all(|c| c.is_finite()) {
+            Ok(v)
+        } else {
+            Err(bad(format!("a coordinate at {o:#x} isn't a number")))
+        }
+    };
+    let list = |start: usize, n: usize| -> Result<Vec<[f32; 3]>> {
+        (0..n).map(|i| vector(start + VECTOR_LEN * i)).collect()
+    };
+    let normal_start = MESH_DATA + VECTOR_LEN * points;
+    let face_start = normal_start + VECTOR_LEN * normals + UV_LEN * uvs;
+    let faces = (0..faces)
+        .map(|i| {
+            let o = face_start + face_len * i;
+            let face = Face {
+                points: std::array::from_fn(|k| p.u32(o + 4 * k)),
+                normals: std::array::from_fn(|k| p.u32(o + 12 + 4 * k)),
+                normal: vector(o + face_normal)?,
+            };
+            let inside = |ids: [u32; 3], n: usize| ids.iter().all(|&i| (i as usize) < n);
+            if !inside(face.points, points) || (normals > 0 && !inside(face.normals, normals)) {
+                return Err(bad(format!("face {i} points outside the mesh")));
+            }
+            Ok(face)
+        })
+        .collect::<Result<_>>()?;
+    Ok(TriMesh {
+        points: list(MESH_DATA, points)?,
+        normals: list(normal_start, normals)?,
+        faces,
     })
 }
 
@@ -883,6 +980,70 @@ mod tests {
         data[HEIGHT_PACKED_LEN..HEIGHT_PACKED_LEN + 4].copy_from_slice(&u32b(body.len() as u32));
         data.extend_from_slice(body);
         data
+    }
+
+    /// A one-triangle mesh payload, with a smoothing normal and picture coordinates.
+    fn tri_mesh(big: bool, version: u32, index: u32) -> Vec<u8> {
+        let mut data = object(big, "Mesh", IDENTITY, IDENTITY, 0);
+        data.resize(MESH_DATA, 0);
+        let u = |v: u32| {
+            if big {
+                v.to_be_bytes()
+            } else {
+                v.to_le_bytes()
+            }
+        };
+        let f = |v: f64| {
+            if big {
+                v.to_be_bytes()
+            } else {
+                v.to_le_bytes()
+            }
+        };
+        let uvs = if version == 2 { 2 } else { 0 };
+        for (o, v) in [
+            (MESH_BLOCK, version),
+            (MESH_POINTS, 3),
+            (MESH_NORMALS, 1),
+            (MESH_FACES, 1),
+            (MESH_UVS, uvs),
+        ] {
+            data[o..o + 4].copy_from_slice(&u(v));
+        }
+        for v in [0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 0., 1.] {
+            data.extend(f(v));
+        }
+        data.resize(data.len() + UV_LEN * uvs as usize, 0);
+        for v in [0, 1, index, 0, 0, 0] {
+            data.extend(u(v));
+        }
+        if version == 2 {
+            data.resize(data.len() + 12, 0);
+        }
+        for v in [0., 0., 1.] {
+            data.extend(f(v));
+        }
+        data.resize(data.len() + 16, 0);
+        data
+    }
+
+    #[test]
+    fn meshes_decode_and_refuse_damage() {
+        for (big, version) in [(false, 1), (true, 1), (true, 2)] {
+            let data = tri_mesh(big, version, 2);
+            let o = decode_object("C3dTriMeshType2", 1, &data).unwrap();
+            let m = o.mesh.unwrap();
+            assert_eq!(m.points, [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]]);
+            assert_eq!(m.normals, [[0., 0., 1.]]);
+            assert_eq!(m.faces[0].points, [0, 1, 2]);
+            assert_eq!(m.faces[0].normal, [0., 0., 1.]);
+            assert!(decode_object("C3dTriMeshType2", 1, &data[..data.len() - 1]).is_err());
+        }
+        assert!(decode_object("C3dTriMeshType2", 1, &tri_mesh(true, 1, 3)).is_err());
+        // Counts far past the data must not be trusted.
+        let mut huge = tri_mesh(true, 1, 2);
+        huge[MESH_FACES..MESH_FACES + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(decode_object("C3dTriMeshType2", 1, &huge).is_err());
     }
 
     #[test]

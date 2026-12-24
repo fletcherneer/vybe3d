@@ -45,7 +45,7 @@ fn projects_link_to_cd_terrains_instead_of_copying_them() {
         .scene
         .objects
         .iter()
-        .find(|x| matches!(&x.source, Source::Library(r) if br3::terrain_reference(r).is_some()))
+        .find(|x| matches!(&x.source, Source::Library(r) if br3::geometry_reference(r).is_some()))
         .expect("a linked terrain")
         .clone();
 
@@ -141,6 +141,9 @@ fn every_cd_scene_keeps_its_materials_through_a_project() {
         assert!(loaded.missing.is_empty(), "{name}: {:?}", loaded.missing);
         for (a, b) in o.scene.objects.iter().zip(&loaded.scene.objects) {
             assert_eq!(a.material, b.material, "{name}: {}", a.name);
+            // Linked terrains and meshes are read back from the scene file.
+            assert_eq!(a.mesh.positions, b.mesh.positions, "{name}: {}", a.name);
+            assert_eq!(a.mesh.indices, b.mesh.indices, "{name}: {}", a.name);
             textured += usize::from(!a.material.textures.is_empty());
         }
     }

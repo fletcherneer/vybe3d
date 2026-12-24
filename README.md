@@ -57,17 +57,16 @@ What works today:
   File → Export Image… or the command line
 - **Bryce scenes (early):** File → Open reads Bryce's `.br3` scene files: shapes, groups,
   terrains, water slabs, radial lights and spotlights, materials and their procedural
-  textures, picture textures (how they wrap a shape is close but not exact), the
-  sky and the camera Bryce renders from. Imported meshes aren't read yet (the status line says
-  what was left out). A project saved from a scene in your library links to
-  its terrains, textures and pictures there; from a scene anywhere else it keeps copies
+  textures, picture textures (how they wrap a shape is close but not exact), imported meshes,
+  the sky and the camera Bryce renders from. The status line says if anything was left out. A
+  project saved from a scene in your library links to its terrains, meshes, textures and
+  pictures there; from a scene anywhere else it keeps copies
 
 Still to come, roughly in this order:
 
 - The Material Lab and the texture editor
 - Volume materials (cloud and smoke filling an object)
 - Terrain editing
-- The rest of Bryce's scenes: imported meshes
 - The rest of the renderer: Bryce's sky and haze, lights, soft shadows, anti-aliasing options
 - Animation and video export
 - macOS and Windows builds

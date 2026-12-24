@@ -4,6 +4,7 @@
 //! the rendering camera come across. Objects vybe3d can't show yet (terrains, meshes, slabs,
 //! lights) are listed in [`Opened::skipped`].
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use glam::{EulerRot, Mat3, Mat4, Vec2, Vec3};
@@ -43,7 +44,7 @@ pub struct Opened {
     /// Objects left out, with why.
     pub skipped: Vec<(String, &'static str)>,
     /// The terrains: each one's object in `scene` and its id in the file.
-    terrains: Vec<(ObjectId, u32)>,
+    linked: Vec<(ObjectId, u32)>,
 }
 
 impl Opened {
@@ -54,7 +55,7 @@ impl Opened {
         let Source::Library(rel) = file else {
             return;
         };
-        for &(object, id) in &self.terrains {
+        for &(object, id) in &self.linked {
             if let Some(o) = self.scene.get_mut(object) {
                 o.source = Source::Library(format!("{rel}#{id}"));
             }
@@ -70,22 +71,21 @@ impl Opened {
 
 /// Splits a reference made by [`Opened::link`] into the scene file and the terrain's
 /// id. `None` for any other path.
-pub fn terrain_reference(rel: &str) -> Option<(&str, u32)> {
+pub fn geometry_reference(rel: &str) -> Option<(&str, u32)> {
     let (file, id) = rel.rsplit_once('#')?;
     Some((file, id.parse().ok()?)).filter(|(f, _)| is_scene(std::path::Path::new(f)))
 }
 
-/// The geometry of the terrain with `id` in the scene file at `path`.
-pub fn read_terrain(path: &std::path::Path, id: u32) -> crate::Result<Arc<Mesh>> {
+/// The geometry of the terrain or mesh with `id` in the scene file at `path`.
+pub fn read_geometry(path: &std::path::Path, id: u32) -> crate::Result<Arc<Mesh>> {
     let scene = decode_file(path)?;
-    let field = scene
-        .flatten()
-        .into_iter()
-        .find(|(o, _)| o.id == id)
-        .and_then(|(o, _)| o.terrain.as_ref());
-    match field {
-        Some(t) => Ok(terrain_mesh(t)),
-        None => crate::error::bail!("{} has no terrain {id}", path.display()),
+    let found = scene.flatten().into_iter().find(|(o, _)| o.id == id);
+    match found {
+        Some((o, _)) if o.terrain.is_some() => {
+            Ok(terrain_mesh(o.terrain.as_ref().expect("checked")))
+        }
+        Some((o, _)) if o.mesh.is_some() => Ok(triangle_mesh(o.mesh.as_ref().expect("checked"))),
+        _ => crate::error::bail!("{} has no geometry {id}", path.display()),
     }
 }
 
@@ -120,7 +120,7 @@ pub fn open(b: &bryce::Scene) -> Opened {
     scene.sky = sky;
     scene.default_ground = false;
     let mut skipped = Vec::new();
-    let mut terrains = Vec::new();
+    let mut linked = Vec::new();
     for (o, m) in b.flatten() {
         let primitive = match &o.kind {
             Kind::Cube => Primitive::Cube,
@@ -164,11 +164,21 @@ pub fn open(b: &bryce::Scene) -> Opened {
                 if let Some(mat) = material(b, o) {
                     obj.material = mat;
                 }
-                terrains.push((scene.add(obj), o.id));
+                linked.push((scene.add(obj), o.id));
                 continue;
             }
             Kind::Mesh => {
-                skipped.push((o.name.clone(), "meshes in scenes aren't read yet"));
+                let Some(t) = o.mesh.as_ref().filter(|t| !t.faces.is_empty()) else {
+                    skipped.push((o.name.clone(), "empty meshes aren't shown"));
+                    continue;
+                };
+                let mut obj = Object::new(o.name.clone(), triangle_mesh(t), 1.0);
+                obj.source = crate::scene::Source::Embedded;
+                place(&mut obj, &m);
+                if let Some(mat) = material(b, o) {
+                    obj.material = mat;
+                }
+                linked.push((scene.add(obj), o.id));
                 continue;
             }
             Kind::Light(class) => {
@@ -226,8 +236,36 @@ pub fn open(b: &bryce::Scene) -> Opened {
         scene,
         camera: b.camera().map(|c| camera(c, aspect(b.size))),
         skipped,
-        terrains,
+        linked,
     }
+}
+
+/// An imported mesh in vybe3d's frame: z changes sign, so the winding turns round. Corners
+/// sharing a point and a smoothing normal share a vertex; without smoothing normals every face
+/// is flat.
+fn triangle_mesh(t: &bryce::TriMesh) -> Arc<Mesh> {
+    let flip = |v: [f32; 3]| Vec3::from_array(v) * FLIP;
+    let (mut positions, mut normals, mut indices) = (Vec::new(), Vec::new(), Vec::new());
+    let mut shared: HashMap<(u32, u32), u32> = HashMap::new();
+    for f in &t.faces {
+        for k in [0, 2, 1] {
+            let point = f.points[k];
+            let mut add = |normal: [f32; 3]| {
+                positions.push(flip(t.points[point as usize]));
+                normals.push(flip(normal).normalize_or(Vec3::Y));
+                positions.len() as u32 - 1
+            };
+            indices.push(if t.normals.is_empty() {
+                add(f.normal)
+            } else {
+                let n = f.normals[k];
+                *shared
+                    .entry((point, n))
+                    .or_insert_with(|| add(t.normals[n as usize]))
+            });
+        }
+    }
+    Mesh::new(positions, Some(normals), None, indices)
 }
 
 /// A terrain's mesh: the grid at its own resolution, as Bryce renders it (flat triangles, fixed
@@ -772,6 +810,7 @@ mod tests {
             tracks: [0; 7],
             torus: None,
             terrain: None,
+            mesh: None,
             light: None,
             children: Vec::new(),
         };
@@ -815,9 +854,9 @@ mod tests {
     }
 
     #[test]
-    fn terrain_references_name_a_scene_and_an_id() {
+    fn geometry_references_name_a_scene_and_an_id() {
         assert_eq!(
-            terrain_reference("cd/a #1/x.BR3#42"),
+            geometry_reference("cd/a #1/x.BR3#42"),
             Some(("cd/a #1/x.BR3", 42))
         );
         for other in [
@@ -827,7 +866,7 @@ mod tests {
             "cd/x.br3#-1",
             "cd/x#1.tif",
         ] {
-            assert_eq!(terrain_reference(other), None, "{other}");
+            assert_eq!(geometry_reference(other), None, "{other}");
         }
     }
 
@@ -837,11 +876,11 @@ mod tests {
             scene: Scene::default(),
             camera: None,
             skipped: Vec::new(),
-            terrains: Vec::new(),
+            linked: Vec::new(),
         };
         let mut t = Object::new("t", Primitive::Cube.mesh(), 1.0);
         t.source = Source::Embedded;
-        o.terrains.push((o.scene.add(t), 7));
+        o.linked.push((o.scene.add(t), 7));
         o.link(&Source::Embedded);
         assert_eq!(o.scene.objects[0].source, Source::Embedded);
         o.link(&Source::Library("cd/s.br3".into()));
@@ -849,6 +888,33 @@ mod tests {
             o.scene.objects[0].source,
             Source::Library("cd/s.br3#7".into())
         );
+    }
+
+    #[test]
+    fn imported_meshes_are_mirrored_and_keep_facing_outwards() {
+        let mut t = bryce::TriMesh {
+            points: vec![[0., 0., 1.], [1., 0., 1.], [0., 1., 1.], [1., 1., 1.]],
+            normals: Vec::new(),
+            faces: [[0, 1, 2], [2, 1, 3]]
+                .map(|points| bryce::Face {
+                    points,
+                    normals: [0; 3],
+                    normal: [0., 0., 1.],
+                })
+                .to_vec(),
+        };
+        // Faceted: every corner its own vertex.
+        let m = triangle_mesh(&t);
+        assert_eq!((m.positions.len(), m.indices.len()), (6, 6));
+        for tri in m.indices.chunks(3) {
+            let [a, b, c] = [0, 1, 2].map(|k| m.positions[tri[k] as usize]);
+            assert_eq!(a.z, -1.0);
+            assert!((b - a).cross(c - a).dot(m.normals[tri[0] as usize]) > 0.0);
+            assert_eq!(m.normals[tri[0] as usize], Vec3::NEG_Z);
+        }
+        // Smoothed: corners with the same point and normal are one vertex.
+        t.normals = vec![[0., 0., 1.]];
+        assert_eq!(triangle_mesh(&t).positions.len(), 4);
     }
 
     #[test]

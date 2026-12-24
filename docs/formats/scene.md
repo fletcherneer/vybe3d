@@ -69,7 +69,7 @@ absolute:
 | 0x200 | u32 | path-related value (object +0x6a0, channel 1) |
 
 The block is 0x178 bytes, so a plain shape payload is 0x280 (640) bytes. Groups add 4 bytes,
-cameras a camera block, and terrains and meshes their geometry (not decoded yet).
+cameras a camera block, and terrains and meshes their geometry.
 
 ### Placement
 Both matrices are four rows of three doubles: the object's x, y and z axes, then a translation.
@@ -98,6 +98,29 @@ and floats on the left instead of the right).
 Primitives are unit-sized in their own space: sphere radius 1, cube ±1, cylinder and cone
 y −1…1 with radius 1, matching Bryce's renders once placed as above (AnimateTutor's umbrella
 cone, sphere and floats line up to a few pixels at 640 × 480).
+
+### Imported meshes: `C3dTriMeshType2`
+After the common object header and shape block, at 0x280 (all 166 on the CD, in scenes and
+object libraries, fit this to the byte):
+
+| offset | type | meaning |
+|--------|------|---------|
+| 0x280 | u32 | version: 1 or 2 |
+| 0x284 | u32 | number of points |
+| 0x288 | u32 | number of smoothing normals (0 = faceted) |
+| 0x28c | u32 | number of faces |
+| 0x290 | u32 | number of picture coordinates (0 in version 1) |
+| 0x294 | 6 × f64 | bounding box, minimum then maximum, 2% larger than the points |
+| 0x35c | points × 3 f64 | points, in the object's own space |
+| then | normals × 3 f64 | unit normals |
+| then | coordinates × 8 bytes | picture coordinates (not decoded) |
+| then | faces × 64 or 76 bytes | faces |
+
+A face is three point indices, three normal indices, in version 2 three picture-coordinate
+indices, the face normal (3 × f64) and four more u32s (not decoded). In all 101,559 faces
+(b − a) × (c − a) points along the face normal, in Bryce's coordinates; mirroring z for vybe3d
+therefore swaps two corners. The placement matrices apply to the points as they are. Evidence:
+duck, TheLight and Skeleton Dream render with their meshes where Bryce draws them.
 
 ### Torus: `C3dTorusType`
 After the shape block, a 0x14-byte block at 0x280 (payload 0x294 = 668 bytes):
@@ -216,5 +239,5 @@ where the saved view is kept is unknown. Rendering through `top` would also need
 1° (the camera is clamped to 20°), a pitch of 90° and no haze over its long distance.
 
 ## Not decoded yet
-Mesh (`C3dTriMeshType2`) geometry, the extra group word, and the document settings other than the picture's size (current time and so on).
+Mesh picture coordinates, the extra group word, and the document settings other than the picture's size (current time and so on).
 Picture textures are in texture.md.
