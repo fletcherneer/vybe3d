@@ -6,11 +6,13 @@ use eframe::egui::{self, TextureOptions, vec2};
 use glam::Vec3;
 use vybe_core::material::{Channel, ObjectMaterial};
 use vybe_formats::material::{Material, TextureRef};
+use vybe_formats::texture::Texture;
 use vybe_render::Settings;
 use vybe_render::preview::PreviewScene;
 use vybe_render::surface::{FLAG_ADDITIVE, FLAG_GLOW, FLAG_NO_REFRACTION};
 use vybe_render::volume::FLAG_VOLUME;
 
+use super::texture::TextureEditor;
 use super::{color_edit, section, theme};
 use crate::app::App;
 use crate::render::find_texture;
@@ -24,7 +26,7 @@ const PREVIEW_SUN: Vec3 = Vec3::new(-0.45, 0.6, 0.66);
 #[derive(Default)]
 pub struct MaterialLab {
     /// The material the preview shows, or is being rendered to show.
-    shown: Option<Material>,
+    shown: Option<(Material, Vec<(u32, Texture)>)>,
     task: Option<Task<egui::ColorImage>>,
     texture: Option<egui::TextureHandle>,
 }
@@ -44,11 +46,12 @@ impl App {
                 format!("Material Lab: {name}")
             },
         );
-        if let Some((_, _, m)) = &edit {
-            self.update_preview(ctx, &mut lab, m);
+        if edit.is_some() {
+            self.update_preview(ctx, &mut lab);
         }
         let textures = self.texture_choices();
         let mut after = edit.as_ref().map(|e| e.2.clone());
+        let (mut open_texture, mut new_texture) = (None, false);
         egui::Window::new(title)
             .id(egui::Id::unique("material lab"))
             .open(&mut open)
@@ -67,7 +70,10 @@ impl App {
                             .max_height(theme::MATERIAL_LAB_HEIGHT)
                             .min_scrolled_height(theme::MATERIAL_LAB_HEIGHT)
                             .show(ui, |ui| {
-                                ui.add_enabled_ui(!locked, |ui| controls(ui, m, &textures));
+                                ui.add_enabled_ui(!locked, |ui| {
+                                    (open_texture, new_texture) = texture_list(ui, &textures);
+                                    controls(ui, m, &textures);
+                                });
                             });
                     });
                 });
@@ -75,16 +81,23 @@ impl App {
                     ui.weak("This layer is locked.");
                 }
             });
-        if let (Some((id, false, before)), Some(after)) = (edit, after)
-            && before != after
+        if let (Some((id, false, before)), Some(mut after)) = (edit, after)
+            && let Some(o) = self.doc.scene.get(id)
         {
-            // The parts of a model that looked the same go on doing so.
-            for part in self.doc.scene.members(id) {
-                if let Some(o) = self.doc.scene.get_mut(part)
-                    && o.material.material == before
-                {
-                    o.material.material = after.clone();
-                }
+            let mut material = o.material.clone();
+            if new_texture {
+                let texture = TextureRef::Procedural(material.add_texture());
+                // On the colours to begin with, so it's seen.
+                Channel::Diffuse.set_texture(&mut after, Some(texture));
+                Channel::Ambient.set_texture(&mut after, Some(texture));
+                open_texture = Some(texture.id());
+            }
+            if new_texture || before != after {
+                material.material = after;
+                self.doc.scene.restyle(id, &material);
+            }
+            if let Some(texture) = open_texture {
+                self.ui_state.texture_editor = Some(TextureEditor::new(texture));
             }
         }
         if open {
@@ -94,7 +107,7 @@ impl App {
 
     /// Takes in a finished preview, and starts the next if the material has moved on. One at
     /// a time, so dragging a slider doesn't pile up renders.
-    fn update_preview(&self, ctx: &egui::Context, lab: &mut MaterialLab, m: &Material) {
+    fn update_preview(&self, ctx: &egui::Context, lab: &mut MaterialLab) {
         if let Some(task) = &mut lab.task {
             match task.poll() {
                 Status::Running => return,
@@ -109,10 +122,15 @@ impl App {
         let Some(o) = self.doc.scene.selected_object() else {
             return;
         };
-        if lab.shown.as_ref() == Some(m) {
+        let (m, edited) = (&o.material.material, &o.material.edited);
+        if lab
+            .shown
+            .as_ref()
+            .is_some_and(|s| &s.0 == m && &s.1 == edited)
+        {
             return;
         }
-        lab.shown = Some(m.clone());
+        lab.shown = Some((m.clone(), edited.clone()));
         lab.task = Some(render_preview(
             ctx,
             &o.material,
@@ -133,11 +151,17 @@ impl App {
             .as_ref()
             .and_then(|p| self.library.find_material(p))
             .map(|(l, i)| &self.library.materials[l].presets[i]);
+        let made = o
+            .material
+            .edited
+            .iter()
+            .map(|(id, _)| TextureRef::Procedural(*id));
         let refs = o
             .material
             .material
             .textures()
-            .chain(preset.into_iter().flat_map(|p| p.material.textures()));
+            .chain(preset.into_iter().flat_map(|p| p.material.textures()))
+            .chain(made);
         choices(refs, |t| match t {
             TextureRef::Procedural(id) => {
                 find_texture(&self.library.materials, &o.material, id).map(|t| t.name)
@@ -146,6 +170,30 @@ impl App {
             TextureRef::Unknown { .. } => None,
         })
     }
+}
+
+/// The material's procedural textures, to open in the texture editor, and a button for a new
+/// one. Returns the one to open, and whether to make one.
+fn texture_list(ui: &mut egui::Ui, textures: &[(TextureRef, String)]) -> (Option<u32>, bool) {
+    let (mut open, mut new) = (None, false);
+    section(ui, "Textures", |ui| {
+        for (t, name) in textures {
+            if let TextureRef::Procedural(id) = *t {
+                ui.label(name);
+                if ui.button("Edit…").clicked() {
+                    open = Some(id);
+                }
+                ui.end_row();
+            }
+        }
+        ui.label("");
+        new = ui
+            .button("New texture")
+            .on_hover_text("Make your own noise texture")
+            .clicked();
+        ui.end_row();
+    });
+    (open, new)
 }
 
 /// Each usable texture once, with a name to show: its own if it has a real one, else its

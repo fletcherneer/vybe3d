@@ -64,6 +64,8 @@ What works today:
 - **Material Lab:** edit every channel of an object's material (colours, shine, reflection,
   transparency, bumps, volume settings), choose which channels a texture drives, and watch a
   ray traced preview. Your changes are saved in the project
+- **Texture editor:** change the noise, filters and colours behind a material's textures, in up
+  to three blended layers, or make new ones
 - **Image export:** save the view as a PNG at up to 8K, ray traced or preview quality, from
   File → Export Image… or the command line, with a progress bar and Cancel while it renders
 - **Progress:** opening files, adding models and reshaping terrains run in the background, with a
@@ -77,7 +79,8 @@ What works today:
 
 Still to come, roughly in this order:
 
-- The texture editor, and saving your own materials to the library
+- Saving your own materials to the library, and the rest of the texture editor (every noise
+  type, mode and colour map)
 - The other volume materials (shapes cut from solid textures, visible light beams)
 - The rest of the Terrain Editor: zooming into part of a map, colour mapping and animation
 - The rest of the renderer: Bryce's sky and haze, lights, soft shadows, anti-aliasing options
@@ -176,8 +179,9 @@ A few things to know:
 ### Sharing your projects
 
 `.vybe` files **link** to the Bryce models, terrains and scene textures they use instead of
-copying them in. The exception is a terrain you've edited: the project stores its heights, so
-if it started as one of the CD's terrains, what you share is your reworked copy of it.
+copying them in. The exceptions are what you've edited. The project stores an edited terrain's
+heights and an edited texture's settings, so if either started as one of the CD's, what you share
+is your reworked copy of it.
 A project saved from one of the CD's scenes still holds that scene's layout and settings.
 Anyone who opens your project sees those assets only if they've imported their own CD;
 otherwise boxes stand in for them. Your own models and pictures are stored inside the project. So are the terrains, textures and
@@ -206,8 +210,10 @@ The window has four parts:
 |--------|---------|
 | Orbit | Drag |
 | Move an object | Drag it (hold Shift to move it up or down) |
-| Pan | Ctrl+drag (or hold Space and drag), right-drag or middle-drag |
+| Pan over the ground | Ctrl+drag (or hold Space and drag), right-drag or middle-drag |
+| Raise or lower the view | Hold Shift while panning, or Shift+↑ / Shift+↓ |
 | Zoom | Scroll |
+| Orbit / pan from the keyboard | Arrow keys / Ctrl+arrow keys |
 | Frame the selection | F |
 | Delete | Del |
 | Duplicate | Ctrl+D |

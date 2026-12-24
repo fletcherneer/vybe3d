@@ -44,7 +44,7 @@ const FORMAT: &str = "vybe3d project";
 /// 3 added infinite planes (`"kind": "plane"` sources), which older readers can't show.
 /// 4 added object skew (shear from scene files), `ground: false` and lights, which older
 /// readers would drop.
-const VERSION: u32 = 8;
+const VERSION: u32 = 9;
 
 const MANIFEST: &str = "manifest.json";
 const SCENE: &str = "scene.json";
@@ -272,6 +272,9 @@ struct MaterialDoc {
     textures: Vec<(u32, Texture)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pictures: Vec<(u32, PictureDoc)>,
+    /// Version 9: textures changed or made in vybe3d.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    edited: Vec<(u32, Texture)>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -293,6 +296,7 @@ impl From<&ObjectMaterial> for MaterialDoc {
             scene: None,
             textures: Vec::new(),
             pictures: Vec::new(),
+            edited: m.edited.clone(),
         }
     }
 }
@@ -305,6 +309,7 @@ impl From<MaterialDoc> for ObjectMaterial {
             preview_color: d.preview_color,
             origin: d.scene,
             textures: d.textures,
+            edited: d.edited,
             pictures: Vec::new(),
         }
         .sanitized()
@@ -592,7 +597,10 @@ fn read_zip<R: Read + Seek>(r: R, assets: &mut dyn Assets) -> Result<Loaded> {
                 stored.push((id, read_picture(&mut zip, &mut images, p, &d.name)?));
             }
             ensure!(
-                m.textures.iter().all(|(_, t)| t.is_valid()),
+                m.textures
+                    .iter()
+                    .chain(&m.edited)
+                    .all(|(_, t)| t.is_valid()),
                 "object \"{}\" has a damaged texture",
                 d.name
             );
@@ -1016,6 +1024,27 @@ mod tests {
             .filter_map(|n| n.ok())
             .map(|n| n.into_owned())
             .collect()
+    }
+
+    #[test]
+    fn edited_textures_are_saved_even_on_a_preset_material() {
+        let mut scene = textured_scene(None);
+        let m = &mut scene.objects[0].material;
+        m.preset = Some(PresetRef {
+            library: "L".into(),
+            name: "P".into(),
+            id: Some(1),
+        });
+        m.textures.clear();
+        let id = m.add_texture();
+        let made = m.edited.clone();
+        let bytes = save_bytes(&scene);
+        let mut assets = TestAssets {
+            known: vec!["cd/OBJ Models/oldtree.obj"],
+        };
+        let back = read_zip(Cursor::new(&bytes), &mut assets).unwrap().scene;
+        assert_eq!(back.objects[0].material.edited, made);
+        assert_eq!(back.objects[0].material.texture(id), Some(&made[0].1));
     }
 
     #[test]
@@ -1447,7 +1476,7 @@ mod tests {
         assert_eq!(ball["material"]["preset"]["id"], 3);
         let m: Manifest =
             serde_json::from_slice(&read_entry(&mut zip, MANIFEST, MAX_JSON).unwrap()).unwrap();
-        assert_eq!(m.version, 8);
+        assert_eq!(m.version, 9);
     }
 
     #[test]

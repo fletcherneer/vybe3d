@@ -18,6 +18,7 @@ use vybe_core::plane::PlaneKind;
 
 pub mod material;
 pub mod terrain;
+pub mod texture;
 pub mod theme;
 
 /// Texture coordinates covering a whole image.

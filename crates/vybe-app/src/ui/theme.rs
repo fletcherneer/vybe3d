@@ -108,6 +108,15 @@ pub const MATERIAL_LAB_HEIGHT: f32 = 600.0;
 pub const MATERIAL_SOURCE_WIDTH: f32 = 90.0;
 pub const MATERIAL_LAB_AT: [f32; 2] = [8.0, 40.0];
 
+/// The texture editor: its flat view (and the pixels drawn for it), its controls' size, their
+/// drop-downs, and where it first opens.
+pub const TEXTURE_PREVIEW: f32 = 200.0;
+pub const TEXTURE_PREVIEW_PIXELS: usize = 200;
+pub const TEXTURE_EDITOR_WIDTH: f32 = 320.0;
+pub const TEXTURE_EDITOR_HEIGHT: f32 = 600.0;
+pub const TEXTURE_CHOICE_WIDTH: f32 = 150.0;
+pub const TEXTURE_EDITOR_AT: [f32; 2] = [660.0, 40.0];
+
 /// Content width of dialogs: most of them, and those with long lists or paths.
 pub const DIALOG_WIDTH: f32 = 400.0;
 pub const DIALOG_WIDTH_WIDE: f32 = 460.0;

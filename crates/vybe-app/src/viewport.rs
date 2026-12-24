@@ -4,6 +4,7 @@
 use eframe::egui;
 use glam::camera::rh::{proj::directx as proj, view::look_at_mat4};
 use glam::{Mat4, Vec3};
+use vybe_core::camera::Camera;
 use vybe_core::scene::ObjectId;
 use vybe_formats::Rgb;
 use vybe_formats::sky::SkyMode;
@@ -22,6 +23,12 @@ mod controls {
     /// Pan: world units per pixel, as a fraction of the camera's distance (so a drag moves the
     /// scene about as far as the pointer at any zoom).
     pub const PAN: f32 = 0.0015;
+    /// Arrow keys: orbit in radians a second, and pan as a fraction of the camera's distance
+    /// a second.
+    pub const KEY_ORBIT: f32 = 1.5;
+    pub const KEY_PAN: f32 = 0.8;
+    /// The most time one frame of a held key counts for, so a stall doesn't fling the view.
+    pub const KEY_MAX_STEP: f32 = 0.1;
     /// Zoom: fraction of the distance per point of scrolling.
     pub const ZOOM: f32 = 0.0015;
     /// Shift-drag: height change per pixel, as a fraction of the camera's distance.
@@ -54,6 +61,24 @@ pub fn drag_action(button: egui::PointerButton, hand: bool, on_object: bool) -> 
         Secondary | Middle => DragAction::Pan,
         _ if on_object => DragAction::MoveObject,
         _ => DragAction::Orbit,
+    }
+}
+
+/// Moves the camera for held arrow keys over `dt` seconds. `keys` is (right − left, up − down):
+/// the camera goes the way the arrow points, round its target, or sliding over the ground when
+/// `pan` (up is forwards). With `lift`, up and down change its height instead.
+fn arrow_move(camera: &mut Camera, keys: (f32, f32), pan: bool, lift: bool, dt: f32) {
+    let dt = dt.clamp(0.0, controls::KEY_MAX_STEP);
+    let (x, mut y) = (keys.0 * dt, keys.1 * dt);
+    if lift {
+        camera.lift(y * camera.distance * controls::KEY_PAN);
+        y = 0.0;
+    }
+    if pan {
+        let step = camera.distance * controls::KEY_PAN;
+        camera.pan(x * step, y * step);
+    } else {
+        camera.orbit(x * controls::KEY_ORBIT, y * controls::KEY_ORBIT);
     }
 }
 
@@ -291,6 +316,24 @@ impl App {
         }
     }
 
+    /// Arrow keys orbit the view; with Ctrl (⌘ on a Mac) they pan it over the ground, and
+    /// Shift+Up/Down raise and lower it.
+    pub(crate) fn arrow_keys(&mut self, ctx: &egui::Context) {
+        use egui::Key;
+        let (keys, pan, lift, dt) = ctx.input(|i| {
+            let held = |k| f32::from(u8::from(i.key_down(k)));
+            let keys = (
+                held(Key::ArrowRight) - held(Key::ArrowLeft),
+                held(Key::ArrowUp) - held(Key::ArrowDown),
+            );
+            (keys, i.modifiers.command, i.modifiers.shift, i.stable_dt)
+        });
+        if keys != (0.0, 0.0) {
+            arrow_move(&mut self.doc.camera, keys, pan, lift, dt);
+            ctx.request_repaint();
+        }
+    }
+
     // ------------------------------------------------------------------ viewport
 
     pub(crate) fn viewport(&mut self, ui: &mut egui::Ui) {
@@ -343,7 +386,7 @@ impl App {
                     let id = obj.id;
                     self.doc.scene.translate(id, by);
                 }
-                _ if hand => self.pan_by(resp.drag_delta()),
+                _ if hand => self.pan_by(ui.ctx(), resp.drag_delta()),
                 _ => {
                     let d = resp.drag_delta();
                     self.doc
@@ -358,7 +401,7 @@ impl App {
         if resp.dragged_by(egui::PointerButton::Secondary)
             || resp.dragged_by(egui::PointerButton::Middle)
         {
-            self.pan_by(resp.drag_delta());
+            self.pan_by(ui.ctx(), resp.drag_delta());
         }
         if hand && (resp.hovered() || resp.dragged()) {
             ui.ctx().set_cursor_icon(if resp.dragged() {
@@ -420,7 +463,7 @@ impl App {
         let hint = if self.file.capturing() {
             ""
         } else {
-            "Drag: orbit · Drag object: move (Shift: up/down) · Ctrl+drag or right-drag: pan · Scroll: zoom · F: frame · Del · Ctrl+D · Ctrl+Z"
+            "Drag or arrows: orbit · Ctrl or right-drag: pan · Shift: up/down · Drag object: move · Scroll: zoom · F: frame"
         };
         ui.painter().text(
             rect.left_bottom() + egui::vec2(10.0, -10.0),
@@ -444,15 +487,74 @@ impl App {
 
 impl App {
     /// Pans by a pointer movement in points: the scene follows the pointer at any zoom.
-    fn pan_by(&mut self, delta: egui::Vec2) {
-        let d = delta * self.doc.camera.distance * controls::PAN;
-        self.doc.camera.pan(-d.x, d.y);
+    fn pan_by(&mut self, ctx: &egui::Context, delta: egui::Vec2) {
+        let lift = ctx.input(|i| i.modifiers.shift);
+        mouse_pan(&mut self.doc.camera, delta, lift);
+    }
+}
+
+/// Moves the camera for a pan drag of `delta` points, as if the ground were being pulled along:
+/// dragging down brings the far side closer. With `lift`, up and down change the height.
+fn mouse_pan(camera: &mut Camera, delta: egui::Vec2, lift: bool) {
+    let d = delta * camera.distance * controls::PAN;
+    if lift {
+        camera.lift(d.y);
+        camera.pan(-d.x, 0.0);
+    } else {
+        camera.pan(-d.x, d.y);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use egui::PointerButton::*;
+
+    #[test]
+    fn a_pan_drag_slides_over_the_ground_and_shift_lifts() {
+        let start = Camera::default();
+        let (forward, ..) = start.basis();
+        let mut c = start;
+        mouse_pan(&mut c, egui::vec2(0.0, 20.0), false);
+        assert_eq!(c.target.y, start.target.y);
+        assert!((c.target - start.target).dot(forward) > 0.0);
+        let mut c = start;
+        mouse_pan(&mut c, egui::vec2(0.0, 20.0), true);
+        assert!(c.target.y > start.target.y);
+        assert_eq!((c.target.x, c.target.z), (start.target.x, start.target.z));
+    }
+
+    #[test]
+    fn arrows_orbit_and_ctrl_arrows_pan() {
+        let start = Camera::default();
+        let mut c = start;
+        arrow_move(&mut c, (1.0, 0.0), false, false, 0.05);
+        assert!(c.yaw > start.yaw && c.target == start.target);
+        // Right takes the camera to its own right.
+        let (_, right, _) = start.basis();
+        assert!((c.position() - start.position()).dot(right) > 0.0);
+        let mut c = start;
+        arrow_move(&mut c, (0.0, 1.0), false, false, 0.05);
+        assert!(c.position().y > start.position().y);
+        let mut c = start;
+        arrow_move(&mut c, (-1.0, 0.0), true, false, 0.05);
+        assert_eq!((c.yaw, c.pitch), (start.yaw, start.pitch));
+        assert!((c.target - start.target).dot(right) < 0.0);
+        // Ctrl+Up goes forwards, level; Shift+Up goes up, and nothing else.
+        let mut c = start;
+        arrow_move(&mut c, (0.0, 1.0), true, false, 0.05);
+        assert_eq!(c.target.y, start.target.y);
+        assert!((c.target - start.target).dot(start.basis().0) > 0.0);
+        let mut c = start;
+        arrow_move(&mut c, (0.0, 1.0), false, true, 0.05);
+        assert!(c.target.y > start.target.y);
+        assert_eq!((c.yaw, c.pitch), (start.yaw, start.pitch));
+        // A stall counts for no more than a moment.
+        let (mut a, mut b) = (start, start);
+        arrow_move(&mut a, (1.0, 0.0), false, false, 10.0);
+        arrow_move(&mut b, (1.0, 0.0), false, false, controls::KEY_MAX_STEP);
+        assert_eq!(a, b);
+    }
 
     #[test]
     fn the_hand_tool_pans_with_any_button() {
@@ -470,8 +572,6 @@ mod tests {
         assert_eq!(drag_action(Secondary, false, true), DragAction::Pan);
         assert_eq!(drag_action(Middle, false, false), DragAction::Pan);
     }
-
-    use super::*;
 
     #[test]
     fn ndc_spans_the_viewport() {

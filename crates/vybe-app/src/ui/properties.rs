@@ -401,7 +401,7 @@ fn material_editor(ui: &mut egui::Ui, library: &Library, m: &mut ObjectMaterial)
             }
             if let Some((l, i)) = origin {
                 let p = &library.materials[l].presets[i];
-                if m.material != p.material
+                if (m.material != p.material || !m.edited.is_empty())
                     && ui
                         .button("Revert")
                         .on_hover_text("Discard edits to this preset")

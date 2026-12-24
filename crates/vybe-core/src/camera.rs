@@ -71,12 +71,17 @@ impl Camera {
         self.pitch = (self.pitch + pitch).clamp(Self::MIN_PITCH, Self::MAX_PITCH);
     }
 
-    /// Slides the target across the view: `right` and `up` in world units along the screen's
-    /// axes. The target stays at or above the ground.
-    pub fn pan(&mut self, right: f32, up: f32) {
-        let (_, r, u) = self.basis();
-        self.target += r * right + u * up;
-        self.target.y = self.target.y.max(0.0);
+    /// Slides the target over the ground: `right` across the view and `forward` away from the
+    /// camera, level whatever its tilt, in world units.
+    pub fn pan(&mut self, right: f32, forward: f32) {
+        let (_, r, _) = self.basis();
+        // Right is always level, so this is the way the camera faces, flattened.
+        self.target += r * right + Vec3::Y.cross(r) * forward;
+    }
+
+    /// Raises (or lowers) the view. The target stays at or above the ground.
+    pub fn lift(&mut self, up: f32) {
+        self.target.y = (self.target.y + up).max(0.0);
     }
 
     /// Moves in or out: the distance is multiplied by `factor` (below 1 is closer), within
@@ -264,13 +269,24 @@ mod tests {
     }
 
     #[test]
-    fn pan_moves_along_the_view_and_stays_above_ground() {
-        let mut c = Camera::default();
-        let (_, right, _) = c.basis();
+    fn pan_stays_level_and_lift_stays_above_ground() {
+        // Looking well down: panning is still level.
+        let mut c = Camera {
+            pitch: Camera::MAX_PITCH,
+            ..Default::default()
+        };
+        let (fwd, right, _) = c.basis();
         let before = c.target;
         c.pan(10.0, 0.0);
         assert!(((c.target - before) - right * 10.0).length() < 1e-4);
-        c.pan(0.0, -1000.0);
+        let before = c.target;
+        c.pan(0.0, 10.0);
+        let moved = c.target - before;
+        assert_eq!(moved.y, 0.0);
+        assert!((moved.length() - 10.0).abs() < 1e-3 && moved.dot(fwd) > 0.0);
+        c.lift(5.0);
+        assert_eq!(c.target.y, before.y + 5.0);
+        c.lift(-1000.0);
         assert_eq!(c.target.y, 0.0);
     }
 

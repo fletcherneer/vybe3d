@@ -176,6 +176,21 @@ impl Component {
         pick(&self.stored_matrix, built, 1.0)
     }
 
+    /// Call after changing the angles or scales: the saved matrices would otherwise still be
+    /// preferred (see [`Component::matrix`]) and small changes would do nothing.
+    pub fn rebuild_matrices(&mut self) {
+        self.stored_matrix = rotation_matrix(
+            f64::from(self.angles[0]),
+            f64::from(self.angles[1]),
+            self.scales.map(f64::from),
+        );
+        self.stored_phase_matrix = rotation_matrix(
+            f64::from(self.phase_angles[0]) + 90.0,
+            f64::from(self.phase_angles[1]),
+            self.phase_scales.map(|s| f64::from(s) * PHASE_SCALE),
+        );
+    }
+
     /// The phase (domain displacement) matrix (@0x5b07e0): the first angle is offset by 90°.
     pub fn phase_matrix(&self) -> [f64; 9] {
         let built = rotation_matrix(
@@ -325,6 +340,20 @@ pub fn read_library(file: &CcmfFile) -> Result<Vec<TexturePreset>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_small_change_takes_effect_once_the_matrices_are_rebuilt() {
+        let mut c = Component {
+            scales: [20.0; 3],
+            ..Default::default()
+        };
+        c.rebuild_matrices();
+        let before = c.matrix();
+        c.scales = [20.5; 3];
+        assert_eq!(c.matrix(), before, "the saved matrix still wins");
+        c.rebuild_matrices();
+        assert_ne!(c.matrix(), before);
+    }
 
     /// A texture payload with two components, in either byte order.
     fn payload(big_endian: bool) -> Vec<u8> {

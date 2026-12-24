@@ -209,6 +209,7 @@ impl Object {
                 material: kind.default_material(),
                 preview_color: None,
                 textures: Vec::new(),
+                edited: Vec::new(),
                 pictures: Vec::new(),
             },
             visible: true,
@@ -455,6 +456,23 @@ impl Scene {
             })
             .map(|o| o.id)
             .collect()
+    }
+
+    /// Gives `id` the material `after`, along with the other parts of its model that looked
+    /// the same (material and edited textures), so they go on doing so.
+    pub fn restyle(&mut self, id: ObjectId, after: &ObjectMaterial) {
+        let Some(before) = self.get(id).map(|o| o.material.clone()) else {
+            return;
+        };
+        for part in self.members(id) {
+            if let Some(o) = self.get_mut(part)
+                && o.material.material == before.material
+                && o.material.edited == before.edited
+            {
+                o.material.material = after.material.clone();
+                o.material.edited = after.edited.clone();
+            }
+        }
     }
 
     /// The layers as listed: one id for each loose object or whole group, bottom first.
@@ -763,6 +781,21 @@ pub fn edit_settled(pointer_down: bool, typing: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restyling_covers_the_parts_that_looked_the_same() {
+        let part = |name: &str| Object::new(name, crate::mesh::Primitive::Cube.mesh(), 1.0);
+        let mut other = part("c");
+        other.material = ObjectMaterial::with_color([1.0, 0.0, 0.0]);
+        let mut scene = Scene::default();
+        scene.add_group("model", vec![part("a"), part("b"), other.clone()]);
+        let first = scene.objects[0].id;
+        let mut after = scene.objects[0].material.clone();
+        after.add_texture();
+        scene.restyle(first, &after);
+        assert_eq!(scene.objects[1].material.edited, after.edited);
+        assert_eq!(scene.objects[2].material, other.material);
+    }
 
     #[test]
     fn planes_are_level_endless_and_placed_by_height() {

@@ -112,6 +112,7 @@ pub struct UiState {
     /// The Terrain Editor, when open.
     pub terrain: Option<ui::terrain::TerrainEditor>,
     pub material_lab: Option<ui::material::MaterialLab>,
+    pub texture_editor: Option<ui::texture::TextureEditor>,
     /// An object being dragged in the viewport.
     pub grab: Option<viewport::Grab>,
     /// Where the viewport was last drawn (thumbnails are cropped from it).
@@ -138,6 +139,7 @@ impl Default for UiState {
             renaming: None,
             terrain: None,
             material_lab: None,
+            texture_editor: None,
             grab: None,
             viewport_rect: egui::Rect::NOTHING,
             status: String::new(),
@@ -595,6 +597,7 @@ impl App {
         if ctx.egui_wants_keyboard_input() {
             return;
         }
+        self.arrow_keys(ctx);
         use egui::{Key, KeyboardShortcut as S, Modifiers as M};
         let pressed = |m, k| ctx.input_mut(|i| i.consume_shortcut(&S::new(m, k)));
         if pressed(M::COMMAND | M::SHIFT, Key::Z) || pressed(M::COMMAND, Key::Y) {
@@ -716,6 +719,7 @@ impl eframe::App for App {
         }
         self.terrain_window(&ctx);
         self.material_window(&ctx);
+        self.texture_window(&ctx);
         // Last, so their dialogs draw over everything.
         self.export_frame(&ctx, frame);
         self.auto_export_frame(&ctx, frame);

@@ -5,7 +5,7 @@ use vybe_formats::Rgb;
 use vybe_formats::material::{Material, MaterialPreset, Slots, Source, TextureRef};
 use vybe_formats::picture::Picture;
 use vybe_formats::preview::Preview;
-use vybe_formats::texture::Texture;
+use vybe_formats::texture::{ColorMap, Component, Filter, Noise, OUT_ALPHA, OUT_COLOR, Texture};
 
 use crate::project::PresetRef;
 
@@ -16,6 +16,52 @@ pub const OWN_PICTURE: u32 = u32::MAX;
 
 /// Bryce's material flag for "channels may read textures".
 const FLAG_TEXTURED: u32 = 0x40;
+
+/// Ids of textures made in vybe3d start here, clear of those in Bryce's files.
+const NEW_TEXTURE_IDS: u32 = 0xF000_0000;
+
+/// What "New texture" starts from: soft two-colour noise.
+pub fn new_texture() -> Texture {
+    /// Smooth random noise, in three dimensions.
+    const KERNEL: u8 = 6;
+    const DIMS: u8 = 2;
+    /// Cells of noise per unit of texture space.
+    const SCALE: f32 = 30.0;
+    /// A smooth clip, stretched to twice the contrast about the middle.
+    const CONTRAST: Filter = Filter {
+        kind: 12,
+        n: 0,
+        a: 2.0,
+        b: -0.5,
+    };
+    /// The two-colour gradient.
+    const TWO_COLOURS: u32 = 5;
+    let mut c = Component {
+        outputs: OUT_COLOR | OUT_ALPHA,
+        noise: Noise {
+            kernel: KERNEL,
+            dims: DIMS,
+            mode: 0,
+            detail: 1,
+        },
+        filter: CONTRAST,
+        scales: [SCALE; 3],
+        map: ColorMap {
+            mode: TWO_COLOURS,
+            word: 0,
+            colors: [[40, 60, 110], [230, 225, 200], [0; 3]],
+        },
+        ..Default::default()
+    };
+    c.rebuild_matrices();
+    Texture {
+        name: "New texture".into(),
+        scale: [1.0; 3],
+        outputs: OUT_COLOR | OUT_ALPHA,
+        components: vec![c],
+        ..Default::default()
+    }
+}
 
 /// A Material Lab channel that can take its colour or value from a texture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -167,6 +213,9 @@ pub struct ObjectMaterial {
     /// Procedural textures that came with the material, by resource id: a scene file carries
     /// its materials' textures itself. Looked up before the preset's library.
     pub textures: Vec<(u32, Texture)>,
+    /// Textures the user changed or made, by resource id. They stand in for the originals and
+    /// are saved in projects.
+    pub edited: Vec<(u32, Texture)>,
     /// Picture textures that came with the material, likewise. Only the ray tracer draws them.
     pub pictures: Vec<(u32, Picture)>,
 }
@@ -180,6 +229,7 @@ impl Default for ObjectMaterial {
             preview_color: None,
             origin: None,
             textures: Vec::new(),
+            edited: Vec::new(),
             pictures: Vec::new(),
         }
     }
@@ -197,13 +247,36 @@ impl ObjectMaterial {
             preview_color: p.preview.as_ref().map(preview_color),
             origin: None,
             textures: Vec::new(),
+            edited: Vec::new(),
             pictures: p.pictures.clone(),
         }
     }
 
-    /// A texture that came with the material (see [`ObjectMaterial::textures`]).
+    /// The material's own version of a texture: the user's edit, else what came with it.
     pub fn texture(&self, id: u32) -> Option<&Texture> {
-        self.textures.iter().find(|(i, _)| *i == id).map(|(_, t)| t)
+        self.edited
+            .iter()
+            .chain(&self.textures)
+            .find(|(i, _)| *i == id)
+            .map(|(_, t)| t)
+    }
+
+    /// Makes `texture` the one `id` refers to on this object.
+    pub fn edit_texture(&mut self, id: u32, texture: Texture) {
+        match self.edited.iter_mut().find(|(i, _)| *i == id) {
+            Some(e) => e.1 = texture,
+            None => self.edited.push((id, texture)),
+        }
+    }
+
+    /// Adds a texture of the user's own and returns its id. Nothing shows it until a channel
+    /// is given it.
+    pub fn add_texture(&mut self) -> u32 {
+        let id = (NEW_TEXTURE_IDS..)
+            .find(|&id| self.texture(id).is_none())
+            .unwrap_or(NEW_TEXTURE_IDS);
+        self.edited.push((id, new_texture()));
+        id
     }
 
     /// A picture that came with the material (see [`ObjectMaterial::pictures`]).
@@ -560,6 +633,23 @@ mod channel_tests {
             c.set_texture(&mut m, None);
             assert_eq!(c.get(&m), (Source::Own, [Some(A), None, None]));
         }
+    }
+
+    #[test]
+    fn edited_textures_stand_in_for_the_originals() {
+        let mut m = ObjectMaterial {
+            textures: vec![(1, Texture::default())],
+            ..Default::default()
+        };
+        let changed = new_texture();
+        m.edit_texture(1, changed.clone());
+        m.edit_texture(1, changed.clone());
+        assert_eq!(m.edited.len(), 1);
+        assert_eq!(m.texture(1), Some(&changed));
+        assert_eq!(m.textures[0].1, Texture::default());
+        let (a, b) = (m.add_texture(), m.add_texture());
+        assert_ne!(a, b);
+        assert!(m.texture(b).unwrap().is_valid());
     }
 
     #[test]
