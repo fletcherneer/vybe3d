@@ -1,0 +1,15 @@
+[package]
+name = "vybe-materials"
+description = "Evaluates Bryce's Deep Texture Editor procedural textures"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+vybe-formats = { path = "../vybe-formats" }
+
+[dev-dependencies]
+vybe-ccmf = { path = "../vybe-ccmf" }
+
+[lints]
+workspace = true

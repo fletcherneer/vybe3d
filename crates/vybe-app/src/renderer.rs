@@ -10,8 +10,10 @@ use egui_wgpu::wgpu;
 use glam::Mat4;
 use wgpu::util::DeviceExt;
 
-use vybe_core::material::Shading;
+use vybe_core::material::{Shading, TextureUse};
 use vybe_core::mesh::Mesh;
+
+use crate::textures::Volume;
 
 const SAMPLES: u32 = 4;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -60,7 +62,16 @@ struct ObjectUniform {
     transparent: [f32; 4],
     /// x = 1 to multiply in the mesh's own colours, y = metallicity.
     extra: [f32; 4],
+    /// The texture volume's corner in object space; w = texture flags (`TEX_*`).
+    tex_min: [f32; 4],
+    /// 1 / the volume's size in object space; w = ambience.
+    tex_scale: [f32; 4],
 }
+
+/// Which channels the object's texture volume supplies (bits of `tex_min.w`; see scene.wgsl).
+const TEX_DIFFUSE: u32 = 1;
+const TEX_AMBIENT: u32 = 2;
+const TEX_TRANSPARENCY: u32 = 4;
 
 // Every object's uniforms sit in one buffer, OBJECT_STRIDE apart.
 const _: () = assert!(size_of::<ObjectUniform>() as u64 <= OBJECT_STRIDE);
@@ -70,6 +81,8 @@ pub struct Draw {
     pub model: Mat4,
     pub shading: Shading,
     pub selected: bool,
+    /// The material's baked texture and the channels that take it.
+    pub texture: Option<(Arc<Volume>, TextureUse)>,
 }
 
 /// Everything needed to render one frame.
@@ -92,6 +105,23 @@ fn object_uniform(d: &Draw) -> ObjectUniform {
         specular: v4(s.specular, s.reflection),
         transparent: v4(s.transparent, s.transparency),
         extra: [flag(s.mesh_colors), s.metallicity, 0.0, 0.0],
+        tex_min: match &d.texture {
+            Some((v, u)) => {
+                let bit = |on: bool, b: u32| if on { b } else { 0 };
+                let flags = bit(u.diffuse, TEX_DIFFUSE)
+                    | bit(u.ambient, TEX_AMBIENT)
+                    | bit(u.transparency, TEX_TRANSPARENCY);
+                [v.min.x, v.min.y, v.min.z, flags as f32]
+            }
+            None => [0.0; 4],
+        },
+        tex_scale: match &d.texture {
+            Some((v, _)) => {
+                let r = v.extent.recip();
+                [r.x, r.y, r.z, s.ambience]
+            }
+            None => [1.0, 1.0, 1.0, s.ambience],
+        },
     }
 }
 
@@ -128,6 +158,11 @@ struct Gpu {
     blit_bgl: wgpu::BindGroupLayout,
     linear: wgpu::Sampler,
     meshes: HashMap<u64, GpuMesh>,
+    volume_bgl: wgpu::BindGroupLayout,
+    /// Bound for objects without a texture (one white texel).
+    no_volume: wgpu::BindGroup,
+    /// Texture volumes on the GPU, by `Volume::id`.
+    volumes: HashMap<u64, wgpu::BindGroup>,
     targets: Option<Targets>,
 }
 
@@ -218,6 +253,27 @@ pub fn init(rs: &egui_wgpu::RenderState) {
         label: Some("object"),
         entries: &[uniform_entry(0, true, size_of::<ObjectUniform>() as u64)],
     });
+    let volume_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("volume"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D3,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    });
     let blit_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("blit"),
         entries: &[
@@ -247,7 +303,7 @@ pub fn init(rs: &egui_wgpu::RenderState) {
         })
     };
     let scene_layout = layout(&[Some(&scene_bgl)]);
-    let mesh_layout = layout(&[Some(&scene_bgl), Some(&object_bgl)]);
+    let mesh_layout = layout(&[Some(&scene_bgl), Some(&object_bgl), Some(&volume_bgl)]);
     let shadow_layout = layout(&[Some(&globals_bgl), Some(&object_bgl)]);
     let blit_layout = layout(&[Some(&blit_bgl)]);
 
@@ -304,7 +360,11 @@ pub fn init(rs: &egui_wgpu::RenderState) {
             ..Default::default()
         },
         depth_stencil: Some(depth(true, wgpu::CompareFunction::Greater)),
-        multisample: msaa,
+        // Coverage from the fragment's alpha: texture-driven transparency (scene.wgsl).
+        multisample: wgpu::MultisampleState {
+            alpha_to_coverage_enabled: true,
+            ..msaa
+        },
         multiview_mask: None,
         cache: None,
     });
@@ -415,6 +475,7 @@ pub fn init(rs: &egui_wgpu::RenderState) {
             resource: globals.as_entire_binding(),
         }],
     });
+    let no_volume = volume_bind_group(device, &rs.queue, &volume_bgl, 1, &[255; 4]);
     let object_capacity = 64;
     let (objects, objects_bg) = objects_buffer(device, &object_bgl, object_capacity);
     rs.renderer.write().callback_resources.insert(Gpu {
@@ -434,8 +495,63 @@ pub fn init(rs: &egui_wgpu::RenderState) {
         blit_bgl,
         linear,
         meshes: HashMap::new(),
+        volume_bgl,
+        no_volume,
+        volumes: HashMap::new(),
         targets: None,
     });
+}
+
+/// Uploads a `size³` RGBA volume and binds it with a clamped, linearly filtered sampler.
+fn volume_bind_group(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    size: u32,
+    rgba: &[u8],
+) -> wgpu::BindGroup {
+    let extent = wgpu::Extent3d {
+        width: size,
+        height: size,
+        depth_or_array_layers: size,
+    };
+    let texture = device.create_texture_with_data(
+        queue,
+        &wgpu::TextureDescriptor {
+            label: Some("texture volume"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
+            // Bryce's colours are used as they are (like the material colours), not as sRGB.
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        },
+        wgpu::util::TextureDataOrder::LayerMajor,
+        rgba,
+    );
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("texture volume"),
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    });
+    let view = texture.create_view(&Default::default());
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("texture volume"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(&sampler),
+            },
+        ],
+    })
 }
 
 impl Gpu {
@@ -542,12 +658,33 @@ impl Gpu {
         }
     }
 
-    fn draw_meshes(&self, pass: &mut wgpu::RenderPass<'_>, draws: &[Draw]) {
+    fn upload_volumes(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, draws: &[Draw]) {
+        let ids = |d: &Draw| d.texture.as_ref().map(|(v, _)| v.id);
+        self.volumes
+            .retain(|id, _| draws.iter().any(|d| ids(d) == Some(*id)));
+        for (v, _) in draws.iter().filter_map(|d| d.texture.as_ref()) {
+            if !self.volumes.contains_key(&v.id) {
+                let bg = volume_bind_group(device, queue, &self.volume_bgl, v.size, &v.rgba);
+                self.volumes.insert(v.id, bg);
+            }
+        }
+    }
+
+    /// Draws every mesh; `textured` also binds each one's texture volume (the shadow pass
+    /// doesn't use them).
+    fn draw_meshes(&self, pass: &mut wgpu::RenderPass<'_>, draws: &[Draw], textured: bool) {
         for (i, d) in draws.iter().enumerate() {
             let Some(m) = self.meshes.get(&d.mesh.id) else {
                 continue;
             };
             pass.set_bind_group(1, &self.objects_bg, &[(i as u64 * OBJECT_STRIDE) as u32]);
+            if textured {
+                let volume = d
+                    .texture
+                    .as_ref()
+                    .and_then(|(v, _)| self.volumes.get(&v.id));
+                pass.set_bind_group(2, volume.unwrap_or(&self.no_volume), &[]);
+            }
             pass.set_vertex_buffer(0, m.vertices.slice(..));
             pass.set_index_buffer(m.indices.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..m.count, 0, 0..1);
@@ -563,6 +700,7 @@ impl Gpu {
     ) {
         self.targets(device, f.size);
         self.upload_meshes(device, &f.draws);
+        self.upload_volumes(device, queue, &f.draws);
         let needed = f.draws.len().max(1) as u64;
         if needed > self.object_capacity {
             self.object_capacity = needed.next_power_of_two();
@@ -594,7 +732,7 @@ impl Gpu {
             });
             pass.set_pipeline(&self.shadow);
             pass.set_bind_group(0, &self.shadow_globals_bg, &[]);
-            self.draw_meshes(&mut pass, &f.draws);
+            self.draw_meshes(&mut pass, &f.draws, false);
         }
         let Some(t) = &self.targets else { return };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -622,7 +760,7 @@ impl Gpu {
         pass.set_pipeline(&self.sky);
         pass.draw(0..3, 0..1);
         pass.set_pipeline(&self.mesh);
-        self.draw_meshes(&mut pass, &f.draws);
+        self.draw_meshes(&mut pass, &f.draws, true);
     }
 }
 
@@ -818,6 +956,52 @@ mod tests {
 
     /// The material reaches the shader in the slots scene.wgsl reads it from.
     #[test]
+    fn the_scene_shader_is_valid_wgsl() {
+        use egui_wgpu::wgpu::naga;
+        let module = naga::front::wgsl::parse_str(include_str!("scene.wgsl"))
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(include_str!("scene.wgsl"))));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    }
+
+    #[test]
+    fn textured_objects_name_their_texture_channels() {
+        let v = Arc::new(Volume {
+            id: 1,
+            size: 1,
+            rgba: vec![0; 4],
+            min: glam::Vec3::new(-1.0, 0.0, -2.0),
+            extent: glam::Vec3::new(2.0, 4.0, 8.0),
+        });
+        let m = vybe_core::material::ObjectMaterial::default();
+        let u = TextureUse {
+            texture: 9,
+            diffuse: false,
+            ambient: true,
+            transparency: true,
+        };
+        let d = Draw {
+            mesh: vybe_core::mesh::Primitive::Cube.mesh(),
+            model: Mat4::IDENTITY,
+            shading: m.shading(),
+            selected: false,
+            texture: Some((v, u)),
+        };
+        let o = object_uniform(&d);
+        assert_eq!(
+            o.tex_min,
+            [-1.0, 0.0, -2.0, (TEX_AMBIENT | TEX_TRANSPARENCY) as f32]
+        );
+        assert_eq!(o.tex_scale, [0.5, 0.25, 0.125, m.material.ambience.value]);
+        let plain = object_uniform(&Draw { texture: None, ..d });
+        assert_eq!(plain.tex_min[3], 0.0, "no texture, no flags");
+    }
+
+    #[test]
     fn object_uniforms_carry_the_material() {
         let mut m = vybe_core::material::ObjectMaterial::with_color([0.25, 0.5, 0.75]);
         m.material.specularity.value = 0.5;
@@ -829,6 +1013,7 @@ mod tests {
             model: Mat4::from_translation(glam::Vec3::X),
             shading: m.shading(),
             selected: true,
+            texture: None,
         };
         let u = object_uniform(&d);
         assert_eq!(u.color, [0.25, 0.5, 0.75, 1.0]);

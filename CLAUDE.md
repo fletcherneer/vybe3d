@@ -30,23 +30,30 @@ crates/
   vybe-tools   RE/extraction CLI: `vybe-tools ls|extract <iso> <out>`, `vybe-tools ccmf <file> [--dump dir]`
   vybe-formats payload decoders on top of vybe-ccmf: sky (C3dBaseSky/C3dSunLight/.bsk, docs/formats/sky.md);
                material (C3dBaseMaterial/.mat: colour + value channels with texture slots, docs/formats/material.md);
-               pe (reads exports from the user's Bryce DLLs at import); preview (`rle2` preset thumbnails:
+               texture (C3dTexture/.brt: up to 3 noise components + combination, docs/formats/texture.md);
+               pe (reads exports from the user's Bryce DLLs, and the texture noise tables Bryce 3D.exe
+               writes at start-up: `bryce_texture_tables`); preview (`rle2` preset thumbnails:
                Bryce's own renders, our ground truth, docs/formats/preview.md); tiff (baseline reader:
-               palette/grey/RGB(A), the tiff crate can't do palette); dxf (3DFACE meshes). Planned: textures, objects, scenes
+               palette/grey/RGB(A), the tiff crate can't do palette); dxf (3DFACE meshes). Planned: objects, scenes
   vybe-noise   Bryce-compatible noise tables + lattice hashes (docs/formats/noise.md)
   vybe-import  builds the user's private asset library from THEIR OWN CD: image file, raw device or mounted
                folder; verifies it's the Bryce CD (data.1 holds "Bryce 3D.exe"), skips third-party installers,
                refuses non-empty non-library destinations. Used by `vybe3d import` and `vybe-tools extract`
   vybe-core    the document model, no UI/GPU code (so the editor, CLI and future CPU renderer share it):
                mesh (Mesh, Primitive, CPU `thumbnail` rasterizer), material (ObjectMaterial = Bryce Material +
-               preset ref + preview colour standing in for textures; `shading()` feeds the viewport),
+               preset ref + preview colour; `shading()` feeds the viewport, `texture_use()` says which
+               channels take the texture),
                scene (Scene = objects + SceneSky +
                selection; objects are addressed by ObjectId, never list index; snapshot History over objects
                and sky; `edit_settled`), camera (orbit Camera, `ray` takes NDC), project (`.vybe` read/write,
                docs/formats/vybe.md; library assets are referenced, never embedded), import (OBJ/DXF/TIFF →
                Mesh, CD asset scan), assets (AssetCache: shared mesh cache, `safe_join`, library-relative
                Sources). Errors: thiserror `Error` + a `Context` trait; `e.chain()` gives the full message
-  (planned) vybe-terrain, vybe-materials, vybe-sky, vybe-anim, vybe-render (CPU ray tracer, rayon)
+  vybe-materials procedural texture evaluator (noise kernels/octaves, filters, colour maps, combination;
+               docs/formats/texture.md). `Tables` come from the user's exe (`fallback()` without it).
+               tests/cd_previews.rs renders every .brt preset against Bryce's own previews
+               (`VYBE_TEXTURE_SHEET=<dir>` writes comparison images)
+  (planned) vybe-terrain, vybe-sky, vybe-anim, vybe-render (CPU ray tracer, rayon)
   vybe-app     the editor (eframe 0.38 + wgpu 30), binary `vybe3d [files…]`. Scene builder: primitives, CD
                models and terrain maps, material presets, picking/drag-move, undo, sky editor.
                app.rs: `App` = doc (Scene + History + Camera) · file (document::FileState) · library (skies,
@@ -59,7 +66,10 @@ crates/
                spacing, panel and dialog sizes); ui/mod.rs has icons and shared widgets.
                viewport.rs: mouse interaction and building the renderer::Frame. renderer.rs renders offscreen
                in egui-wgpu's `prepare` (shadow map → sky/ground → meshes, 4× MSAA, reverse-Z) and blits in
-               `paint`; scene.wgsl is a preview look, not Bryce's renderer. thumbs.rs renders Library
+               `paint`; textures.rs bakes each textured object's material into a 64³ volume over its
+               bounds (background Task, cached by mesh + texture, + size for World Space mappings; the
+               scale per Bryce mapping mode is `textures::mapping_scale`) that the mesh shader samples in
+               object space; scene.wgsl is a preview look, not Bryce's renderer. thumbs.rs renders Library
                thumbnails in the background. task.rs: `Task<T>`, the one way to run background work (thread +
                channel + repaint; dropping it tells the worker to stop): use it for any new async job.
                document.rs is the File workflow (New/Open/Open Recent/Save/Save As/Revert, save-changes

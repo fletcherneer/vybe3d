@@ -50,7 +50,8 @@ the target, so a crash never leaves a half-written project.
   `"value"` instead of `"color"`. Colours are display RGB 0..1, as Bryce stores them. Missing
   fields take Bryce's default material; numbers that aren't finite are reset and colours clamped.
   `preset` records where it came from (for Revert); `preview_color` is the average colour of
-  Bryce's preview of that preset, which stands in for textures the viewport can't draw yet.
+  Bryce's preview of that preset, which stands in for picture textures and for presets whose
+  library is missing.
   Texture references are resource ids in the preset's library: the textures themselves are
   never stored in the project.
 - Version 1 objects have `"color": [r, g, b]` instead of `material`. They load as Bryce's default

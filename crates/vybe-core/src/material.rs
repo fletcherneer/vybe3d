@@ -2,7 +2,7 @@
 //! of it. The material format is `docs/formats/material.md`.
 
 use vybe_formats::Rgb;
-use vybe_formats::material::{Material, MaterialPreset};
+use vybe_formats::material::{Material, MaterialPreset, Source, TextureRef};
 use vybe_formats::preview::Preview;
 
 use crate::project::PresetRef;
@@ -15,7 +15,8 @@ pub struct ObjectMaterial {
     pub preset: Option<PresetRef>,
     pub material: Material,
     /// The average colour of the sphere in Bryce's preview of the preset. It stands in for a
-    /// texture-driven diffuse colour until vybe3d renders textures.
+    /// texture-driven diffuse colour the viewport can't draw (picture textures, or a preset
+    /// whose texture isn't in the library).
     pub preview_color: Option<[f32; 3]>,
 }
 
@@ -132,6 +133,37 @@ impl ObjectMaterial {
         }
     }
 
+    /// The procedural texture the viewport draws, and the channels that take it: the diffuse
+    /// colour's texture, else the ambient colour's, else the transparency's. Channels using
+    /// another texture column keep their own setting.
+    pub fn texture_use(&self) -> Option<TextureUse> {
+        let m = &self.material;
+        let column = |source: Source| match source {
+            Source::Column(c) => Some(c),
+            _ => None,
+        };
+        let slot = |c: u8, slots: &vybe_formats::material::Slots| match slots.get(c as usize) {
+            Some(Some(TextureRef::Procedural(id))) => Some(*id),
+            _ => None,
+        };
+        let channels = [
+            (column(m.diffuse_color.source), &m.diffuse_color.textures),
+            (column(m.ambient_color.source), &m.ambient_color.textures),
+            (column(m.transparency.source), &m.transparency.textures),
+        ];
+        let (texture, col) = channels
+            .iter()
+            .find_map(|&(c, slots)| Some((slot(c?, slots)?, c?)))?;
+        let uses =
+            |i: usize| channels[i].0 == Some(col) && slot(col, channels[i].1) == Some(texture);
+        Some(TextureUse {
+            texture,
+            diffuse: uses(0),
+            ambient: uses(1),
+            transparency: uses(2),
+        })
+    }
+
     /// The settings the viewport's preview shading uses.
     pub fn shading(&self) -> Shading {
         let m = &self.material;
@@ -151,8 +183,19 @@ impl ObjectMaterial {
             reflection: m.reflection.value.clamp(0.0, 1.0),
             transparent: m.transparent_color.color.0,
             transparency: m.transparency.value.clamp(0.0, 1.0),
+            ambience: m.ambience.value,
         }
     }
+}
+
+/// Which channels take their colour or value from the material's (first) procedural texture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextureUse {
+    /// The texture's resource id in the preset's library file.
+    pub texture: u32,
+    pub diffuse: bool,
+    pub ambient: bool,
+    pub transparency: bool,
 }
 
 /// What the viewport's preview shading needs from a material. Not Bryce's renderer: an
@@ -172,6 +215,8 @@ pub struct Shading {
     pub reflection: f32,
     pub transparent: [f32; 3],
     pub transparency: f32,
+    /// The ambience on its own, for a texture that supplies the ambient colour.
+    pub ambience: f32,
 }
 
 /// The middle of a material preview, where Bryce's sample sphere is, as a fraction of each side.
@@ -218,6 +263,7 @@ mod tests {
             name: name.into(),
             material: m,
             preview: p,
+            textures: Vec::new(),
         }
     }
 
@@ -257,6 +303,45 @@ mod tests {
         // Without a preview the stored colour is all there is.
         let bare = ObjectMaterial::from_preset("Rocks", &preset("Rock", m, None));
         assert_eq!(bare.base_color(), [1.0; 3]);
+    }
+
+    #[test]
+    fn the_viewport_texture_follows_the_channels() {
+        let mut m = Material::default();
+        assert_eq!(
+            ObjectMaterial::from_preset("L", &preset("P", m.clone(), None)).texture_use(),
+            None
+        );
+        // Clouds: the ambient colour and the transparency take column A.
+        m.ambient_color.source = Source::Column(0);
+        m.ambient_color.textures[0] = Some(TextureRef::Procedural(7));
+        m.transparency.source = Source::Column(0);
+        m.transparency.textures[0] = Some(TextureRef::Procedural(7));
+        let o = ObjectMaterial::from_preset("L", &preset("P", m.clone(), None));
+        let want = TextureUse {
+            texture: 7,
+            diffuse: false,
+            ambient: true,
+            transparency: true,
+        };
+        assert_eq!(o.texture_use(), Some(want));
+        // The diffuse colour's texture wins; a channel on another column keeps its own value.
+        m.diffuse_color.source = Source::Column(1);
+        m.diffuse_color.textures[1] = Some(TextureRef::Procedural(9));
+        let o = ObjectMaterial::from_preset("L", &preset("P", m.clone(), None));
+        let want = TextureUse {
+            texture: 9,
+            diffuse: true,
+            ambient: false,
+            transparency: false,
+        };
+        assert_eq!(o.texture_use(), Some(want));
+        // Pictures and empty slots aren't drawn yet.
+        m.diffuse_color.textures[1] = Some(TextureRef::Picture(9));
+        m.ambient_color.textures[0] = None;
+        m.transparency.textures[0] = None;
+        let o = ObjectMaterial::from_preset("L", &preset("P", m, None));
+        assert_eq!(o.texture_use(), None);
     }
 
     #[test]

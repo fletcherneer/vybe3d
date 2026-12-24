@@ -38,8 +38,16 @@ struct Object {
     specular: vec4<f32>,    // specular colour × specularity; w = reflection
     transparent: vec4<f32>, // w = transparency
     extra: vec4<f32>,       // x = use the mesh's colours, y = metallicity
+    tex_min: vec4<f32>,     // texture volume corner (object space); w = TEX_* flags
+    tex_scale: vec4<f32>,   // 1 / texture volume size; w = ambience
 };
 @group(1) @binding(0) var<uniform> obj: Object;
+// The material's procedural texture, baked over the object's bounds (renderer.rs, textures.rs).
+@group(2) @binding(0) var volume: texture_3d<f32>;
+@group(2) @binding(1) var volume_sampler: sampler;
+const TEX_DIFFUSE: u32 = 1u;
+const TEX_AMBIENT: u32 = 2u;
+const TEX_TRANSPARENCY: u32 = 4u;
 
 // ---------------------------------------------------------------- shared
 
@@ -253,6 +261,7 @@ struct MeshOut {
     @location(0) world: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) color: vec3<f32>,
+    @location(3) local: vec3<f32>,
 };
 
 @vertex
@@ -263,6 +272,7 @@ fn mesh_vs(v: VIn) -> MeshOut {
     o.world = w.xyz;
     o.normal = (obj.normal * vec4<f32>(v.normal, 0.0)).xyz;
     o.color = mix(vec3<f32>(1.0), v.color, obj.extra.x) * obj.color.rgb;
+    o.local = v.pos;
     return o;
 }
 
@@ -276,16 +286,33 @@ fn mesh_fs(in: MeshOut) -> @location(0) vec4<f32> {
     }
     // A preview of Bryce's material channels, not its renderer: diffuse light, the material's
     // own ambient glow, a highlight, then reflection and see-through mixed in.
-    let base = in.color;
+    var base = in.color;
+    var ambient = obj.ambient.rgb;
+    var transparency = obj.transparent.w;
+    // A texture supplies colour (rgb) and value (a) to the channels its flags name.
+    let tex = textureSample(volume, volume_sampler, (in.local - obj.tex_min.xyz) * obj.tex_scale.xyz);
+    let flags = u32(obj.tex_min.w + 0.5);
+    if ((flags & TEX_DIFFUSE) != 0u) {
+        base = tex.rgb;
+    }
+    if ((flags & TEX_AMBIENT) != 0u) {
+        ambient = tex.rgb * obj.tex_scale.w;
+    }
+    // A texture-driven transparency cuts the surface away for real (alpha-to-coverage over the
+    // 4× MSAA samples): high values are solid (a cloud's dense parts), low ones see-through.
+    var coverage = 1.0;
+    if ((flags & TEX_TRANSPARENCY) != 0u) {
+        coverage = tex.a;
+        transparency = 0.0;
+    }
     // Ambience is light the surface gives off in its ambient colour, tinted by the sky's ambient.
-    var c = base * obj.ambient.w * irradiance(in.world, n) + obj.ambient.rgb * g.ambient.rgb;
+    var c = base * obj.ambient.w * irradiance(in.world, n) + ambient * g.ambient.rgb;
     let metal = obj.extra.y;
     let reflection = obj.specular.w;
     if (reflection > 0.0) {
         let mirror = environment(reflect(-view, n));
         c = mix(c, mirror * mix(vec3<f32>(1.0), base, metal), reflection);
     }
-    let transparency = obj.transparent.w;
     if (transparency > 0.0) {
         let behind = environment(-view) * obj.transparent.rgb;
         c = mix(c, behind, transparency);
@@ -297,7 +324,7 @@ fn mesh_fs(in: MeshOut) -> @location(0) vec4<f32> {
         let rim = pow(1.0 - max(dot(n, view), 0.0), 2.5);
         c = mix(c, vec3<f32>(1.0, 0.62, 0.15), 0.12 + 0.75 * rim);
     }
-    return vec4<f32>(tone(c), 1.0);
+    return vec4<f32>(tone(c), coverage);
 }
 
 // ---------------------------------------------------------------- shadow map

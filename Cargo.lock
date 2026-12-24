@@ -2755,6 +2755,7 @@ dependencies = [
  "vybe-core",
  "vybe-formats",
  "vybe-import",
+ "vybe-materials",
 ]
 
 [[package]]
@@ -2808,6 +2809,14 @@ name = "vybe-iso"
 version = "0.1.0"
 dependencies = [
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "vybe-materials"
+version = "0.1.0"
+dependencies = [
+ "vybe-ccmf",
+ "vybe-formats",
 ]
 
 [[package]]

@@ -3,6 +3,7 @@
 
 use crate::preview::{self, Preview};
 use crate::reader::{OBJECT_HEADER, Payload};
+use crate::texture::Texture;
 use crate::{Result, Rgb};
 use vybe_ccmf::CcmfFile;
 
@@ -275,6 +276,15 @@ pub struct MaterialPreset {
     pub material: Material,
     /// Bryce's own render of the material on a sphere (`matprevcimage`, 96 × 96).
     pub preview: Option<Preview>,
+    /// The procedural textures the material's channels use, by resource id.
+    pub textures: Vec<(u32, Texture)>,
+}
+
+impl MaterialPreset {
+    /// The procedural texture with resource id `id`, if the preset carries it.
+    pub fn texture(&self, id: u32) -> Option<&Texture> {
+        self.textures.iter().find(|(i, _)| *i == id).map(|(_, t)| t)
+    }
 }
 
 /// Reads every preset in a `.mat` material library.
@@ -304,18 +314,31 @@ pub fn read_library(file: &CcmfFile) -> Result<Vec<MaterialPreset>> {
             )?),
             None => None,
         };
+        let mut textures: Vec<(u32, Texture)> = Vec::new();
+        for t in material.textures() {
+            let TextureRef::Procedural(id) = t else {
+                continue;
+            };
+            if textures.iter().any(|(i, _)| *i == id) {
+                continue;
+            }
+            if let Some(res) = find("C3dTexture", id) {
+                textures.push((id, Texture::decode(&file.resource_data(res)?)?));
+            }
+        }
         out.push(MaterialPreset {
             id: r.id,
             name,
             material,
             preview,
+            textures,
         });
     }
     Ok(out)
 }
 
 /// A `CPresetDescr` name: NUL-terminated Latin-1, trimmed (some CD names end in a tab).
-fn preset_name(b: &[u8]) -> String {
+pub(crate) fn preset_name(b: &[u8]) -> String {
     let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
     b[..end]
         .iter()

@@ -2,9 +2,10 @@
 //! results (one, or a stream of progress messages) through a [`Sink`], and every send wakes the
 //! UI. The UI picks messages up with [`Task::poll`] once per frame, never blocking. Dropping the
 //! task tells the worker nobody is listening any more: its next [`Sink::send`] returns `false`,
-//! so long jobs can stop early.
+//! so long jobs can stop early; [`Sink::alive`] asks the same without sending.
 
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::{Arc, Weak};
 
 use eframe::egui;
 
@@ -22,12 +23,15 @@ pub enum Status<T> {
 pub struct Task<T> {
     rx: Receiver<T>,
     ended: bool,
+    /// Held only by the task, so the worker can see when it is dropped.
+    _listening: Arc<()>,
 }
 
 /// The worker's end of a [`Task`].
 pub struct Sink<T> {
     tx: Sender<T>,
     ctx: egui::Context,
+    listening: Weak<()>,
 }
 
 impl<T> Sink<T> {
@@ -40,18 +44,29 @@ impl<T> Sink<T> {
         }
         ok
     }
+
+    /// False once the task has been dropped, for long jobs to check between steps.
+    pub fn alive(&self) -> bool {
+        self.listening.strong_count() > 0
+    }
 }
 
 impl<T: Send + 'static> Task<T> {
     /// Runs `work` on a new thread; it reports through the sink it's given.
     pub fn spawn(ctx: &egui::Context, work: impl FnOnce(Sink<T>) + Send + 'static) -> Self {
         let (tx, rx) = channel();
+        let listening = Arc::new(());
         let sink = Sink {
             tx,
             ctx: ctx.clone(),
+            listening: Arc::downgrade(&listening),
         };
         std::thread::spawn(move || work(sink));
-        Self { rx, ended: false }
+        Self {
+            rx,
+            ended: false,
+            _listening: listening,
+        }
     }
 
     /// Runs `work` on a new thread and delivers its return value.
@@ -94,7 +109,6 @@ impl<T> Task<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
@@ -169,5 +183,22 @@ mod tests {
             stopped.load(Ordering::SeqCst),
             "send reported nobody listening"
         );
+    }
+
+    #[test]
+    fn the_worker_can_ask_whether_anyone_is_listening() {
+        let ctx = egui::Context::default();
+        let (go_tx, go_rx) = channel::<()>();
+        let (seen_tx, seen_rx) = channel::<(bool, bool)>();
+        let t = Task::<()>::spawn(&ctx, move |sink| {
+            let before = sink.alive();
+            go_rx.recv().unwrap();
+            seen_tx.send((before, sink.alive())).unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        drop(t);
+        go_tx.send(()).unwrap();
+        let (before, after) = seen_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(before && !after);
     }
 }

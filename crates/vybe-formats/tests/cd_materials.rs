@@ -104,6 +104,10 @@ fn every_material_library_decodes() {
                     "{what}: missing {class} {:#x}",
                     t.id()
                 );
+                // The preset carries every procedural texture it uses, decoded.
+                if let TextureRef::Procedural(id) = t {
+                    assert!(preset.texture(id).is_some(), "{what}: texture {id:#x}");
+                }
             }
             if preset.material.diffuse_color.source.is_textured() {
                 textured += 1;

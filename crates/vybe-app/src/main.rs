@@ -10,6 +10,7 @@ mod export;
 mod library;
 mod renderer;
 mod task;
+mod textures;
 mod thumbs;
 mod ui;
 mod viewport;

@@ -69,6 +69,18 @@ pub fn find_preset<P: Preset>(
     Some((l, i))
 }
 
+/// Where the imported program files keep the Bryce executable (the texture noise tables).
+const BRYCE_EXE: &str = "prog/Bryce 3D.exe";
+
+/// Bryce's texture noise tables, read from the user's own copy of the program in the library.
+/// `None` when the library has no program files or they aren't the expected version.
+pub fn load_texture_tables(dir: &Path) -> Option<vybe_materials::Tables> {
+    let exe = std::fs::read(dir.join(BRYCE_EXE)).ok()?;
+    vybe_formats::pe::bryce_texture_tables(&exe)
+        .ok()
+        .map(|t| vybe_materials::Tables::from_bryce(&t))
+}
+
 /// The value of a `--flag value` command-line option.
 pub fn option(flag: &str) -> Option<String> {
     let mut args = std::env::args().skip(1);
@@ -321,5 +333,22 @@ mod tests {
         names.dedup();
         assert_eq!(names.len(), libs.len(), "library names are unique");
         assert!(libs.iter().map(|l| l.presets.len()).sum::<usize>() >= 748);
+    }
+
+    #[test]
+    fn texture_tables_need_the_program_files() {
+        let dir = std::env::temp_dir().join(format!("vybe-tables-{}", std::process::id()));
+        assert!(load_texture_tables(&dir).is_none(), "no library");
+        std::fs::create_dir_all(dir.join("prog")).unwrap();
+        std::fs::write(dir.join(BRYCE_EXE), b"not a program").unwrap();
+        assert!(
+            load_texture_tables(&dir).is_none(),
+            "not the Bryce executable"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../re/extracted");
+        if root.join(BRYCE_EXE).is_file() {
+            assert!(load_texture_tables(&root).is_some(), "the user's own copy");
+        }
     }
 }

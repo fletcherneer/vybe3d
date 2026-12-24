@@ -7,6 +7,7 @@ pub mod pe;
 pub mod preview;
 mod reader;
 pub mod sky;
+pub mod texture;
 pub mod tiff;
 
 pub use reader::Error;

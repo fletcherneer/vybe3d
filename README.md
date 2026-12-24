@@ -23,8 +23,12 @@ What works today:
   clouds and the sun
 - **Materials:** all of the CD's material presets in the Library, with Bryce's own previews;
   click one to put it on the selected object, then adjust its colour, shine, reflection and
-  transparency in Properties (textures aren't drawn yet: textured presets show the colour of
-  Bryce's preview)
+  transparency in Properties
+- **Textures:** the procedural textures in Bryce's materials are drawn in the viewport (colour,
+  ambient glow and see-through patterns like clouds). Most of the CD's textures match Bryce's
+  own previews closely, and a few of the rarer colour modes and noise types are still
+  approximations. The viewport softens very fine detail, and picture textures and bump maps
+  aren't drawn yet
 - **Shapes and models:** built-in primitives, the CD's models and terrain maps, and your own
   OBJ, DXF and greyscale TIFF files
 - **Terrains:** height maps become smooth surfaces, rebuilt at twice the picture's
@@ -38,7 +42,7 @@ What works today:
 
 Still to come, roughly in this order:
 
-- Textures, the Material Lab and the texture editor
+- Picture textures, bump maps, the Material Lab and the texture editor
 - Terrain editing
 - Opening Bryce `.br3` scenes
 - A final-quality ray-traced renderer
@@ -208,7 +212,8 @@ vybe3d --help                    # list all options
   parts credited under [License](#license)). Bryce's file formats were
   studied only so vybe3d can read files users already own, and the notes in
   [`docs/formats`](docs/formats) describe them in our own words. The few small data tables
-  Bryce needs at runtime are read from the user's own copy, not stored in this repository.
+  Bryce needs at runtime (such as the texture noise tables in its program file) are read from the
+  user's own copy, not stored in this repository.
 - **Your library is yours alone.** Don't redistribute your imported library or images of the
   Bryce CD.
 - **Concerns?** If you hold rights in Bryce and have a concern about this project, please open an

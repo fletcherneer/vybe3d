@@ -568,6 +568,7 @@ mod tests {
                     ..Material::default()
                 },
                 preview: None,
+                textures: Vec::new(),
             },
         );
         a.material.material.diffuse_color.source = vybe_formats::material::Source::Column(1);

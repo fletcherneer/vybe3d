@@ -298,6 +298,10 @@ impl App {
             shadows: self.export.shadows,
             selection: false,
         };
+        // Textures still baking for the viewport are finished first, so the image has them.
+        let lib = &mut self.library;
+        lib.textures
+            .update(ctx, &self.doc.scene, &lib.materials, true);
         let image = match renderer::render_image(rs, &self.frame_sized(size, view)) {
             Ok(img) => img,
             Err(e) => {

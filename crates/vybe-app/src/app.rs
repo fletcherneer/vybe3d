@@ -16,7 +16,7 @@ use vybe_core::mesh::Primitive;
 use vybe_core::scene::{self, History, Object, ObjectId, Scene, SceneSky, Source};
 
 use crate::library::{self, MaterialLibrary, SkyLibrary};
-use crate::{disc, document, export, thumbs, ui, viewport};
+use crate::{disc, document, export, textures, thumbs, ui, viewport};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -56,6 +56,8 @@ pub struct Library {
     /// Pictures of the models and terrains, rendered in the background on first use.
     pub model_thumbs: thumbs::AssetThumbs,
     pub terrain_thumbs: thumbs::AssetThumbs,
+    /// Material textures baked for the viewport.
+    pub textures: textures::TextureBakes,
 }
 
 impl Library {
@@ -237,8 +239,12 @@ impl App {
             .first()
             .map(|e| format!("{status} (problem: {e})"))
             .unwrap_or(status);
+        let tables = dir.as_deref().and_then(library::load_texture_tables);
         // The scene's sky refers to its preset by name, so it stays linked across reloads.
         self.library = Library {
+            textures: textures::TextureBakes::new(
+                tables.unwrap_or_else(vybe_materials::Tables::fallback),
+            ),
             sky_thumbs: ui::preset_thumbnails(ctx, "sky", &skies),
             material_thumbs: ui::preset_thumbnails(ctx, "material", &materials),
             skies,
@@ -430,6 +436,9 @@ impl eframe::App for App {
         }
         // Terrain meshes are big (~2 MB each): load them again when one is added.
         self.library.terrain_thumbs.poll(&ctx);
+        let lib = &mut self.library;
+        lib.textures
+            .update(&ctx, &self.doc.scene, &lib.materials, false);
 
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
         egui::Panel::bottom("status").show(ui, |ui| {

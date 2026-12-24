@@ -232,6 +232,12 @@ impl App {
                 model: o.matrix(),
                 shading: o.material.shading(),
                 selected: view.selection && self.doc.scene.selected == Some(o.id),
+                texture: self
+                    .library
+                    .textures
+                    .volume(o.id)
+                    .cloned()
+                    .zip(o.material.texture_use()),
             })
             .collect();
         renderer::Frame {
