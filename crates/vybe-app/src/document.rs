@@ -50,6 +50,8 @@ pub enum Command {
     PickDiscFolder,
     /// Pick an image to put on the selected object.
     PickPicture,
+    /// Take a terrain's heights from a picture.
+    PickHeights(ObjectId),
 }
 
 enum DialogPurpose {
@@ -61,6 +63,8 @@ enum DialogPurpose {
     DiscFolder,
     /// The image goes on the object that was selected when it was asked for.
     Picture(ObjectId),
+    /// The image gives the terrain its heights.
+    Heights(ObjectId),
 }
 
 /// A native file dialog running on its own thread, so the window keeps painting meanwhile.
@@ -245,6 +249,9 @@ impl App {
             Command::ExportImage => self.open_dialog(ctx, frame, DialogPurpose::ExportImage),
             Command::PickDiscImage => self.open_dialog(ctx, frame, DialogPurpose::DiscImage),
             Command::PickDiscFolder => self.open_dialog(ctx, frame, DialogPurpose::DiscFolder),
+            Command::PickHeights(id) => {
+                self.open_dialog(ctx, frame, DialogPurpose::Heights(id));
+            }
             Command::PickPicture => {
                 if let Some(id) = self.doc.scene.selected {
                     self.open_dialog(ctx, frame, DialogPurpose::Picture(id));
@@ -266,10 +273,10 @@ impl App {
         match i {
             Intent::New => self.new_document(),
             Intent::Open(None) => self.open_dialog(ctx, frame, DialogPurpose::Open),
-            Intent::Open(Some(p)) => self.open(&p),
+            Intent::Open(Some(p)) => self.open_in_background(ctx, &p),
             Intent::Revert => {
                 if let Some(p) = self.file.path.clone() {
-                    self.open(&p);
+                    self.open_in_background(ctx, &p);
                 }
             }
             Intent::Quit => {
@@ -366,7 +373,7 @@ impl App {
             DialogPurpose::DiscFolder => {
                 Box::pin(d.set_title("Choose your Bryce 3D disc").pick_folder())
             }
-            DialogPurpose::Picture(_) => Box::pin(
+            DialogPurpose::Picture(_) | DialogPurpose::Heights(_) => Box::pin(
                 d.set_title("Choose a picture")
                     .add_filter("Images", &PICTURE_EXTENSIONS)
                     .pick_file(),
@@ -395,11 +402,12 @@ impl App {
             return; // Cancelled.
         };
         match purpose {
-            DialogPurpose::Open => self.open(&path),
+            DialogPurpose::Open => self.open_in_background(ctx, &path),
             DialogPurpose::SaveAs(then) => self.begin_save(ctx, with_extension(path), then),
-            DialogPurpose::Import => self.add_file(&path),
+            DialogPurpose::Import => self.add_file_in_background(ctx, &path),
             DialogPurpose::ExportImage => self.export_image_to(ctx, frame, path),
-            DialogPurpose::Picture(id) => self.put_picture(id, &path),
+            DialogPurpose::Picture(id) => self.put_picture(ctx, id, &path),
+            DialogPurpose::Heights(id) => self.load_heights(ctx, id, &path),
             DialogPurpose::DiscImage => {
                 self.start_disc_import(ctx, vybe_import::Source::Image(path));
             }
@@ -503,21 +511,53 @@ impl App {
         self.ui_state.status = "New document".into();
     }
 
+    /// Opens a project or a Bryce scene, here and now (start-up).
     pub(crate) fn open(&mut self, path: &Path) {
         if br3::is_scene(path) {
-            return self.open_bryce_scene(path);
+            let read = br3::read_file(path);
+            self.finish_open_scene(path, read);
+        } else {
+            let read = project::load(path, &mut self.library.cache);
+            self.finish_open_project(path, read);
         }
-        let loaded = match project::load(path, &mut self.library.cache) {
+    }
+
+    /// [`App::open`], reading in the background.
+    pub(crate) fn open_in_background(&mut self, ctx: &egui::Context, path: &Path) {
+        let path = path.to_path_buf();
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let label = format!("Opening {name}");
+        if br3::is_scene(&path) {
+            self.start_job(ctx, label, move || {
+                let read = br3::read_file(&path);
+                Box::new(move |app: &mut App| app.finish_open_scene(&path, read))
+            });
+        } else {
+            // The worker fills a copy of the cache, which then takes its place.
+            let mut cache = self.library.cache.clone();
+            self.start_job(ctx, label, move || {
+                let read = project::load(&path, &mut cache);
+                Box::new(move |app: &mut App| {
+                    app.library.cache = cache;
+                    app.finish_open_project(&path, read);
+                })
+            });
+        }
+    }
+
+    fn open_failed(&mut self, path: &Path, why: String) {
+        self.file.recent.retain(|p| p != path);
+        self.file.error = Some(format!("Couldn't open \"{}\":\n{why}", path.display()));
+    }
+
+    fn finish_open_project(
+        &mut self,
+        path: &Path,
+        read: vybe_core::error::Result<project::Loaded>,
+    ) {
+        let loaded = match read {
             Ok(l) => l,
-            Err(e) => {
-                self.file.recent.retain(|p| p != path);
-                self.file.error = Some(format!(
-                    "Couldn't open \"{}\":\n{}",
-                    path.display(),
-                    e.chain()
-                ));
-                return;
-            }
+            Err(e) => return self.open_failed(path, e.chain()),
         };
         self.doc.scene = loaded.scene;
         library::restore_pictures(&mut self.doc.scene, &self.library.materials);
@@ -537,35 +577,33 @@ impl App {
         self.ui_state.status = format!("Opened {}", self.file.display_name());
     }
 
-    /// Puts the image in `path` on the object `id`.
-    pub(crate) fn put_picture(&mut self, id: ObjectId, path: &Path) {
-        let picture = match load_picture(path) {
-            Ok(p) => p,
-            Err(e) => {
-                self.file.error = Some(e.chain());
-                return;
-            }
-        };
-        let Some(o) = self.doc.scene.get_mut(id).filter(|o| !o.locked) else {
-            return;
-        };
-        self.ui_state.status = format!("{} now shows {}", o.name, picture.texture.name);
-        o.material.set_picture(picture);
+    /// Puts the image in `path` on the object `id`, reading it in the background.
+    pub(crate) fn put_picture(&mut self, ctx: &egui::Context, id: ObjectId, path: &Path) {
+        let path = path.to_path_buf();
+        self.start_job(ctx, "Reading the picture", move || {
+            let read = load_picture(&path);
+            Box::new(move |app: &mut App| {
+                let picture = match read {
+                    Ok(p) => p,
+                    Err(e) => {
+                        app.file.error = Some(e.chain());
+                        return;
+                    }
+                };
+                let Some(o) = app.doc.scene.get_mut(id).filter(|o| !o.locked) else {
+                    return;
+                };
+                app.ui_state.status = format!("{} now shows {}", o.name, picture.texture.name);
+                o.material.set_picture(picture);
+            })
+        });
     }
 
-    /// Opens a Bryce scene as a new, unsaved document (saving makes a project of it).
-    fn open_bryce_scene(&mut self, path: &Path) {
-        let mut opened = match br3::read_file(path) {
+    /// Takes a Bryce scene as a new, unsaved document (saving makes a project of it).
+    fn finish_open_scene(&mut self, path: &Path, read: vybe_core::error::Result<br3::Opened>) {
+        let mut opened = match read {
             Ok(o) => o,
-            Err(e) => {
-                self.file.recent.retain(|p| p != path);
-                self.file.error = Some(format!(
-                    "Couldn't open \"{}\":\n{}",
-                    path.display(),
-                    e.chain()
-                ));
-                return;
-            }
+            Err(e) => return self.open_failed(path, e.chain()),
         };
         opened.link(&self.library.cache.source_for(path));
         self.doc.scene = opened.scene;

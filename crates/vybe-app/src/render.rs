@@ -98,6 +98,10 @@ impl RenderView {
         self.task.is_some()
     }
 
+    pub fn rendering(&self) -> bool {
+        self.task.is_some()
+    }
+
     /// 0..1.
     pub fn progress(&self) -> f32 {
         self.rows_done as f32 / self.image.height.max(1) as f32
@@ -172,11 +176,6 @@ pub fn to_rgba(img: &Image) -> crate::renderer::Image {
             .flat_map(|&[r, g, b]| [r, g, b, 255])
             .collect(),
     }
-}
-
-/// Renders a whole image (for exporting).
-pub fn render_image(scene: &RenderScene, camera: &Camera, [w, h]: [u32; 2]) -> Image {
-    vybe_render::render(scene, camera, (w, h), &Settings::default())
 }
 
 #[cfg(test)]

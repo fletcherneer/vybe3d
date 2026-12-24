@@ -25,6 +25,7 @@ use crate::br3::SceneTextures;
 use crate::error::{Context, Result, bail, ensure};
 use crate::import::MAX_PICTURE_SIDE;
 use crate::material::OWN_PICTURE;
+use crate::terrain::{self, Terrain};
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 use vybe_formats::material::Material;
@@ -43,7 +44,7 @@ const FORMAT: &str = "vybe3d project";
 /// 3 added infinite planes (`"kind": "plane"` sources), which older readers can't show.
 /// 4 added object skew (shear from scene files), `ground: false` and lights, which older
 /// readers would drop.
-const VERSION: u32 = 7;
+const VERSION: u32 = 8;
 
 const MANIFEST: &str = "manifest.json";
 const SCENE: &str = "scene.json";
@@ -200,6 +201,15 @@ enum SourceDoc {
     /// Name of a mesh entry in this zip.
     Embedded {
         mesh: String,
+    },
+    /// Version 8: an edited terrain; `grid` names a zip entry of `size`² little-endian u16
+    /// heights.
+    Terrain {
+        grid: String,
+        size: usize,
+        clip: [u16; 2],
+        #[serde(default)]
+        lattice: bool,
     },
 }
 
@@ -480,6 +490,18 @@ fn write_zip<W: Write + Seek>(w: W, project: &Project<'_>) -> Result<W> {
                 name: p.name().into(),
             },
             Source::Library(path) => SourceDoc::Library { path: path.clone() },
+            Source::Terrain(t) => {
+                let name = format!("terrains/{}.r16", objects.len());
+                zip.start_file(name.as_str(), deflate)?;
+                let bytes: Vec<u8> = t.heights.iter().flat_map(|h| h.to_le_bytes()).collect();
+                zip.write_all(&bytes)?;
+                SourceDoc::Terrain {
+                    grid: name,
+                    size: t.size,
+                    clip: t.clip,
+                    lattice: t.lattice,
+                }
+            }
             Source::Plane(k) => SourceDoc::Plane {
                 name: k.name().into(),
             },
@@ -602,6 +624,33 @@ fn read_zip<R: Read + Seek>(r: R, assets: &mut dyn Assets) -> Result<Loaded> {
                     }
                 };
                 (Source::Library(path), mesh)
+            }
+            SourceDoc::Terrain {
+                grid,
+                size,
+                clip,
+                lattice,
+            } => {
+                ensure!(
+                    (2..=terrain::MAX_SIZE).contains(&size),
+                    "terrain \"{}\" has an impossible size",
+                    d.name
+                );
+                let bytes = read_entry(&mut zip, &grid, MAX_MESH)?;
+                ensure!(bytes.len() == size * size * 2, "damaged {grid}");
+                let t = Terrain {
+                    size,
+                    heights: bytes
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&b| u16::from_le_bytes(b))
+                        .collect(),
+                    clip,
+                    lattice,
+                };
+                let mesh = t.mesh();
+                (Source::Terrain(Arc::new(t)), mesh)
             }
             SourceDoc::Embedded { mesh } => {
                 let m = match meshes.get(&mesh) {
@@ -1398,7 +1447,7 @@ mod tests {
         assert_eq!(ball["material"]["preset"]["id"], 3);
         let m: Manifest =
             serde_json::from_slice(&read_entry(&mut zip, MANIFEST, MAX_JSON).unwrap()).unwrap();
-        assert_eq!(m.version, 7);
+        assert_eq!(m.version, 8);
     }
 
     #[test]
@@ -1601,5 +1650,21 @@ mod tests {
             loaded.scene.sky.unwrap().clouds,
             sc.sky.as_ref().unwrap().clouds
         );
+    }
+
+    #[test]
+    fn edited_terrains_are_saved_as_their_heights() {
+        let mut t = Terrain::random(16, 4);
+        t.clip = [100, 60000];
+        t.lattice = true;
+        let mut o = Object::new("hill", t.mesh(), 1.0);
+        o.source = Source::Terrain(Arc::new(t.clone()));
+        let mut scene = Scene::default();
+        scene.add(o);
+        let bytes = save_bytes(&scene);
+        let mut none = TestAssets { known: Vec::new() };
+        let back = read_zip(Cursor::new(&bytes), &mut none).unwrap().scene;
+        assert_eq!(back.objects[0].source, Source::Terrain(Arc::new(t.clone())));
+        assert_eq!(back.objects[0].mesh.positions, t.mesh().positions);
     }
 }

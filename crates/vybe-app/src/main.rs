@@ -8,6 +8,7 @@ mod disc;
 mod document;
 mod export;
 mod library;
+mod progress;
 mod render;
 mod renderer;
 mod task;

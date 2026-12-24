@@ -15,5 +15,6 @@ pub mod names;
 pub mod plane;
 pub mod project;
 pub mod scene;
+pub mod terrain;
 
 pub use error::{Context, Error, Result};

@@ -13,7 +13,7 @@ use crate::mesh::{Mesh, Primitive};
 use crate::project;
 use crate::scene::Source;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct AssetCache {
     /// The user's library folder (holds `cd/…`), if they have one.
     data_dir: Option<PathBuf>,

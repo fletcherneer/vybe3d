@@ -44,6 +44,11 @@ What works today:
   still deselects and dragging it still orbits)
 - **Terrains:** height maps become smooth surfaces, rebuilt at twice the picture's
   resolution so coarse maps don't come out jagged
+- **Terrain Editor:** Terrains → New terrain, or Edit terrain… on any terrain (yours, the CD's
+  or one in a Bryce scene). Paint on its height map (raise, lower, paint a height, smooth), or
+  use one-click effects (fractal, ridges, mounds, spikes, erosion, terraces, edge shapes and
+  more), cut away heights above or below a level, change the resolution (16 to 1024) or take
+  the heights from a picture. The effects are vybe3d's own and don't match Bryce's exactly
 - **Layers:** show/hide, lock, reorder, rename, duplicate and delete
 - **Undo and redo:** for layers, material and sky edits; a drag or a typed name is one step
 - **Projects:** save and open `.vybe` files, with Open Recent, Save As and Revert
@@ -57,7 +62,9 @@ What works today:
   and haze are simpler than Bryce's, and soft
   shadows and blurred reflections aren't done yet
 - **Image export:** save the view as a PNG at up to 8K, ray traced or preview quality, from
-  File → Export Image… or the command line
+  File → Export Image… or the command line, with a progress bar and Cancel while it renders
+- **Progress:** opening files, adding models and reshaping terrains run in the background, with a
+  bar at the bottom when they take more than a moment
 - **Bryce scenes (early):** File → Open reads Bryce's `.br3` scene files: shapes, groups,
   terrains, water slabs, radial lights and spotlights, materials and their procedural
   textures, picture textures (how they wrap a shape is close but not exact), imported meshes,
@@ -69,7 +76,7 @@ Still to come, roughly in this order:
 
 - The Material Lab and the texture editor
 - The other volume materials (shapes cut from solid textures, visible light beams)
-- Terrain editing
+- The rest of the Terrain Editor: zooming into part of a map, colour mapping and animation
 - The rest of the renderer: Bryce's sky and haze, lights, soft shadows, anti-aliasing options
 - Animation and video export
 - macOS and Windows builds
@@ -166,7 +173,8 @@ A few things to know:
 ### Sharing your projects
 
 `.vybe` files **link** to the Bryce models, terrains and scene textures they use instead of
-copying them in.
+copying them in. The exception is a terrain you've edited: the project stores its heights, so
+if it started as one of the CD's terrains, what you share is your reworked copy of it.
 A project saved from one of the CD's scenes still holds that scene's layout and settings.
 Anyone who opens your project sees those assets only if they've imported their own CD;
 otherwise boxes stand in for them. Your own models and pictures are stored inside the project. So are the terrains, textures and

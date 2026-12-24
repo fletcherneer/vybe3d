@@ -11,6 +11,7 @@ use crate::material::ObjectMaterial;
 use crate::mesh::{Mesh, Primitive};
 use crate::plane::{PlaneKind, plane_mesh};
 use crate::project::PresetRef;
+use crate::terrain::Terrain;
 
 /// An object's permanent identity within its scene. It survives reordering, renaming,
 /// undo and save/load; selection, drags, and later animation tracks and links refer to
@@ -33,6 +34,9 @@ pub enum Source {
     Library(String),
     /// Geometry stored inside the project: files the user imported from elsewhere.
     Embedded,
+    /// A terrain shaped in vybe3d (or edited from a library one): the project stores its
+    /// heights, and the mesh is made from them.
+    Terrain(Arc<Terrain>),
     /// An infinite plane (`plane.rs`): only its height counts.
     Plane(PlaneKind),
 }
@@ -265,6 +269,12 @@ impl Object {
     }
 
     /// Moves the object vertically so its lowest point rests on the ground (y = 0).
+    /// Gives the object edited heights: it's made from them from now on.
+    pub fn set_terrain(&mut self, terrain: Arc<Terrain>) {
+        self.mesh = terrain.mesh();
+        self.source = Source::Terrain(terrain);
+    }
+
     pub fn drop_to_ground(&mut self) {
         if self.is_infinite() {
             return; // A plane stays at its height.
@@ -659,6 +669,17 @@ impl Scene {
     }
 }
 
+/// The triangles in the distinct edited-terrain meshes `scenes` hold.
+fn terrain_triangles(scenes: &[Scene]) -> usize {
+    let mut seen = std::collections::HashSet::new();
+    scenes
+        .iter()
+        .flat_map(|s| &s.objects)
+        .filter(|o| matches!(o.source, Source::Terrain(_)) && seen.insert(Arc::as_ptr(&o.mesh)))
+        .map(|o| o.mesh.triangle_count())
+        .sum()
+}
+
 /// Snapshot undo. Each time the scene settles into new content, the previous content becomes
 /// an undo step. Meshes are shared, so a snapshot costs only the objects' own fields.
 #[derive(Default)]
@@ -670,6 +691,9 @@ pub struct History {
 
 impl History {
     const LIMIT: usize = 200;
+    /// Every edit of a terrain makes a new mesh, so old steps also go once the terrains they
+    /// hold pass this many triangles between them (about half a gigabyte).
+    const TERRAIN_BUDGET: usize = 6_000_000;
 
     /// Records the scene as it is now. Call it whenever an edit is complete (not mid-drag or
     /// mid-typing): changes since the last call become one undo step.
@@ -682,7 +706,9 @@ impl History {
         self.undo
             .push(std::mem::replace(&mut self.committed, scene.clone()));
         self.redo.clear();
-        if self.undo.len() > Self::LIMIT {
+        while self.undo.len() > Self::LIMIT
+            || (self.undo.len() > 1 && terrain_triangles(&self.undo) > Self::TERRAIN_BUDGET)
+        {
             self.undo.remove(0);
         }
     }
@@ -1096,5 +1122,37 @@ mod tests {
         sun.direction = [0.0, 0.6, 0.8];
         let sky = SceneSky::new(None, Sky::default(), Some(sun));
         assert!((sky.sun_dir() - Vec3::new(0.0, 0.6, -0.8)).length() < 1e-5);
+    }
+
+    #[test]
+    fn history_forgets_old_terrains_before_they_fill_memory() {
+        let mut scene = Scene::default();
+        let mut t = Terrain::flat(1024);
+        let id = scene.add(Object::new("t", t.mesh(), 1.0));
+        let mut history = History::default();
+        history.reset(&scene);
+        for i in 1..6 {
+            t.heights[0] = i;
+            scene.selected = Some(id);
+            let o = scene.selected_object_mut().unwrap();
+            o.mesh = t.mesh();
+            o.source = Source::Terrain(Arc::new(t.clone()));
+            history.settle(&scene);
+        }
+        let mut steps = 0;
+        while history.can_undo() {
+            history.undo(&mut scene);
+            steps += 1;
+        }
+        assert!((1..5).contains(&steps), "{steps}");
+    }
+
+    #[test]
+    fn giving_an_object_heights_makes_it_a_terrain() {
+        let mut o = Object::new("t", Primitive::Cube.mesh(), 1.0);
+        let t = Arc::new(Terrain::random(8, 1));
+        o.set_terrain(t.clone());
+        assert_eq!(o.source, Source::Terrain(t.clone()));
+        assert_eq!(o.mesh.positions, t.mesh().positions);
     }
 }

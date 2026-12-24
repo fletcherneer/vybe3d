@@ -95,6 +95,10 @@ pub const SPACE_S: f32 = 4.0;
 pub const SPACE_M: f32 = 8.0;
 pub const SPACE_L: f32 = 12.0;
 
+/// The progress bar in the status strip.
+pub const PROGRESS_WIDTH: f32 = 220.0;
+pub const PROGRESS_HEIGHT: f32 = 10.0;
+
 /// Content width of dialogs: most of them, and those with long lists or paths.
 pub const DIALOG_WIDTH: f32 = 400.0;
 pub const DIALOG_WIDTH_WIDE: f32 = 460.0;
@@ -159,6 +163,13 @@ pub fn apply(ctx: &egui::Context) {
         v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, WIDGET_BORDER);
     });
 }
+
+/// The Terrain Editor: its height map's side, the width of the tools beside it, where it first
+/// opens, and the tint over clipped ground.
+pub const TERRAIN_CANVAS: f32 = 320.0;
+pub const TERRAIN_TOOLS_WIDTH: f32 = 250.0;
+pub const TERRAIN_EDITOR_AT: egui::Pos2 = egui::pos2(8.0, 40.0);
+pub const TERRAIN_CLIPPED: Color32 = Color32::from_rgb(120, 40, 40);
 
 /// The frame of a side panel: its background, no margin (content adds its own padding).
 pub fn panel_frame() -> egui::Frame {

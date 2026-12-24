@@ -57,7 +57,8 @@ impl App {
             };
         });
         ui.add_space(theme::SPACE_S);
-        let (mut ground, mut stand, mut pick) = (false, false, false);
+        let (mut ground, mut stand, mut pick, mut shape) = (false, false, false, false);
+        let terrain = terrain::is_terrain(o);
         ui.add_enabled_ui(!o.locked, |ui| {
             if plane.is_some() {
                 // A plane is level and endless: only its height can change.
@@ -69,6 +70,13 @@ impl App {
                 pick |= picture_editor(ui, &mut o.material, true);
                 material_editor(ui, library, &mut o.material);
                 return;
+            }
+            if terrain {
+                shape = ui
+                    .button("Edit terrain…")
+                    .on_hover_text("Paint and reshape its heights")
+                    .clicked();
+                ui.add_space(theme::SPACE_S);
             }
             section(ui, "Transform", |ui| {
                 row(ui, "Position", |ui| {
@@ -122,6 +130,9 @@ impl App {
         }
         if pick {
             self.command(Command::PickPicture);
+        }
+        if shape {
+            self.edit_terrain();
         }
     }
 

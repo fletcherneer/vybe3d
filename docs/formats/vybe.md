@@ -9,16 +9,19 @@ A standard zip archive (deflate) with the extension `.vybe`. Any zip tool can op
 
 | Entry            | Required | Contents                                                       |
 |------------------|----------|----------------------------------------------------------------|
-| `manifest.json`  | yes      | `{"format": "vybe3d project", "version": 7, "generator": "vybe3d 0.1.0"}` |
+| `manifest.json`  | yes      | `{"format": "vybe3d project", "version": 8, "generator": "vybe3d 0.1.0"}` |
 | `scene.json`     | yes      | the scene (below)                                              |
 | `thumbnail.png`  | no       | RGBA/RGB PNG of the viewport at save time, ≤ 320 px wide (Open Recent shows it) |
 | `meshes/<n>.mesh`| no       | geometry for `embedded` objects (below)                        |
+| `terrains/<n>.r16`| no       | an edited terrain's heights: `size`² little-endian u16, row by row |
 | `pictures/<n>.png`| no      | the user's own pictures (8-bit RGBA, at most 2048 px a side)   |
 
 Readers refuse a `format` other than `"vybe3d project"`. They also refuse a `version` newer
 than the one they write, with a "made by a newer vybe3d" message. Version 2 added object
 materials; version 1 files still load (below). Version 3 added infinite planes, version 4 object skew, `ground` and lights, version 5 pictures, version 6 scene textures, version 7 groups and, on the sky, `origin` (the library scene it came from) and `clouds`
-(cloud textures that no library file holds). Entries they don't know are
+(cloud textures that no library file holds). Version 8 added edited terrains: the source
+`{ "kind": "terrain", "grid": "terrains/0.r16", "size": 128, "clip": [0, 65535], "lattice": false }`
+(`clip` is the lowest and highest height shown). Entries they don't know are
 ignored. Size caps: JSON 64 MiB, a mesh 1 GiB, the thumbnail 8 MiB,
 a picture 64 MiB.
 

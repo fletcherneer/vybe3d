@@ -175,6 +175,12 @@ impl TextureBakes {
         self.current.get(&object)
     }
 
+    /// How far the bakes under way are, 0..1, or `None` when nothing is baking.
+    pub fn progress(&self) -> Option<f32> {
+        (!self.pending.is_empty())
+            .then(|| self.ready.len() as f32 / (self.ready.len() + self.pending.len()) as f32)
+    }
+
     /// Collects finished bakes, starts the ones the scene needs, drops the ones nobody uses.
     /// With `wait`, bakes run to completion before returning (for exporting an image).
     pub fn update(
@@ -196,7 +202,9 @@ impl TextureBakes {
             }
         });
         let mut used = HashSet::new();
-        self.current.clear();
+        // What each object showed, to keep showing while a new bake runs (a terrain being
+        // painted changes every frame).
+        let previous = std::mem::take(&mut self.current);
         for o in scene.objects.iter().filter(|o| o.visible) {
             let Some(usage) = o.material.texture_use() else {
                 continue;
@@ -224,6 +232,9 @@ impl TextureBakes {
                     self.current.insert(o.id, v.clone());
                 }
                 continue;
+            }
+            if !wait && let Some(v) = previous.get(&o.id) {
+                self.current.insert(o.id, v.clone());
             }
             if self.pending.contains_key(&key) {
                 if !wait {

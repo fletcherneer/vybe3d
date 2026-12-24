@@ -52,9 +52,11 @@ crates/
                and sky; `edit_settled`), camera (orbit Camera, `ray` takes NDC), plane (infinite
                ground/water/cloud planes: `Source::Plane`, height only, left out of bounds and
                picking; the ray tracer hits them exactly, the viewport draws a big square with a
-               repeating texture tile), names (placeholder preset names like "Untitled Preset" aren't shown: `preset_label` falls
+               repeating texture tile), terrain (editable height grids: brushes,
+               effects, erosion, clipping, and `from_mesh`, which makes any terrain mesh editable), names (placeholder preset names like "Untitled Preset" aren't shown: `preset_label` falls
                back to library + number; `tidy_file_name` for CD models/terrains), project (`.vybe` read/write,
-               docs/formats/vybe.md; library assets are referenced, never embedded), import (OBJ/DXF/TIFF →
+               docs/formats/vybe.md; library assets are referenced, never embedded,
+               except that an edited terrain is stored as its heights), import (OBJ/DXF/TIFF →
                Mesh, CD asset scan), assets (AssetCache: shared mesh cache, `safe_join`, library-relative
                Sources), br3 (Bryce scene → Scene + Camera: z flips (Bryce is left-handed), ×10 units,
                shear → Object.skew, diagonal FOV → vertical, `default_ground` off; terrains, meshes,
@@ -77,14 +79,14 @@ crates/
                thumbnails (`VYBE_MATERIAL_SHEET=<file.ppm>` writes a comparison sheet);
                tests/cd_scenes.rs renders every CD scene against Bryce's own renders of it in
                re/wine/renders/scenes (`VYBE_SCENE_SHEET=<file.ppm>`, `VYBE_SCENE=<name>`); skips without them
-  (planned) vybe-terrain, vybe-sky, vybe-anim
+  (planned) vybe-sky, vybe-anim
   vybe-app     the editor (eframe 0.38 + wgpu 30), binary `vybe3d [files…]`. Scene builder: primitives, CD
                models and terrain maps, material presets, picking/drag-move, undo, sky editor.
                app.rs: `App` = doc (Scene + History + Camera) · file (document::FileState) · library (skies,
                materials, assets, AssetCache, thumbnails) · ui_state; library.rs loads preset libraries
                generically (`PresetLibrary<P: Preset>`, found by library + name so projects relink); plus adding objects and the per-frame loop (undo
                settles only when no button is held and no text field has focus).
-               ui/ holds the panels, one file each: library (shapes/models/terrains/materials/skies grids,
+               ui/ holds the panels, one file each: terrain (the Terrain Editor window), library (shapes/models/terrains/materials/skies grids,
                hover previews; material libraries are merged under our own headings, `MATERIAL_SECTIONS`), layers (visibility/lock/reorder/delete; the sky is a pinned bottom layer),
                properties (contextual), menu; ui/theme.rs is the whole look (colours by role, type sizes,
                spacing, panel and dialog sizes); ui/mod.rs has icons and shared widgets.
@@ -96,6 +98,9 @@ crates/
                object space; scene.wgsl is a preview look, not Bryce's renderer. thumbs.rs renders Library
                thumbnails in the background. task.rs: `Task<T>`, the one way to run background work (thread +
                channel + repaint; dropping it tells the worker to stop): use it for any new async job.
+               progress.rs is the bar in the status strip: it shows only for work longer than SHOW_AFTER
+               (never for plain clicks); slow actions go through `App::start_job`, which runs them in a
+               Task with input locked. Export has its own modal with Cancel.
                document.rs is the File workflow (New/Open/Open Recent/Save/Save As/Revert, save-changes
                prompt, native dialogs via rfd, thumbnail from a viewport screenshot); export.rs is File →
                Export Image (PNG via `renderer::render_image`: off-screen render at any size + readback;

@@ -4,13 +4,15 @@
 //! selection highlight) or the ray tracer (`vybe-render`, Bryce's shading; slower).
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use eframe::egui;
+use vybe_core::camera::Camera;
 
 use crate::app::App;
 use crate::document::Command;
 use crate::renderer;
-use crate::task::{Status, Task};
+use crate::task::{Sink, Status, Task};
 use crate::ui::theme;
 use crate::viewport::View;
 
@@ -43,8 +45,95 @@ pub struct Export {
     ray_traced: bool,
     /// Folder of the last export.
     pub dir: Option<PathBuf>,
-    /// A PNG being written in the background.
-    writing: Option<Task<Result<String, String>>>,
+    /// An image being rendered or written in the background.
+    writing: Option<Job>,
+    /// What the last export wrote, until the dialog saying so is closed.
+    finished: Option<String>,
+}
+
+/// An export under way.
+struct Job {
+    task: Task<Step>,
+    name: String,
+    /// How much is rendered, 0..1.
+    rendered: f32,
+    saving: bool,
+    started: Instant,
+}
+
+impl Job {
+    fn new(name: String, task: Task<Step>) -> Self {
+        Self {
+            task,
+            name,
+            rendered: 0.0,
+            saving: false,
+            started: Instant::now(),
+        }
+    }
+
+    /// Takes in the worker's news; the outcome, once there is one.
+    fn poll(&mut self) -> Option<Result<String, String>> {
+        loop {
+            match self.task.poll() {
+                Status::Running => return None,
+                Status::Sent(Step::Rendered(done)) => self.rendered = done,
+                Status::Sent(Step::Saving) => (self.rendered, self.saving) = (1.0, true),
+                Status::Sent(Step::Done(result)) => return Some(result),
+                Status::Ended => {
+                    return Some(Err("Exporting the image failed unexpectedly.".into()));
+                }
+            }
+        }
+    }
+}
+
+/// What an export's worker reports.
+enum Step {
+    Rendered(f32),
+    Saving,
+    Done(Result<String, String>),
+}
+
+/// Rows ray traced between progress reports.
+const BAND: u32 = 8;
+/// How often the progress dialog's clock is redrawn.
+const CLOCK_TICK: Duration = Duration::from_millis(500);
+
+/// Ray traces `size` pixels and saves them, reporting as it goes. Stops early, writing
+/// nothing, once nobody is listening.
+fn ray_trace_to(
+    sink: &Sink<Step>,
+    scene: &vybe_render::RenderScene,
+    camera: &Camera,
+    (w, h): (u32, u32),
+    path: &Path,
+) {
+    let settings = vybe_render::Settings::default();
+    let mut image = vybe_render::Image::new(w, h);
+    for y in (0..h).step_by(BAND as usize) {
+        let end = (y + BAND).min(h);
+        if !sink.alive() {
+            return;
+        }
+        let rows = vybe_render::render_rows(scene, camera, (w, h), y..end, &settings);
+        image.put_rows(y, &rows);
+        sink.send(Step::Rendered(end as f32 / h as f32));
+    }
+    if sink.send(Step::Saving) {
+        let image = crate::render::to_rgba(&image);
+        sink.send(Step::Done(save(path, &image)));
+    }
+}
+
+/// "5 s", or "2 min 05 s".
+fn clock(elapsed: Duration) -> String {
+    let s = elapsed.as_secs();
+    if s < 60 {
+        format!("{s} s")
+    } else {
+        format!("{} min {:02} s", s / 60, s % 60)
+    }
 }
 
 impl Default for Export {
@@ -59,6 +148,7 @@ impl Default for Export {
             ray_traced: false,
             dir: None,
             writing: None,
+            finished: None,
         }
     }
 }
@@ -89,7 +179,72 @@ pub fn parse_size(s: &str) -> Option<[u32; 2]> {
     (w >= MIN_SIDE && h >= MIN_SIDE).then_some([w, h])
 }
 
+impl Export {
+    /// An export is running: nothing may change until it's done or cancelled.
+    pub fn busy(&self) -> bool {
+        self.writing.is_some()
+    }
+
+    /// The running export's name and how far it is (unknown while saving).
+    pub fn progress(&self) -> Option<(&'static str, Option<f32>)> {
+        self.writing
+            .as_ref()
+            .map(|j| ("Exporting", (!j.saving).then_some(j.rendered)))
+    }
+}
+
 impl App {
+    /// The dialog over everything while an image is exported, and the one saying it's done.
+    fn export_progress(&mut self, ctx: &egui::Context) {
+        let mut cancel = false;
+        if let Some(job) = &self.export.writing {
+            ctx.request_repaint_after(CLOCK_TICK);
+            egui::Modal::new(egui::Id::unique("export-progress")).show(ctx, |ui| {
+                ui.set_width(theme::DIALOG_WIDTH);
+                ui.heading(format!("Exporting {}", job.name));
+                ui.add_space(theme::SPACE_M);
+                if job.saving {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Saving the file…");
+                    });
+                } else {
+                    ui.add(egui::ProgressBar::new(job.rendered).show_percentage());
+                }
+                ui.weak(format!("{} elapsed", clock(job.started.elapsed())));
+                ui.add_space(theme::SPACE_L);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // A file being written is seen through.
+                    cancel = ui
+                        .add_enabled(!job.saving, egui::Button::new("Cancel"))
+                        .clicked();
+                });
+            });
+        }
+        if cancel {
+            // Dropping the task stops the render.
+            self.export.writing = None;
+            self.ui_state.status = "Export cancelled".into();
+        }
+        let Some(message) = &self.export.finished else {
+            return;
+        };
+        let mut close = false;
+        let modal = egui::Modal::new(egui::Id::unique("export-done")).show(ctx, |ui| {
+            ui.set_width(theme::DIALOG_WIDTH);
+            ui.heading("Export complete");
+            ui.add_space(theme::SPACE_M);
+            ui.label(message);
+            ui.add_space(theme::SPACE_L);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                close = ui.button("OK").clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter));
+            });
+        });
+        if close || modal.should_close() {
+            self.export.finished = None;
+        }
+    }
+
     /// Drives `--export`: waits for the window's first frames, renders, writes, quits.
     pub(crate) fn auto_export_frame(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         let Some(a) = &mut self.auto_export else {
@@ -161,23 +316,17 @@ impl App {
 
     /// The Export Image dialog, plus finishing background writes.
     pub(crate) fn export_frame(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
-        if let Some(task) = &mut self.export.writing {
-            match task.poll() {
-                Status::Running => {}
-                Status::Sent(Ok(msg)) => {
-                    self.ui_state.status = msg;
-                    self.export.writing = None;
+        if let Some(outcome) = self.export.writing.as_mut().and_then(Job::poll) {
+            self.export.writing = None;
+            match outcome {
+                Ok(message) => {
+                    self.ui_state.status = message.clone();
+                    self.export.finished = Some(message);
                 }
-                Status::Sent(Err(e)) => {
-                    self.file.error = Some(e);
-                    self.export.writing = None;
-                }
-                Status::Ended => {
-                    self.file.error = Some("Exporting the image failed unexpectedly.".into());
-                    self.export.writing = None;
-                }
+                Err(e) => self.file.error = Some(e),
             }
         }
+        self.export_progress(ctx);
         if !self.export.open {
             return;
         }
@@ -313,15 +462,16 @@ impl App {
         };
         let size = self.export_size(ctx);
         self.export.dir = path.parent().map(Path::to_path_buf);
+        let name = display_name(&path);
+        self.export.finished = None;
         if self.export.ray_traced {
             let scene = self.render_scene();
             let camera = self.doc.camera;
-            self.ui_state.status = format!("Rendering {}…", display_name(&path));
-            self.export.writing = Some(Task::run(ctx, move || {
-                let image =
-                    crate::render::to_rgba(&crate::render::render_image(&scene, &camera, size));
-                save(&path, &image)
-            }));
+            self.ui_state.status = format!("Rendering {name}…");
+            let task = Task::spawn(ctx, move |sink| {
+                ray_trace_to(&sink, &scene, &camera, (size[0], size[1]), &path);
+            });
+            self.export.writing = Some(Job::new(name, task));
             return;
         }
         let view = View {
@@ -340,8 +490,11 @@ impl App {
                 return;
             }
         };
-        self.ui_state.status = format!("Exporting {}…", display_name(&path));
-        self.export.writing = Some(Task::run(ctx, move || save(&path, &image)));
+        self.ui_state.status = format!("Exporting {name}…");
+        let task = Task::run(ctx, move || Step::Done(save(&path, &image)));
+        let mut job = Job::new(name, task);
+        job.saving = true;
+        self.export.writing = Some(job);
     }
 }
 
@@ -451,5 +604,50 @@ mod tests {
         assert_eq!(&buf[..6], &[0, 100, 200, 40, 100, 200]);
         assert!(!dir.join("out.png.partial").exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn run(job: &mut Job) -> Result<String, String> {
+        loop {
+            if let Some(outcome) = job.poll() {
+                return outcome;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn render_job(path: PathBuf, (w, h): (u32, u32)) -> Job {
+        let ctx = egui::Context::default();
+        let scene = vybe_render::RenderScene::new(
+            &vybe_core::scene::Scene::default(),
+            &|_, _| None,
+            std::sync::Arc::new(vybe_materials::Tables::fallback()),
+        );
+        let task = Task::spawn(&ctx, move |sink| {
+            ray_trace_to(&sink, &scene, &Camera::default(), (w, h), &path);
+        });
+        Job::new("out.png".into(), task)
+    }
+
+    #[test]
+    fn a_ray_traced_export_reports_its_progress_and_writes_the_file() {
+        let dir = std::env::temp_dir().join(format!("vybe-export-job-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("out.png");
+        // Not a whole number of bands.
+        let mut job = render_job(path.clone(), (20, 21));
+        let message = run(&mut job).unwrap();
+        assert!(message.contains("20 × 21"), "{message}");
+        assert_eq!((job.rendered, job.saving), (1.0, true));
+        assert!(path.exists());
+        // A file that can't be written is reported.
+        let mut job = render_job(dir.join("missing").join("out.png"), (16, 16));
+        assert!(run(&mut job).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn elapsed_time_reads_naturally() {
+        assert_eq!(clock(Duration::from_millis(5900)), "5 s");
+        assert_eq!(clock(Duration::from_secs(125)), "2 min 05 s");
     }
 }

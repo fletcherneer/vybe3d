@@ -146,6 +146,9 @@ impl App {
         thumbs.start(ui.ctx(), paths);
         let mut add = None;
         let mut model = None;
+        if kind == AssetKind::Terrain && ui.button("New terrain").clicked() {
+            self.add_new_terrain();
+        }
         egui::ScrollArea::vertical()
             .id_salt(kind)
             .auto_shrink(false)
@@ -201,10 +204,10 @@ impl App {
                 }
             });
         if let Some(p) = add {
-            self.add_file(&p);
+            self.add_file_in_background(ui.ctx(), &p);
         }
         if let Some((l, i)) = model {
-            self.add_library_model(l, i);
+            self.add_library_model(ui.ctx(), l, i);
         }
     }
 

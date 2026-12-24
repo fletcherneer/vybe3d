@@ -469,30 +469,11 @@ fn terrain_mesh(t: &bryce::HeightField) -> Arc<Mesh> {
     let n = t.size;
     let grid: Vec<f32> = (0..n * n).map(|i| t.height(i % n, n - 1 - i / n)).collect();
     let top = crate::import::terrain_mesh_where(&grid, n, |h| t.kept(h));
-    if !t.lattice {
-        return top;
+    if t.lattice {
+        crate::terrain::mirrored(&top)
+    } else {
+        top
     }
-    // The underside: the same surface reflected through y = −1 (the mesh's base), facing down.
-    let mut pos = top.positions.clone();
-    let mut nrm = top.normals.clone();
-    let mut col = top.colors.clone();
-    let mut idx = top.indices.clone();
-    let base = pos.len() as u32;
-    pos.extend(
-        top.positions
-            .iter()
-            .map(|p| Vec3::new(p.x, -2.0 - p.y, p.z)),
-    );
-    nrm.extend(top.normals.iter().map(|v| Vec3::new(v.x, -v.y, v.z)));
-    col.extend(top.colors.iter().copied());
-    idx.extend(
-        top.indices
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .flat_map(|&[a, b, c]| [a + base, c + base, b + base]),
-    );
-    Mesh::new(pos, Some(nrm), Some(col), idx)
 }
 
 /// Maps a terrain mesh (x and z over −1..1, height −1..1; a lattice's underside down to −3) onto

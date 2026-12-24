@@ -5,6 +5,7 @@
 //! `document.rs`.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use eframe::egui;
 use glam::Vec3;
@@ -13,13 +14,14 @@ use vybe_core::br3;
 use vybe_core::camera::Camera;
 use vybe_core::import::{self, Asset, AssetKind};
 use vybe_core::material::ObjectMaterial;
-use vybe_core::mesh::Primitive;
+use vybe_core::mesh::{Mesh, Primitive};
 use vybe_core::plane::PlaneKind;
 use vybe_core::project;
 use vybe_core::scene::{self, History, Object, ObjectId, Scene, SceneSky, Source};
+use vybe_core::terrain::Terrain;
 
 use crate::library::{self, MaterialLibrary, ModelLibrary, SkyLibrary};
-use crate::{disc, document, export, textures, thumbs, ui, viewport};
+use crate::{disc, document, export, progress, textures, thumbs, ui, viewport};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -107,6 +109,8 @@ pub struct UiState {
     pub layer_drag: Option<ObjectId>,
     /// Layers panel: the layer whose name is being edited.
     pub renaming: Option<ObjectId>,
+    /// The Terrain Editor, when open.
+    pub terrain: Option<ui::terrain::TerrainEditor>,
     /// An object being dragged in the viewport.
     pub grab: Option<viewport::Grab>,
     /// Where the viewport was last drawn (thumbnails are cropped from it).
@@ -131,6 +135,7 @@ impl Default for UiState {
             group_turn: (0, 0.0),
             layer_drag: None,
             renaming: None,
+            terrain: None,
             grab: None,
             viewport_rect: egui::Rect::NOTHING,
             status: String::new(),
@@ -148,6 +153,8 @@ pub struct App {
     pub doc: Doc,
     /// The `.vybe` file: its path, saved state, recent files and dialogs.
     pub file: document::FileState,
+    /// The status strip's progress bar, and the slow action running under it.
+    pub progress: progress::Progress,
     pub library: Library,
     pub ui_state: UiState,
     /// File → Export Image… settings and progress.
@@ -174,6 +181,7 @@ impl App {
             ),
             library: Library::default(),
             ui_state: UiState::default(),
+            progress: progress::Progress::default(),
             export: export::Export::default(),
             disc: disc::DiscImport::default(),
             auto_export: None,
@@ -392,6 +400,91 @@ impl App {
         self.ui_state.sky_selected = false;
     }
 
+    /// Adds a new hill and opens the Terrain Editor on it.
+    pub(crate) fn add_new_terrain(&mut self) {
+        /// The resolution Bryce gives a new terrain.
+        const SIZE: usize = import::TERRAIN_GRID;
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64);
+        let terrain = Terrain::random(SIZE, seed);
+        let mut o = Object::new("Terrain", terrain.mesh(), 1.0);
+        o.source = Source::Terrain(Arc::new(terrain));
+        o.scale = import::TERRAIN_SCALE;
+        o.drop_to_ground();
+        self.add_object(o);
+        self.edit_terrain();
+    }
+
+    /// Opens the Terrain Editor on the selected object.
+    pub(crate) fn edit_terrain(&mut self) {
+        self.ui_state.terrain = self.doc.scene.selected.map(ui::terrain::TerrainEditor::new);
+    }
+
+    /// Takes a terrain's heights from a picture file.
+    pub(crate) fn load_heights(&mut self, ctx: &egui::Context, id: ObjectId, path: &Path) {
+        let Some(mut t) = self
+            .doc
+            .scene
+            .get(id)
+            .and_then(ui::terrain::terrain_of)
+            .map(|t| (*t).clone())
+        else {
+            return;
+        };
+        let path = path.to_path_buf();
+        self.start_job(ctx, "Reading the picture", move || {
+            let read = vybe_core::terrain::read_picture(&path).map(|(map, w, h)| {
+                t.set_picture(&map, w, h);
+                (t.mesh(), t)
+            });
+            Box::new(move |app: &mut App| match read {
+                Ok((mesh, t)) => app.put_terrain(id, t, mesh),
+                Err(e) => app.file.error = Some(e.chain()),
+            })
+        });
+    }
+
+    /// Reshapes the terrain `id` in the background with `change`.
+    pub(crate) fn reshape_terrain(
+        &mut self,
+        ctx: &egui::Context,
+        id: ObjectId,
+        label: &str,
+        mut terrain: Terrain,
+        change: impl FnOnce(&mut Terrain) + Send + 'static,
+    ) {
+        self.start_job(ctx, label, move || {
+            change(&mut terrain);
+            let mesh = terrain.mesh();
+            Box::new(move |app: &mut App| app.put_terrain(id, terrain, mesh))
+        });
+    }
+
+    fn put_terrain(&mut self, id: ObjectId, terrain: Terrain, mesh: Arc<Mesh>) {
+        if let Some(o) = self.doc.scene.get_mut(id) {
+            o.source = Source::Terrain(Arc::new(terrain));
+            o.mesh = mesh;
+        }
+    }
+
+    /// [`App::add_file`], reading the file in the background.
+    pub(crate) fn add_file_in_background(&mut self, ctx: &egui::Context, path: &Path) {
+        let path = path.to_path_buf();
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let label = format!("Importing {name}");
+        self.start_job(ctx, label, move || {
+            // A file that can't be read is read again by `add_file`, which says why.
+            let mesh = import::load(&path).ok();
+            Box::new(move |app: &mut App| {
+                if let Some(mesh) = mesh {
+                    app.library.cache.offer(path.clone(), mesh);
+                }
+                app.add_file(&path);
+            })
+        });
+    }
+
     pub(crate) fn add_file(&mut self, path: &Path) {
         match self.library.cache.load(path) {
             Ok(mesh) => {
@@ -417,22 +510,24 @@ impl App {
     }
 
     /// Adds a model from an object library in the middle of the world, as one layer.
-    pub(crate) fn add_library_model(&mut self, library: usize, index: usize) {
+    pub(crate) fn add_library_model(&mut self, ctx: &egui::Context, library: usize, index: usize) {
         let lib = &self.library.models[library];
         let model = &lib.presets[index];
-        let path = lib.file.clone();
+        let (path, id, name) = (lib.file.clone(), model.id, model.name.clone());
         let file = self.library.cache.source_for(&path);
-        match br3::read_model(&path, model.id, &file) {
-            Ok(parts) if !parts.is_empty() => {
-                let name = model.name.clone();
-                self.doc.scene.add_group(&name, parts);
-                self.ui_state.sky_selected = false;
-                self.ui_state.status = format!("Added {name}");
-                self.frame_selected();
-            }
-            Ok(_) => self.ui_state.status = "That model is empty".into(),
-            Err(e) => self.file.error = Some(e.chain()),
-        }
+        self.start_job(ctx, format!("Adding {name}"), move || {
+            let read = br3::read_model(&path, id, &file);
+            Box::new(move |app: &mut App| match read {
+                Ok(parts) if !parts.is_empty() => {
+                    app.doc.scene.add_group(&name, parts);
+                    app.ui_state.sky_selected = false;
+                    app.ui_state.status = format!("Added {name}");
+                    app.frame_selected();
+                }
+                Ok(_) => app.ui_state.status = "That model is empty".into(),
+                Err(e) => app.file.error = Some(e.chain()),
+            })
+        });
     }
 
     /// Frames the selected object, or everything visible.
@@ -460,6 +555,10 @@ impl App {
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
+        // Nothing changes under a running export.
+        if self.export.busy() {
+            return;
+        }
         {
             // Document shortcuts work even while typing in a field, as in other editors.
             use document::{Command, Intent};
@@ -519,6 +618,13 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        if self.progress.busy() {
+            input.events.retain(progress::allowed_while_busy);
+            input.dropped_files.clear();
+        }
+    }
+
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string(RECENT_KEY, self.file.recent_text());
     }
@@ -531,14 +637,17 @@ impl eframe::App for App {
             self.ui_state.time += ctx.input(|i| i.stable_dt).min(MAX_STEP);
             ctx.request_repaint();
         }
-        for f in ctx.input(|i| i.raw.dropped_files.clone()) {
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        let exporting = self.export.busy();
+        for f in dropped.into_iter().filter(|_| !exporting) {
             let p = f.path().to_path_buf();
             if is_document(&p) {
                 self.command(document::Command::Intent(document::Intent::Open(Some(p))));
             } else {
-                self.add_file(&p);
+                self.add_file_in_background(&ctx, &p);
             }
         }
+        self.job_frame();
         self.shortcuts(&ctx);
         for (path, mesh) in self.library.model_thumbs.poll(&ctx) {
             self.library.cache.offer(path, mesh);
@@ -554,6 +663,7 @@ impl eframe::App for App {
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.weak(&self.ui_state.status);
+                self.progress_bar(ui);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.weak(format!(
                         "{} layers · {} triangles",
@@ -602,6 +712,7 @@ impl eframe::App for App {
         if scene::edit_settled(pointer_down, typing) {
             self.doc.history.settle(&self.doc.scene);
         }
+        self.terrain_window(&ctx);
         // Last, so their dialogs draw over everything.
         self.export_frame(&ctx, frame);
         self.auto_export_frame(&ctx, frame);
