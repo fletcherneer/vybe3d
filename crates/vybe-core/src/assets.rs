@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use crate::br3::SceneTextures;
 use crate::error::{Result, ensure};
 use crate::import;
 use crate::mesh::{Mesh, Primitive};
@@ -86,6 +87,17 @@ impl project::Assets for AssetCache {
         }
         let path = safe_join(dir, rel)?;
         self.load(&path)
+    }
+
+    fn scene_textures(&mut self, rel: &str) -> Result<SceneTextures> {
+        let Some(dir) = &self.data_dir else {
+            crate::error::bail!("no Bryce library is set up");
+        };
+        ensure!(
+            crate::br3::is_scene(Path::new(rel)),
+            "{rel} isn't a scene file"
+        );
+        crate::br3::read_textures(&safe_join(dir, rel)?)
     }
 }
 

@@ -9,7 +9,7 @@ A standard zip archive (deflate) with the extension `.vybe`. Any zip tool can op
 
 | Entry            | Required | Contents                                                       |
 |------------------|----------|----------------------------------------------------------------|
-| `manifest.json`  | yes      | `{"format": "vybe3d project", "version": 5, "generator": "vybe3d 0.1.0"}` |
+| `manifest.json`  | yes      | `{"format": "vybe3d project", "version": 6, "generator": "vybe3d 0.1.0"}` |
 | `scene.json`     | yes      | the scene (below)                                              |
 | `thumbnail.png`  | no       | RGBA/RGB PNG of the viewport at save time, ≤ 320 px wide (Open Recent shows it) |
 | `meshes/<n>.mesh`| no       | geometry for `embedded` objects (below)                        |
@@ -17,7 +17,7 @@ A standard zip archive (deflate) with the extension `.vybe`. Any zip tool can op
 
 Readers refuse a `format` other than `"vybe3d project"`. They also refuse a `version` newer
 than the one they write, with a "made by a newer vybe3d" message. Version 2 added object
-materials; version 1 files still load (below). Version 3 added infinite planes, version 4 object skew, `ground` and lights, version 5 pictures. Entries they don't know are
+materials; version 1 files still load (below). Version 3 added infinite planes, version 4 object skew, `ground` and lights, version 5 pictures, version 6 scene textures. Entries they don't know are
 ignored. Size caps: JSON 64 MiB, a mesh 1 GiB, the thumbnail 8 MiB,
 a picture 64 MiB.
 
@@ -82,9 +82,16 @@ the target, so a crash never leaves a half-written project.
   `{"name": "label", "mapping": 2, "scale": [0.04, 0.04, 0.04], "image": "pictures/0.png"}`.
   `mapping` is 2 (around the shape) or 0 (flat), and `scale` × 25 is the number of repeats
   across and up. The channels that show it are in `material.material`, as texture references
-  with id 4294967295. Objects showing the same image share one entry. Pictures that came from
-  Bryce files are never written; those of a library preset are read from the library again
-  after opening.
+  with id 4294967295. Objects showing the same image share one entry. Pictures of a library
+  preset are read from the library again after opening.
+- `material.scene` (optional, version 6) is a Bryce scene file in the library, relative to the
+  data directory (`cd/.../x.br3`). The procedural textures and pictures the material refers
+  to by resource id are read from it, so none of them are stored.
+- `material.textures` and `material.pictures` (optional, version 6) hold what came with a
+  material from a scene outside the library, which counts as the user's own, like its
+  terrains: `textures` is a list of `[id, texture]` (the decoded fields, texture.md) and
+  `pictures` a list of `[id, picture]` in the shape of `material.picture`. A texture with no
+  or more than three components, or noise fields out of range, is refused.
 - Version 1 objects have `"color": [r, g, b]` instead of `material`. They load as Bryce's default
   material in that colour. An object with neither gets the default for its geometry.
 - `visible` defaults to `true` and `locked` to `false`.

@@ -174,6 +174,7 @@ impl Object {
             scale: Vec3::ONE,
             skew: Mat3::IDENTITY,
             material: ObjectMaterial {
+                origin: None,
                 preset: None,
                 material: kind.default_material(),
                 preview_color: None,
@@ -528,6 +529,16 @@ impl History {
         }
     }
 
+    /// Applies a change that isn't an edit (data read in later) to every remembered scene, so
+    /// it doesn't become an undo step and undoing doesn't take it away.
+    pub fn amend(&mut self, mut change: impl FnMut(&mut Scene)) {
+        self.undo
+            .iter_mut()
+            .chain(self.redo.iter_mut())
+            .chain([&mut self.committed])
+            .for_each(&mut change);
+    }
+
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
     }
@@ -789,6 +800,30 @@ mod tests {
         assert!(edit_settled(false, false));
         assert!(!edit_settled(true, false));
         assert!(!edit_settled(false, true));
+    }
+
+    #[test]
+    fn amending_history_reaches_every_step_without_adding_one() {
+        let mut scene = Scene::default();
+        let mut h = History::default();
+        h.reset(&scene);
+        for name in ["a", "b"] {
+            scene.add(Object::new(name, Primitive::Cube.mesh(), 1.0));
+            h.settle(&scene);
+        }
+        h.undo(&mut scene);
+        // Something read in later: it must survive undo and redo.
+        let amend = |s: &mut Scene| s.objects.iter_mut().for_each(|o| o.locked = true);
+        amend(&mut scene);
+        h.amend(amend);
+        h.settle(&scene);
+        h.redo(&mut scene);
+        assert_eq!(scene.objects.len(), 2, "redo is still there");
+        assert!(scene.objects.iter().all(|o| o.locked));
+        h.undo(&mut scene);
+        assert!(scene.objects[0].locked);
+        h.undo(&mut scene);
+        assert!(scene.objects.is_empty() && !h.can_undo());
     }
 
     #[test]

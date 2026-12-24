@@ -14,6 +14,7 @@ use vybe_core::import::{self, Asset, AssetKind};
 use vybe_core::material::ObjectMaterial;
 use vybe_core::mesh::Primitive;
 use vybe_core::plane::PlaneKind;
+use vybe_core::project;
 use vybe_core::scene::{self, History, Object, ObjectId, Scene, SceneSky, Source};
 
 use crate::library::{self, MaterialLibrary, SkyLibrary};
@@ -277,6 +278,7 @@ impl App {
     /// Switches to a freshly imported library. An untouched new document also gets its first sky.
     pub(crate) fn use_library(&mut self, ctx: &egui::Context, dir: PathBuf) {
         self.load_library(ctx, Some(dir));
+        self.reattach_textures();
         if self.doc.scene.sky.is_none() && !self.library.skies.is_empty() {
             let untouched = !self.is_dirty();
             self.select_sky(0, 0);
@@ -285,6 +287,21 @@ impl App {
                 self.mark_saved();
             }
         }
+    }
+
+    /// Gives the open document the textures and pictures its materials were missing before
+    /// there was a library. Not an edit: nothing to undo or save.
+    fn reattach_textures(&mut self) {
+        let Library {
+            materials, cache, ..
+        } = &mut self.library;
+        let mut attach = |scene: &mut Scene| {
+            library::restore_pictures(scene, materials);
+            project::attach_scene_textures(scene, cache);
+        };
+        attach(&mut self.doc.scene);
+        attach(&mut self.file.saved);
+        self.doc.history.amend(attach);
     }
 
     /// Replaces the scene's sky with a copy of a library preset.

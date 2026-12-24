@@ -40,7 +40,7 @@ fn projects_link_to_cd_terrains_instead_of_copying_them() {
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../re/extracted");
     let mut cache = AssetCache::new(Some(data));
     let mut o = br3::read_file(&path).unwrap();
-    o.link_terrains(&cache.source_for(&path));
+    o.link(&cache.source_for(&path));
     let terrain = o
         .scene
         .objects
@@ -106,4 +106,44 @@ fn every_cd_scene_opens() {
     println!("{objects} objects ({tori} tori), {skipped} skipped");
     assert!(objects > 600, "{objects} objects");
     assert!(tori >= 35, "{tori} tori");
+}
+
+#[test]
+fn every_cd_scene_keeps_its_materials_through_a_project() {
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../re/extracted");
+    let mut cache = AssetCache::new(Some(data));
+    let dir = std::env::temp_dir().join(format!("vybe-br3-materials-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("t.vybe");
+    let mut textured = 0;
+    let scenes = scenes();
+    if scenes.is_empty() {
+        eprintln!("skipping: no extracted CD");
+        return;
+    }
+    for path in scenes {
+        let mut o = br3::read_file(&path).unwrap();
+        o.link(&cache.source_for(&path));
+        let project = project::Project {
+            scene: &o.scene,
+            camera: None,
+            thumbnail: None,
+        };
+        project::save(&file, &project).unwrap();
+        let name = path.file_name().unwrap().to_string_lossy();
+        // Nothing of the CD's pictures is copied into the file.
+        let zip = std::fs::read(&file).unwrap();
+        assert!(
+            !zip.windows(9).any(|w| w == b"pictures/"),
+            "{name}: a picture was copied"
+        );
+        let loaded = project::load(&file, &mut cache).unwrap();
+        assert!(loaded.missing.is_empty(), "{name}: {:?}", loaded.missing);
+        for (a, b) in o.scene.objects.iter().zip(&loaded.scene.objects) {
+            assert_eq!(a.material, b.material, "{name}: {}", a.name);
+            textured += usize::from(!a.material.textures.is_empty());
+        }
+    }
+    assert!(textured > 100, "{textured} textured objects");
+    std::fs::remove_dir_all(&dir).unwrap();
 }

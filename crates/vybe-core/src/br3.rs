@@ -7,7 +7,10 @@
 use std::sync::Arc;
 
 use glam::{EulerRot, Mat3, Mat4, Vec2, Vec3};
+use vybe_formats::material::TextureRef;
+use vybe_formats::picture::Picture;
 use vybe_formats::scene::{self as bryce, Kind, Matrix, transform_point};
+use vybe_formats::texture::Texture;
 
 use crate::camera::Camera;
 use crate::material::ObjectMaterial;
@@ -44,10 +47,10 @@ pub struct Opened {
 }
 
 impl Opened {
-    /// Makes the terrains refer to the scene file instead of carrying their geometry, when
-    /// `file` says it's in the library: projects never copy CD data. A scene from anywhere
-    /// else is the user's own, and its terrains stay embedded, as imported models do.
-    pub fn link_terrains(&mut self, file: &Source) {
+    /// Makes the terrains and textured materials refer to the scene file instead of carrying
+    /// its data, when `file` says it's in the library: projects never copy CD data. A scene
+    /// from anywhere else is the user's own, and they stay embedded, as imported models do.
+    pub fn link(&mut self, file: &Source) {
         let Source::Library(rel) = file else {
             return;
         };
@@ -56,10 +59,16 @@ impl Opened {
                 o.source = Source::Library(format!("{rel}#{id}"));
             }
         }
+        for o in &mut self.scene.objects {
+            let m = &mut o.material;
+            if !m.textures.is_empty() || !m.pictures.is_empty() {
+                m.origin = Some(rel.clone());
+            }
+        }
     }
 }
 
-/// Splits a reference made by [`Opened::link_terrains`] into the scene file and the terrain's
+/// Splits a reference made by [`Opened::link`] into the scene file and the terrain's
 /// id. `None` for any other path.
 pub fn terrain_reference(rel: &str) -> Option<(&str, u32)> {
     let (file, id) = rel.rsplit_once('#')?;
@@ -300,39 +309,67 @@ fn is_ground_name(name: &str) -> bool {
         .any(|w| n.contains(w))
 }
 
+/// The textures and pictures of a scene file, which its materials refer to by resource id.
+#[derive(Debug, Clone, Default)]
+pub struct SceneTextures {
+    textures: Vec<(u32, Texture)>,
+    pictures: Vec<(u32, Picture)>,
+}
+
+impl SceneTextures {
+    pub fn new(textures: Vec<(u32, Texture)>, pictures: Vec<(u32, Picture)>) -> Self {
+        Self { textures, pictures }
+    }
+
+    /// Gives `m` the ones its channels use. One that isn't in the file is left out.
+    pub fn attach(&self, m: &mut ObjectMaterial) {
+        let used: Vec<TextureRef> = m.material.textures().collect();
+        for t in used {
+            match t {
+                TextureRef::Procedural(id) if m.texture(id).is_none() => {
+                    if let Some(t) = self.textures.iter().find(|(i, _)| *i == id) {
+                        m.textures.push(t.clone());
+                    }
+                }
+                TextureRef::Picture(id) if m.picture(id).is_none() => {
+                    if let Some(p) = self.pictures.iter().find(|(i, _)| *i == id) {
+                        m.pictures.push(p.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// The textures of the scene file at `path`.
+pub fn read_textures(path: &std::path::Path) -> crate::Result<SceneTextures> {
+    let scene = decode_file(path)?;
+    Ok(SceneTextures::new(scene.textures, scene.pictures))
+}
+
 /// The object's material and the textures it uses, from the scene.
 fn material(b: &bryce::Scene, o: &bryce::Object) -> Option<ObjectMaterial> {
-    let m = b.material(o.material?)?.clone();
-    let textures = m
-        .textures()
-        .filter_map(|t| match t {
-            vybe_formats::material::TextureRef::Procedural(id) => {
-                b.texture(id).map(|t| (id, t.clone()))
+    let mut out = ObjectMaterial {
+        material: b.material(o.material?)?.clone(),
+        ..ObjectMaterial::default()
+    };
+    for t in out.material.textures().collect::<Vec<_>>() {
+        match t {
+            TextureRef::Procedural(id) if out.texture(id).is_none() => {
+                if let Some(t) = b.texture(id) {
+                    out.textures.push((id, t.clone()));
+                }
             }
-            _ => None,
-        })
-        .collect();
-    let pictures = m
-        .textures()
-        .filter_map(|t| match t {
-            vybe_formats::material::TextureRef::Picture(id) => b
-                .pictures
-                .iter()
-                .find(|(i, _)| *i == id)
-                .map(|(_, p)| (id, p.clone())),
-            _ => None,
-        })
-        .collect();
-    Some(
-        ObjectMaterial {
-            pictures,
-            preset: None,
-            material: m,
-            preview_color: None,
-            textures,
+            TextureRef::Picture(id) if out.picture(id).is_none() => {
+                if let Some((_, p)) = b.pictures.iter().find(|(i, _)| *i == id) {
+                    out.pictures.push((id, p.clone()));
+                }
+            }
+            _ => {}
         }
-        .sanitized(),
-    )
+    }
+    Some(out.sanitized())
 }
 
 /// Bryce's object-to-world matrix as vybe3d's position, rotation, scale and skew.
@@ -805,9 +842,9 @@ mod tests {
         let mut t = Object::new("t", Primitive::Cube.mesh(), 1.0);
         t.source = Source::Embedded;
         o.terrains.push((o.scene.add(t), 7));
-        o.link_terrains(&Source::Embedded);
+        o.link(&Source::Embedded);
         assert_eq!(o.scene.objects[0].source, Source::Embedded);
-        o.link_terrains(&Source::Library("cd/s.br3".into()));
+        o.link(&Source::Library("cd/s.br3".into()));
         assert_eq!(
             o.scene.objects[0].source,
             Source::Library("cd/s.br3#7".into())

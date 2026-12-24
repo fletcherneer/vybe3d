@@ -209,6 +209,12 @@ Storm, Watertest, Clouds, disco rock) match the camera object, and the others (A
 RenderTut, boo lean-waist, torus ballet) the Director. vybe3d picks the flagged camera, else the
 first `director` without flag 0x40, else the first `perspective`, else the first camera.
 
+**Open: Kairock.** Its camera object has the flag, but Bryce's render shows the `top` view: the
+rocky top face of the cube that surrounds the camera object (vybe3d renders black from inside
+it). Nothing in the camera objects or the document size record tells this scene apart, so
+where the saved view is kept is unknown. Rendering through `top` would also need lenses under
+1° (the camera is clamped to 20°), a pitch of 90° and no haze over its long distance.
+
 ## Not decoded yet
 Mesh (`C3dTriMeshType2`) geometry, the extra group word, and the document settings other than the picture's size (current time and so on).
 Picture textures are in texture.md.

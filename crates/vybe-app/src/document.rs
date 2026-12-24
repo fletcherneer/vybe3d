@@ -566,7 +566,7 @@ impl App {
                 return;
             }
         };
-        opened.link_terrains(&self.library.cache.source_for(path));
+        opened.link(&self.library.cache.source_for(path));
         self.doc.scene = opened.scene;
         self.doc.history.reset(&self.doc.scene);
         self.doc.camera = opened.camera.unwrap_or_default();

@@ -21,6 +21,7 @@ use std::sync::Arc;
 use vybe_formats::picture::{Picture, PictureTexture};
 use vybe_formats::preview::Preview;
 
+use crate::br3::SceneTextures;
 use crate::error::{Context, Result, bail, ensure};
 use crate::import::MAX_PICTURE_SIDE;
 use crate::material::OWN_PICTURE;
@@ -28,6 +29,7 @@ use glam::Vec3;
 use serde::{Deserialize, Serialize};
 use vybe_formats::material::Material;
 use vybe_formats::sky::{Sky, SunLight};
+use vybe_formats::texture::Texture;
 use zip::write::SimpleFileOptions;
 
 use crate::material::ObjectMaterial;
@@ -41,7 +43,7 @@ const FORMAT: &str = "vybe3d project";
 /// 3 added infinite planes (`"kind": "plane"` sources), which older readers can't show.
 /// 4 added object skew (shear from scene files), `ground: false` and lights, which older
 /// readers would drop.
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 
 const MANIFEST: &str = "manifest.json";
 const SCENE: &str = "scene.json";
@@ -226,6 +228,14 @@ struct MaterialDoc {
     /// Version 5: the user's own picture. Pictures from Bryce files are never stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     picture: Option<PictureDoc>,
+    /// Version 6: the library scene file the textures and pictures are read from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scene: Option<String>,
+    /// Version 6: textures and pictures of a scene from outside the library, stored here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    textures: Vec<(u32, Texture)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pictures: Vec<(u32, PictureDoc)>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -244,6 +254,9 @@ impl From<&ObjectMaterial> for MaterialDoc {
             material: m.material.clone(),
             preview_color: m.preview_color,
             picture: None,
+            scene: None,
+            textures: Vec::new(),
+            pictures: Vec::new(),
         }
     }
 }
@@ -254,7 +267,8 @@ impl From<MaterialDoc> for ObjectMaterial {
             preset: d.preset,
             material: d.material,
             preview_color: d.preview_color,
-            textures: Vec::new(),
+            origin: d.scene,
+            textures: d.textures,
             pictures: Vec::new(),
         }
         .sanitized()
@@ -317,6 +331,31 @@ pub trait Assets {
     fn primitive(&mut self, p: Primitive) -> Arc<Mesh>;
     /// `path` is relative to the Bryce data directory.
     fn library(&mut self, path: &str) -> Result<Arc<Mesh>>;
+    /// The textures of a scene file, `path` likewise relative to the data directory.
+    fn scene_textures(&mut self, path: &str) -> Result<SceneTextures>;
+}
+
+/// Reads the textures and pictures of materials that refer to a library scene and don't have
+/// them yet. Returns the scene files that couldn't be read; their references are kept.
+pub fn attach_scene_textures(scene: &mut Scene, assets: &mut dyn Assets) -> Vec<String> {
+    let mut read: HashMap<String, Option<SceneTextures>> = HashMap::new();
+    let mut missing = Vec::new();
+    for o in &mut scene.objects {
+        let Some(path) = o.material.origin.clone() else {
+            continue;
+        };
+        let found = read.entry(path.clone()).or_insert_with(|| {
+            let found = assets.scene_textures(&path).ok();
+            if found.is_none() {
+                missing.push(path.clone());
+            }
+            found
+        });
+        if let Some(t) = found {
+            t.attach(&mut o.material);
+        }
+    }
+    missing
 }
 
 // ------------------------------------------------------------------ save
@@ -360,7 +399,7 @@ fn write_zip<W: Write + Seek>(w: W, project: &Project<'_>) -> Result<W> {
     let mut images: Vec<(*const Preview, String)> = Vec::new();
     for o in &project.scene.objects {
         let mut material = MaterialDoc::from(&o.material);
-        if let Some(p) = o.material.own_picture() {
+        let mut picture_doc = |zip: &mut zip::ZipWriter<W>, p: &Picture| -> Result<PictureDoc> {
             let key = Arc::as_ptr(&p.image);
             let entry = match images.iter().find(|(k, _)| *k == key) {
                 Some((_, n)) => n.clone(),
@@ -372,12 +411,29 @@ fn write_zip<W: Write + Seek>(w: W, project: &Project<'_>) -> Result<W> {
                     n
                 }
             };
-            material.picture = Some(PictureDoc {
+            Ok(PictureDoc {
                 name: p.texture.name.clone(),
                 mapping: p.texture.mapping,
                 scale: p.texture.scale,
                 image: entry,
-            });
+            })
+        };
+        if let Some(p) = o.material.own_picture() {
+            material.picture = Some(picture_doc(&mut zip, p)?);
+        }
+        // What came with the material: referred to when it's from the library. A preset's
+        // pictures are read from its library again, so only a scene from elsewhere is left.
+        match &o.material.origin {
+            Some(path) => material.scene = Some(path.clone()),
+            None if o.material.preset.is_none() => {
+                material.textures = o.material.textures.clone();
+                for (id, p) in &o.material.pictures {
+                    if *id != OWN_PICTURE {
+                        material.pictures.push((*id, picture_doc(&mut zip, p)?));
+                    }
+                }
+            }
+            None => {}
         }
         let source = match &o.source {
             Source::Primitive(p) => SourceDoc::Primitive {
@@ -462,35 +518,19 @@ fn read_zip<R: Read + Seek>(r: R, assets: &mut dyn Assets) -> Result<Loaded> {
     let mut objects = Vec::with_capacity(doc.objects.len());
     let mut images: HashMap<String, Arc<Preview>> = HashMap::new();
     for mut d in doc.objects {
-        let picture = match d.material.as_mut().and_then(|m| m.picture.take()) {
-            Some(p) => {
-                ensure!(
-                    p.scale.iter().all(|v| v.is_finite()),
-                    "object \"{}\" has an invalid picture",
-                    d.name
-                );
-                let image = match images.get(&p.image) {
-                    Some(i) => i.clone(),
-                    None => {
-                        let bytes = read_entry(&mut zip, &p.image, MAX_PICTURE)?;
-                        let i = decode_picture(&bytes)
-                            .with_context(|| format!("damaged {}", p.image))?;
-                        images.insert(p.image.clone(), i.clone());
-                        i
-                    }
-                };
-                Some(Picture {
-                    texture: PictureTexture {
-                        name: p.name,
-                        mapping: p.mapping,
-                        scale: p.scale,
-                        image: 0,
-                    },
-                    image,
-                })
+        // The pictures stored for this object, the user's own among them.
+        let mut stored = Vec::new();
+        if let Some(m) = &mut d.material {
+            let own = m.picture.take().map(|p| (OWN_PICTURE, p));
+            for (id, p) in std::mem::take(&mut m.pictures).into_iter().chain(own) {
+                stored.push((id, read_picture(&mut zip, &mut images, p, &d.name)?));
             }
-            None => None,
-        };
+            ensure!(
+                m.textures.iter().all(|(_, t)| t.is_valid()),
+                "object \"{}\" has a damaged texture",
+                d.name
+            );
+        }
         let (source, mesh) = match d.source {
             SourceDoc::Primitive { name } => {
                 let p = Primitive::from_name(&name)
@@ -555,15 +595,18 @@ fn read_zip<R: Read + Seek>(r: R, assets: &mut dyn Assets) -> Result<Loaded> {
             // Neither: keep the material a new object of this geometry gets.
             (None, None) => {}
         }
-        if let Some(p) = picture {
-            // The channels that show it are already in the material.
-            o.material.pictures.push((OWN_PICTURE, p));
-        }
+        // The channels that show them are already in the material.
+        o.material.pictures.extend(stored);
         o.visible = d.visible;
         o.locked = d.locked;
         objects.push(o);
     }
     let mut scene = Scene::with_objects(objects);
+    for path in attach_scene_textures(&mut scene, assets) {
+        if !missing.contains(&path) {
+            missing.push(path);
+        }
+    }
     scene.sky = doc.sky.map(SceneSky::from);
     scene.default_ground = doc.ground;
     scene.lights = doc
@@ -602,6 +645,37 @@ fn read_entry<R: Read + Seek>(
 }
 
 // ------------------------------------------------------------------ meshes
+
+/// The picture `doc` describes, its image read once however many objects show it.
+fn read_picture<R: Read + Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    images: &mut HashMap<String, Arc<Preview>>,
+    doc: PictureDoc,
+    object: &str,
+) -> Result<Picture> {
+    ensure!(
+        doc.scale.iter().all(|v| v.is_finite()),
+        "object \"{object}\" has an invalid picture"
+    );
+    let image = match images.get(&doc.image) {
+        Some(i) => i.clone(),
+        None => {
+            let bytes = read_entry(zip, &doc.image, MAX_PICTURE)?;
+            let i = decode_picture(&bytes).with_context(|| format!("damaged {}", doc.image))?;
+            images.insert(doc.image.clone(), i.clone());
+            i
+        }
+    };
+    Ok(Picture {
+        texture: PictureTexture {
+            name: doc.name,
+            mapping: doc.mapping,
+            scale: doc.scale,
+            image: 0,
+        },
+        image,
+    })
+}
 
 fn encode_picture(image: &Preview) -> Result<Vec<u8>> {
     let mut out = Vec::new();
@@ -781,6 +855,125 @@ mod tests {
             ensure!(self.known.contains(&path), "not found");
             Ok(Primitive::Cone.mesh())
         }
+        fn scene_textures(&mut self, path: &str) -> Result<SceneTextures> {
+            ensure!(self.known.contains(&path), "not found");
+            let (textures, pictures) = scene_extras();
+            Ok(SceneTextures::new(textures, pictures))
+        }
+    }
+
+    type Extras = (Vec<(u32, Texture)>, Vec<(u32, Picture)>);
+
+    /// A procedural texture (id 5) and a picture (id 6), as a scene file carries them.
+    fn scene_extras() -> Extras {
+        let texture = Texture {
+            name: "rock".into(),
+            components: vec![Default::default()],
+            ..Texture::default()
+        };
+        let picture = Picture {
+            texture: PictureTexture {
+                name: "bricks".into(),
+                mapping: 2,
+                scale: [0.04; 3],
+                image: 1,
+            },
+            image: Arc::new(Preview {
+                width: 1,
+                height: 1,
+                rgb: vec![[3, 2, 1]],
+                mask: vec![255],
+            }),
+        };
+        (vec![(5, texture)], vec![(6, picture)])
+    }
+
+    /// The first sample object with a material as a scene gives it.
+    fn textured_scene(origin: Option<&str>) -> Scene {
+        use vybe_formats::material::TextureRef;
+        let mut sc = scene(&sample());
+        let (textures, pictures) = scene_extras();
+        let m = &mut sc.objects[0].material;
+        *m = ObjectMaterial::default();
+        m.material.diffuse_color.textures[0] = Some(TextureRef::Procedural(5));
+        m.material.ambient_color.textures[0] = Some(TextureRef::Picture(6));
+        m.origin = origin.map(Into::into);
+        m.textures = textures;
+        m.pictures = pictures;
+        sc
+    }
+
+    fn save_bytes(sc: &Scene) -> Vec<u8> {
+        let p = Project {
+            scene: sc,
+            camera: None,
+            thumbnail: None,
+        };
+        write_zip(Cursor::new(Vec::new()), &p).unwrap().into_inner()
+    }
+
+    fn entries(bytes: &[u8]) -> Vec<String> {
+        zip::ZipArchive::new(Cursor::new(bytes))
+            .unwrap()
+            .file_names()
+            .filter_map(|n| n.ok())
+            .map(|n| n.into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn a_library_scenes_textures_are_referred_to_not_copied() {
+        let sc = textured_scene(Some("cd/scene.br3"));
+        let bytes = save_bytes(&sc);
+        assert!(!entries(&bytes).iter().any(|n| n.starts_with("pictures/")));
+        let json = String::from_utf8(
+            read_entry(
+                &mut zip::ZipArchive::new(Cursor::new(&bytes)).unwrap(),
+                SCENE,
+                MAX_JSON,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(!json.contains("rock") && !json.contains("bricks"), "{json}");
+
+        let mut assets = TestAssets {
+            known: vec!["cd/scene.br3", "cd/OBJ Models/oldtree.obj"],
+        };
+        let l = read_zip(Cursor::new(&bytes), &mut assets).unwrap();
+        assert_eq!(l.scene.objects[0].material, sc.objects[0].material);
+        assert!(l.missing.is_empty(), "{:?}", l.missing);
+
+        // Without the scene file the link survives, and attaching later fills it in.
+        let mut none = TestAssets { known: Vec::new() };
+        let l = read_zip(Cursor::new(&bytes), &mut none).unwrap();
+        assert!(l.missing.contains(&"cd/scene.br3".to_string()));
+        let mut later = l.scene;
+        assert_eq!(
+            later.objects[0].material.origin.as_deref(),
+            Some("cd/scene.br3")
+        );
+        assert!(later.objects[0].material.textures.is_empty());
+        assert!(attach_scene_textures(&mut later, &mut assets).is_empty());
+        assert_eq!(later.objects[0].material, sc.objects[0].material);
+    }
+
+    #[test]
+    fn other_scenes_textures_are_stored_in_the_project() {
+        let sc = textured_scene(None);
+        let bytes = save_bytes(&sc);
+        assert!(entries(&bytes).contains(&"pictures/0.png".to_string()));
+        let mut assets = TestAssets { known: Vec::new() };
+        let l = read_zip(Cursor::new(&bytes), &mut assets).unwrap();
+        let (got, want) = (&l.scene.objects[0].material, &sc.objects[0].material);
+        assert_eq!(got.textures, want.textures);
+        assert_eq!(got.pictures[0].1.image, want.pictures[0].1.image);
+
+        // A texture that couldn't have been decoded from a file is refused.
+        let mut bad = textured_scene(None);
+        bad.objects[0].material.textures[0].1.components.clear();
+        let bytes = save_bytes(&bad);
+        assert!(read_zip(Cursor::new(&bytes), &mut assets).is_err());
     }
 
     fn sample() -> Vec<Object> {
@@ -1092,7 +1285,7 @@ mod tests {
         let m = &l.scene.objects[0].material;
         assert_eq!(m.own_picture(), Some(&picture));
         assert!(m.picture_sees_through());
-        assert!(l.scene.objects[1].material.pictures.is_empty());
+        assert_eq!(l.scene.objects[1].material.pictures.len(), 1);
 
         assert!(decode_picture(b"junk").is_err());
         let png = encode_picture(&image).unwrap();
@@ -1157,7 +1350,7 @@ mod tests {
         assert_eq!(ball["material"]["preset"]["id"], 3);
         let m: Manifest =
             serde_json::from_slice(&read_entry(&mut zip, MANIFEST, MAX_JSON).unwrap()).unwrap();
-        assert_eq!(m.version, 5);
+        assert_eq!(m.version, 6);
     }
 
     #[test]

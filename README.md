@@ -59,9 +59,8 @@ What works today:
   terrains, water slabs, radial lights and spotlights, materials and their procedural
   textures, picture textures (how they wrap a shape is close but not exact), the
   sky and the camera Bryce renders from. Imported meshes aren't read yet (the status line says
-  what was left out). Saving the scene
-  as a project doesn't keep its textures yet. Terrains from a scene in your library are saved
-  as links to it, like library models
+  what was left out). A project saved from a scene in your library links to
+  its terrains, textures and pictures there; from a scene anywhere else it keeps copies
 
 Still to come, roughly in this order:
 
@@ -164,10 +163,13 @@ A few things to know:
 
 ### Sharing your projects
 
-`.vybe` files **link** to the Bryce models and terrains they use instead of copying them in.
+`.vybe` files **link** to the Bryce models, terrains and scene textures they use instead of
+copying them in.
 A project saved from one of the CD's scenes still holds that scene's layout and settings.
 Anyone who opens your project sees those assets only if they've imported their own CD;
-otherwise boxes stand in for them. Your own models and pictures are stored inside the project.
+otherwise boxes stand in for them. Your own models and pictures are stored inside the project. So are the terrains, textures and
+pictures of a `.br3` scene opened from outside your library (from the CD itself, say), so
+open the CD's scenes from your library if you mean to share the project.
 
 A project does include its sky's and its objects' material settings (a few dozen numbers each,
 as Bryce's own scene files did) and a small preview image. Bryce's material preview pictures

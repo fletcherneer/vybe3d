@@ -22,6 +22,7 @@ pub const OUT_COLOR: u32 = 2;
 pub const OUT_BUMP: u32 = 4;
 
 /// A packed noise word: kernel, dimensions, octave mode and detail.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Noise {
     /// Kernel index (0 = none … 26 = Time Random), see the doc's kernel table.
@@ -35,6 +36,12 @@ pub struct Noise {
 }
 
 impl Noise {
+    /// Whether every field is one [`Noise::from_word`] could give: for values read from
+    /// somewhere other than a texture's own words.
+    pub fn is_valid(&self) -> bool {
+        self.kernel < 64 && self.dims < 4 && self.detail < 10
+    }
+
     pub fn from_word(w: u32) -> Self {
         let hi = w >> 8;
         Self {
@@ -47,6 +54,7 @@ impl Noise {
 }
 
 /// A value filter: `kind` picks the formula, `n`, `a` and `b` are its parameters.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Filter {
     pub kind: u32,
@@ -56,6 +64,7 @@ pub struct Filter {
 }
 
 /// Maps a value to a colour: `mode` picks the gradient, `colors` are `0x00RRGGBB`.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ColorMap {
     pub mode: u32,
@@ -64,6 +73,7 @@ pub struct ColorMap {
 }
 
 /// One of a texture's (up to three) components.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Component {
     /// `OUT_*` bits.
@@ -85,6 +95,7 @@ pub struct Component {
 }
 
 /// How one component merges into the result so far.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Combination {
     /// The combination mode (0 = Parallel … 18 = Difference).
@@ -95,6 +106,7 @@ pub struct Combination {
 }
 
 /// A decoded procedural texture.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Texture {
     pub name: String,
@@ -114,6 +126,17 @@ pub struct Texture {
     pub finish: u32,
     /// Colour space conversion (word 0x107): 1 and 2 are HLS conversions.
     pub color_space: u32,
+}
+
+impl Texture {
+    /// Whether it has the shape a decoded texture has, so it's safe to evaluate.
+    pub fn is_valid(&self) -> bool {
+        (1..=COMPONENTS.len()).contains(&self.components.len())
+            && self
+                .components
+                .iter()
+                .all(|c| c.noise.is_valid() && c.phase.is_valid())
+    }
 }
 
 /// Bryce's noise-space matrix (@0x5b06e0): rows scaled by `scales`, rotated by angles a, b

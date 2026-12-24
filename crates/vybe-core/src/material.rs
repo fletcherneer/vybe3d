@@ -47,9 +47,11 @@ pub struct ObjectMaterial {
     /// texture-driven diffuse colour the viewport can't draw (picture textures, or a preset
     /// whose texture isn't in the library).
     pub preview_color: Option<[f32; 3]>,
+    /// The scene file in the library that [`ObjectMaterial::textures`] and the pictures came
+    /// from, relative to the data directory: projects refer to it instead of copying them.
+    pub origin: Option<String>,
     /// Procedural textures that came with the material, by resource id: a scene file carries
-    /// its materials' textures itself. Looked up before the preset's library. Not saved in
-    /// projects yet.
+    /// its materials' textures itself. Looked up before the preset's library.
     pub textures: Vec<(u32, Texture)>,
     /// Picture textures that came with the material, likewise. Only the ray tracer draws them.
     pub pictures: Vec<(u32, Picture)>,
@@ -62,6 +64,7 @@ impl Default for ObjectMaterial {
             preset: None,
             material: Material::default(),
             preview_color: None,
+            origin: None,
             textures: Vec::new(),
             pictures: Vec::new(),
         }
@@ -78,6 +81,7 @@ impl ObjectMaterial {
             }),
             material: p.material.clone(),
             preview_color: p.preview.as_ref().map(preview_color),
+            origin: None,
             textures: Vec::new(),
             pictures: p.pictures.clone(),
         }
