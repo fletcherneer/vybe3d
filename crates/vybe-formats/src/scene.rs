@@ -133,6 +133,8 @@ pub struct Object {
     /// A light's settings.
     pub light: Option<LightBlock>,
     /// A group's members, or the objects linked to this one: both are placed relative to it.
+    /// A path's control points, in its own space.
+    pub path: Option<Vec<[f64; 3]>>,
     pub children: Vec<Object>,
 }
 
@@ -219,6 +221,10 @@ pub struct Camera {
 impl Camera {
     /// Bryce marks the camera it renders through with this flag.
     pub const CURRENT: u32 = 0x2000_0000;
+    /// Set on the camera object itself (`perspective`), wherever the file keeps it.
+    pub const CAMERA_OBJECT: u32 = 0x1_0000;
+    /// The camera moves along an animation path, so its stored placement isn't where it is.
+    pub const ON_PATH: u32 = 0x800;
     /// Set on the camera object, the orthographic views and saved views, clear on the
     /// Director's view.
     pub const NOT_DIRECTOR: u32 = 0x40;
@@ -254,6 +260,8 @@ pub struct Scene {
     /// The picture's width and height as the document sets them; only their ratio matters to
     /// the camera. `None` when the file doesn't say.
     pub size: Option<[u32; 2]>,
+    /// The time the document was saved at and the animation's length, in seconds.
+    pub times: Option<[f32; 2]>,
     /// Every material in the file, by resource id.
     pub materials: Vec<(u32, Material)>,
     /// Every procedural texture in the file, by resource id.
@@ -334,6 +342,12 @@ const RLE: u32 = 0x726c_655f;
 
 /// The light block that follows the shape block: version, colour (f32 × 3), intensity (f64),
 /// …, 0xc0 bytes in all; a cone light's own block (version, falloff f64) follows it.
+/// A path's block: version, a word, the point count, the curve's bounds, then the points.
+const PATH_BLOCK: usize = 0x280;
+const PATH_COUNT: usize = 0x288;
+const PATH_POINTS: usize = 0x2bc;
+const PATH_POINT_LEN: usize = 0x64;
+
 const LIGHT_BLOCK: usize = 0x280;
 const LIGHT_LEN: usize = 0x340;
 const CONE_LIGHT_LEN: usize = 0x34c;
@@ -383,6 +397,11 @@ pub fn decode_object(class: &str, id: u32, data: &[u8]) -> Result<Object> {
         Kind::Light(class) => Some(decode_light(class == "C3dConeLight", data)?),
         _ => None,
     };
+    let path = if kind == Kind::Path {
+        Some(decode_path(data)?)
+    } else {
+        None
+    };
     Ok(Object {
         id,
         name: p.object_name(),
@@ -398,8 +417,25 @@ pub fn decode_object(class: &str, id: u32, data: &[u8]) -> Result<Object> {
         terrain,
         mesh,
         light,
+        path,
         children: Vec::new(),
     })
+}
+
+/// A path's control points, in its own space.
+fn decode_path(data: &[u8]) -> Result<Vec<[f64; 3]>> {
+    let p = Payload::new("C3dPath", data, PATH_POINTS)?;
+    p.expect_version(PATH_BLOCK, &[1])?;
+    let count = p.u32(PATH_COUNT) as usize;
+    let need = count
+        .checked_mul(PATH_POINT_LEN)
+        .and_then(|n| n.checked_add(PATH_POINTS))
+        .filter(|&n| n <= data.len())
+        .ok_or_else(|| Error::Scene("path: points run past the end".into()))?;
+    let p = Payload::new("C3dPath", data, need)?;
+    Ok((0..count)
+        .map(|i| p.vec3d(PATH_POINTS + i * PATH_POINT_LEN))
+        .collect())
 }
 
 /// Decodes a `C3dTriMeshType2`'s triangles: points, smoothing normals, picture coordinates
@@ -607,6 +643,81 @@ pub fn read(file: &CcmfFile) -> Result<Scene> {
 }
 
 /// Reads the document made of `resources`: a whole scene file, or one model of a library.
+/// Where a path's end is at `[time, length]`: only its two ends are known, since the curve
+/// between its points isn't decoded.
+fn path_point(points: &[[f64; 3]], [time, length]: [f32; 2]) -> Option<[f64; 3]> {
+    if time <= 0.0 {
+        points.first().copied()
+    } else if time >= length {
+        points.last().copied()
+    } else {
+        None
+    }
+}
+
+/// A camera linked to an object is that object's child, placed relative to it. Gives each such
+/// camera its place in the world. One following a path sits on the path at the saved time (its
+/// object in the tree moves there too, so that what's linked to it comes along); where that
+/// can't be worked out, its stored placement is wrong, so it's dropped from the cameras.
+fn place_linked_cameras(
+    cameras: &mut Vec<Camera>,
+    objects: &mut [Object],
+    times: Option<[f32; 2]>,
+) {
+    fn walk(
+        cameras: &mut [Camera],
+        placed: &mut Vec<u32>,
+        objects: &mut [Object],
+        parent: &Matrix,
+        times: Option<[f32; 2]>,
+    ) {
+        for o in objects {
+            let world = compose(&o.local(), parent);
+            for c in &mut o.children {
+                let Some(camera) = cameras.iter_mut().find(|k| k.body.id == c.id) else {
+                    continue;
+                };
+                if camera.body.flags & Camera::ON_PATH != 0 {
+                    let point = o
+                        .path
+                        .as_deref()
+                        .zip(times)
+                        .and_then(|(p, t)| path_point(p, t));
+                    let Some(point) = point else {
+                        continue;
+                    };
+                    let mut local = c.local();
+                    local[3] = point;
+                    (c.origin, c.placement) = (IDENTITY, local);
+                    placed.push(c.id);
+                }
+                camera.body.origin = IDENTITY;
+                camera.body.placement = compose(&c.local(), &world);
+            }
+            walk(cameras, placed, &mut o.children, &world, times);
+        }
+    }
+    let mut placed = Vec::new();
+    walk(cameras, &mut placed, objects, &IDENTITY, times);
+    cameras.retain(|c| c.body.flags & Camera::ON_PATH == 0 || placed.contains(&c.body.id));
+}
+
+/// The saved time and the animation's length, from the document settings.
+fn decode_document_times(d: &[u8]) -> Option<[f32; 2]> {
+    let float = |o: usize| {
+        let b = d.get(o..o + 4)?.try_into().ok()?;
+        Some(f32::from_be_bytes(b))
+    };
+    let times = [float(DOCUMENT_TIME)?, float(DOCUMENT_LENGTH)?];
+    times
+        .iter()
+        .all(|t| t.is_finite() && *t >= 0.0)
+        .then_some(times)
+}
+
+const DOCUMENT_LENGTH: usize = 0x3c;
+const DOCUMENT_TIME: usize = 0x44;
+
 fn read_resources(file: &CcmfFile, resources: &[Resource]) -> Result<Scene> {
     // Object payloads by id; ids are unique across the document's objects.
     let mut by_id: HashMap<u32, &Resource> = HashMap::new();
@@ -639,6 +750,17 @@ fn read_resources(file: &CcmfFile, resources: &[Resource]) -> Result<Scene> {
         }
     }
 
+    // While another view is showing, that view takes the camera object's place in the list
+    // and the camera object is kept outside it.
+    for r in resources.iter().filter(|r| r.type_name == "C3dBaseCamera") {
+        if cameras.iter().all(|c| c.body.id != r.id) {
+            let camera = decode_camera(r.id, &file.resource_data(r)?)?;
+            if camera.body.flags & Camera::CAMERA_OBJECT != 0 {
+                cameras.push(camera);
+            }
+        }
+    }
+
     let first = |ty: &str| resources.iter().find(|r| r.type_name == ty);
     let sky = first("C3dBaseSky")
         .map(|r| Sky::decode(&file.resource_data(r)?))
@@ -655,10 +777,12 @@ fn read_resources(file: &CcmfFile, resources: &[Resource]) -> Result<Scene> {
             _ => {}
         }
     }
-    let size = first("brycedocset")
+    let settings = first("brycedocset")
         .map(|r| file.entry(r.aux_entry))
-        .transpose()?
-        .and_then(|d| decode_document_size(&d));
+        .transpose()?;
+    let size = settings.as_deref().and_then(decode_document_size);
+    let times = settings.as_deref().and_then(decode_document_times);
+    place_linked_cameras(&mut cameras, &mut objects, times);
     let mut pictures = Vec::new();
     for r in resources.iter().filter(|r| r.type_name == "CPictTexture") {
         if let Some(p) = picture::load(file, resources, r)? {
@@ -668,6 +792,7 @@ fn read_resources(file: &CcmfFile, resources: &[Resource]) -> Result<Scene> {
     Ok(Scene {
         pictures,
         size,
+        times,
         objects,
         cameras,
         sky,
@@ -899,6 +1024,64 @@ mod tests {
     }
 
     #[test]
+    fn a_linked_camera_is_placed_from_its_parent() {
+        let decoded = |id: u32, flags: u32| {
+            let mut data = object(false, "c", IDENTITY, translate([1.0, 0.0, 0.0]), flags);
+            data.resize(CAMERA_LEN, 0);
+            data[CAMERA_BLOCK..CAMERA_BLOCK + 4].copy_from_slice(&1u32.to_le_bytes());
+            decode_camera(id, &data).unwrap()
+        };
+        let mut parent = decoded(1, 0).body;
+        parent.placement = translate([0.0, 2.0, 0.0]);
+        parent.children = vec![decoded(2, 0).body];
+        let mut cameras = vec![decoded(2, 0), decoded(3, 0)];
+        place_linked_cameras(&mut cameras, &mut [parent.clone()], None);
+        assert_eq!(cameras[0].eye(), [1.0, 2.0, 0.0]);
+        // One that isn't in the tree stays where it was.
+        assert_eq!(cameras[1].eye(), [1.0, 0.0, 0.0]);
+
+        // On a path: at the path's end when the document is, and dropped when the place
+        // can't be known.
+        parent.path = Some(vec![[0.0, 0.0, 0.0], [5.0, 5.0, 5.0]]);
+        parent.children = vec![decoded(2, Camera::ON_PATH).body];
+        for (times, eye) in [
+            (Some([0.0, 10.0]), Some([0.0, 2.0, 0.0])),
+            (Some([10.0, 10.0]), Some([5.0, 7.0, 5.0])),
+            (Some([4.0, 10.0]), None),
+            (None, None),
+        ] {
+            let mut cameras = vec![decoded(2, Camera::ON_PATH)];
+            let mut tree = [parent.clone()];
+            place_linked_cameras(&mut cameras, &mut tree, times);
+            assert_eq!(cameras.first().map(Camera::eye), eye, "{times:?}");
+            if let Some(eye) = eye {
+                // The object in the tree moved with it.
+                let moved = compose(&tree[0].children[0].local(), &tree[0].local());
+                assert_eq!(moved[3], eye);
+            }
+        }
+    }
+
+    #[test]
+    fn paths_and_document_times_reject_bad_data() {
+        assert!(decode_path(&[]).is_err());
+        let mut data = vec![0u8; PATH_POINTS];
+        data[0] = 1;
+        data[PATH_BLOCK..PATH_BLOCK + 4].copy_from_slice(&1u32.to_le_bytes());
+        data[PATH_COUNT..PATH_COUNT + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_path(&data).is_err());
+        data[PATH_COUNT..PATH_COUNT + 4].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(decode_path(&data).unwrap(), Vec::<[f64; 3]>::new());
+
+        assert_eq!(decode_document_times(&[0; 0x40]), None);
+        let mut d = vec![0u8; 0x48];
+        d[DOCUMENT_LENGTH..DOCUMENT_LENGTH + 4].copy_from_slice(&10f32.to_be_bytes());
+        assert_eq!(decode_document_times(&d), Some([0.0, 10.0]));
+        d[DOCUMENT_TIME..DOCUMENT_TIME + 4].copy_from_slice(&f32::NAN.to_be_bytes());
+        assert_eq!(decode_document_times(&d), None);
+    }
+
+    #[test]
     fn document_sizes_in_either_byte_order() {
         let pair = |a: [u8; 4], b: [u8; 4]| [a, b].concat();
         let be = pair(400u32.to_be_bytes(), 183u32.to_be_bytes());
@@ -1016,6 +1199,7 @@ mod tests {
         };
         let mut s = Scene {
             size: None,
+            times: None,
             objects: Vec::new(),
             cameras: vec![
                 cam("perspective", 0x801_0040),

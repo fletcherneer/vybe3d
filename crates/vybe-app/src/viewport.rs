@@ -86,6 +86,17 @@ const NEAR_PLANE: f32 = 0.1;
 /// Shadows of a low sun are cast at least this steeply (sun elevation as a direction's y), so
 /// the shadow map doesn't have to stretch to the horizon.
 const MIN_SHADOW_ELEVATION: f32 = 0.25;
+/// The viewport's sun when the scene's is switched off: lamps are only drawn by the ray tracer,
+/// so without this there'd be nothing to see the scene by.
+const FILL_SUN: f32 = 0.6;
+
+fn viewport_sun(intensity: f64) -> f32 {
+    if intensity > 0.0 {
+        intensity as f32
+    } else {
+        FILL_SUN
+    }
+}
 
 /// What to draw besides the scene itself.
 #[derive(Clone, Copy)]
@@ -260,7 +271,7 @@ impl App {
             // haze and fog.
             let sky = vybe_render::sky::Background::new(cur);
             let c4 = |c: Vec3, w: f32| [c.x, c.y, c.z, w];
-            g.sun_dir[3] = sun.intensity as f32;
+            g.sun_dir[3] = viewport_sun(sun.intensity);
             g.sun_color = c4(sky.sun_disc, sky.glow.map_or(0.0, |glow| glow.sun_radius));
             g.halo_color = match sky.glow {
                 Some(glow) => c4(glow.color, glow.exponent),
@@ -537,6 +548,12 @@ fn mouse_pan(camera: &mut Camera, delta: egui::Vec2, lift: bool) {
 mod tests {
     use super::*;
     use egui::PointerButton::*;
+
+    #[test]
+    fn a_switched_off_sun_still_lights_the_viewport() {
+        assert_eq!(viewport_sun(0.0), FILL_SUN);
+        assert_eq!(viewport_sun(1.5), 1.5);
+    }
 
     #[test]
     fn a_pan_drag_slides_over_the_ground_and_shift_lifts() {

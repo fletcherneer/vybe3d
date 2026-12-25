@@ -16,7 +16,8 @@ pub mod mapping_scale {
     pub const OBJECT: f64 = 0.33;
     /// World Space and World Top: per unit of a default-sized object's half width, so the
     /// pattern keeps its size in the world whatever the object's size.
-    pub const WORLD: f64 = 1.0;
+    /// Checked against `statue`'s checkered floor: its squares are within 3% of this.
+    pub const WORLD: f64 = 0.5;
     /// Parametric, drawn in object space (a volume has no surface coordinates).
     pub const PARAMETRIC: f64 = 0.2;
 }

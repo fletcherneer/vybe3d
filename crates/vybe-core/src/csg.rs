@@ -4,6 +4,7 @@
 //! tree that splits space into inside and outside, and each solid's faces are clipped against the
 //! other's tree. Walks use explicit stacks, since a convex solid's tree is as deep as it has faces.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use glam::{DMat3, DMat4, DVec3, Mat4, Vec3};
@@ -22,29 +23,111 @@ pub enum Op {
     Intersect,
 }
 
-/// Applies `cuts` in turn to `base`. Each cutter comes with the matrix taking it into the base's
-/// space. Cutters that aren't solids (flat shapes) are ignored. `None` if nothing is left.
+/// Applies `cuts` to `base`: every subtraction, then, if there are intersecting cutters, keeps
+/// what's inside any one of them (where they overlap, faces are kept twice). Each cutter
+/// comes with the matrix taking it into the base's space. Cutters that aren't solids (flat
+/// shapes) are ignored. `None` if nothing is left.
 pub fn cut(base: &Mesh, cuts: &[(Op, Arc<Mesh>, Mat4)]) -> Option<Arc<Mesh>> {
-    let mut solid = polygons(base, Mat4::IDENTITY);
-    for (op, mesh, to_base) in cuts {
-        if solid.is_empty() {
-            break;
-        }
-        let flat = (mesh.max - mesh.min).min_element() <= 0.0;
-        if flat || !to_base.is_finite() || to_base.determinant() == 0.0 {
-            continue;
-        }
-        let cutter = polygons(mesh, *to_base);
-        solid = if !overlap(&bounds(&solid), &bounds(&cutter)) {
-            match op {
-                Op::Subtract => solid,
-                Op::Intersect => Vec::new(),
-            }
-        } else {
-            combine(*op, solid, cutter)
-        };
+    triangles(&apply(base, cuts, true))
+}
+
+/// What's left of a base, and what each cutter named in `apart` gave the result.
+pub struct Cut {
+    pub base: Option<Arc<Mesh>>,
+    /// By the cutter's place in the list, in the cutter's own space.
+    pub faces: Vec<(usize, Arc<Mesh>)>,
+}
+
+/// [`cut`], but the faces cutter `i` adds come separately where `apart[i]`, so they can be
+/// given their own material.
+pub fn cut_apart(base: &Mesh, cuts: &[(Op, Arc<Mesh>, Mat4)], apart: &[bool]) -> Cut {
+    let (own, others): (Vec<_>, Vec<_>) = apply(base, cuts, true)
+        .into_iter()
+        .partition(|p| p.source == BASE || !apart.get(p.source - 1).copied().unwrap_or(false));
+    let faces = cuts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (_, _, to_base))| {
+            let mut mine: Vec<_> = others
+                .iter()
+                .filter(|p| p.source == i + 1)
+                .cloned()
+                .collect();
+            transform(&mut mine, to_base.as_dmat4().inverse());
+            Some((i, triangles(&mine)?))
+        })
+        .collect();
+    Cut {
+        base: triangles(&own),
+        faces,
     }
-    triangles(&solid)
+}
+
+/// [`cut`] for a `base` that's an open skin ([`is_closed`] says no): its faces are clipped and
+/// none of the cutters' are added, since what's "inside" an open skin has no answer.
+pub fn trim(base: &Mesh, cuts: &[(Op, Arc<Mesh>, Mat4)]) -> Option<Arc<Mesh>> {
+    triangles(&apply(base, cuts, false))
+}
+
+/// Moves `polygons` by `m`, keeping them wound the way they face.
+fn transform(polygons: &mut [Polygon], m: DMat4) {
+    let normals = DMat3::from_mat4(m).inverse().transpose();
+    for p in polygons {
+        for v in &mut p.vertices {
+            v.position = m.transform_point3(v.position);
+            v.normal = (normals * v.normal).normalize_or_zero();
+        }
+        if m.determinant() < 0.0 {
+            p.vertices.reverse();
+        }
+    }
+}
+
+/// Whether every edge of `mesh` is walked as often one way as the other, so it encloses a
+/// volume. Vertices in the same place count as one.
+pub fn is_closed(mesh: &Mesh) -> bool {
+    let key = |i: u32| {
+        mesh.positions[i as usize]
+            .to_array()
+            .map(|v| (f64::from(v) / EPSILON).round() as i64)
+    };
+    let mut edges: HashMap<_, i32> = HashMap::new();
+    for t in mesh.indices.as_chunks::<3>().0 {
+        let p = t.map(key);
+        for (a, b) in [(p[0], p[1]), (p[1], p[2]), (p[2], p[0])] {
+            if a != b {
+                *edges.entry((a.min(b), a.max(b))).or_default() += if a < b { 1 } else { -1 };
+            }
+        }
+    }
+    edges.values().all(|&balance| balance == 0)
+}
+
+fn apply(base: &Mesh, cuts: &[(Op, Arc<Mesh>, Mat4)], caps: bool) -> Vec<Polygon> {
+    let mut solid = polygons(base, Mat4::IDENTITY, BASE);
+    let cutters = |wanted: Op| {
+        cuts.iter()
+            .enumerate()
+            .filter_map(move |(i, (op, mesh, to_base))| {
+                let flat = (mesh.max - mesh.min).min_element() <= 0.0;
+                let usable = !flat && to_base.is_finite() && to_base.determinant() != 0.0;
+                (*op == wanted && usable).then(|| polygons(mesh, *to_base, i + 1))
+            })
+    };
+    for cutter in cutters(Op::Subtract) {
+        if !solid.is_empty() && overlap(&bounds(&solid), &bounds(&cutter)) {
+            solid = combine(Op::Subtract, solid, cutter, caps);
+        }
+    }
+    let mut kept = Vec::new();
+    let mut intersected = false;
+    for cutter in cutters(Op::Intersect) {
+        intersected = true;
+        if !solid.is_empty() && overlap(&bounds(&solid), &bounds(&cutter)) {
+            kept.append(&mut combine(Op::Intersect, solid.clone(), cutter, caps));
+        }
+    }
+    if intersected { kept } else { solid }
 }
 
 #[derive(Clone, Copy)]
@@ -72,7 +155,11 @@ impl Plane {
 struct Polygon {
     vertices: Vec<Vertex>,
     plane: Plane,
+    /// Where it came from: [`BASE`], or one more than its cutter's place in the list.
+    source: usize,
 }
+
+const BASE: usize = 0;
 
 impl Polygon {
     fn flip(&mut self) {
@@ -82,7 +169,7 @@ impl Polygon {
     }
 }
 
-fn polygons(mesh: &Mesh, matrix: Mat4) -> Vec<Polygon> {
+fn polygons(mesh: &Mesh, matrix: Mat4, source: usize) -> Vec<Polygon> {
     let m: DMat4 = matrix.as_dmat4();
     let normals = DMat3::from_mat4(m).inverse().transpose();
     let mirrored = m.determinant() < 0.0;
@@ -107,6 +194,7 @@ fn polygons(mesh: &Mesh, matrix: Mat4) -> Vec<Polygon> {
             let [a, b, c] = [0, 1, 2].map(|i| vertices[i].position);
             let normal = (b - a).cross(c - a).try_normalize()?;
             Some(Polygon {
+                source,
                 vertices,
                 plane: Plane {
                     normal,
@@ -164,7 +252,7 @@ fn split_by_reach(polygons: Vec<Polygon>, area: &Bounds) -> (Vec<Polygon>, Vec<P
 /// same way as outside. Flipping the faces or turning the tree inside out changes which of the
 /// two kinds of touching face survives, which is what picks one copy where `a` and `b` share
 /// a plane.
-fn combine(op: Op, a: Vec<Polygon>, b: Vec<Polygon>) -> Vec<Polygon> {
+fn combine(op: Op, a: Vec<Polygon>, b: Vec<Polygon>, caps: bool) -> Vec<Polygon> {
     let (a_bounds, b_bounds) = (bounds(&a), bounds(&b));
     let mut outside_a = Tree::new(a.clone());
     outside_a.invert();
@@ -177,6 +265,9 @@ fn combine(op: Op, a: Vec<Polygon>, b: Vec<Polygon>) -> Vec<Polygon> {
     let mut kept = flipped(tree_b.clip(flipped(near)));
     if op == Op::Subtract {
         kept.extend(far);
+    }
+    if !caps {
+        return kept;
     }
     // Of `b`: what's strictly inside `a`, so shared faces come from `a` alone.
     let (b, _) = split_by_reach(b, &a_bounds);
@@ -270,6 +361,7 @@ fn split(plane: Plane, polygon: Polygon, out: &mut Sides) {
                     to.push(Polygon {
                         vertices,
                         plane: polygon.plane,
+                        source: polygon.source,
                     });
                 }
             }
@@ -485,6 +577,68 @@ mod tests {
         let ring = cut(&ball, &[(Op::Subtract, Primitive::Cylinder.mesh(), drill)]).unwrap();
         let ratio = volume(&ring) / volume(&ball);
         assert!((0.5..0.8).contains(&ratio), "{ratio}");
+    }
+
+    #[test]
+    fn an_open_skin_is_trimmed_without_gaining_faces() {
+        assert!(is_closed(&cube()));
+        // One big triangle through the middle of the cube, reaching well outside it.
+        let skin = Mesh::new(
+            vec![
+                Vec3::new(-4.0, 0.0, -4.0),
+                Vec3::new(4.0, 0.0, -4.0),
+                Vec3::new(0.0, 0.0, 4.0),
+            ],
+            None,
+            None,
+            vec![0, 1, 2],
+        );
+        assert!(!is_closed(&skin));
+        let inside = trim(&skin, &[(Op::Intersect, cube(), Mat4::IDENTITY)]).unwrap();
+        assert!(inside.positions.iter().all(|p| p.y.abs() < 1e-4));
+        assert!(inside.max.x <= cube().max.x + 1e-4 && inside.min.z >= cube().min.z - 1e-4);
+    }
+
+    #[test]
+    fn several_intersectors_each_keep_their_part() {
+        let at = |x: f32| Mat4::from_translation(Vec3::new(x, 0.0, 0.0));
+        let size = cube().max.x - cube().min.x;
+        // A bar with a small cube at each end: both ends stay.
+        let bar = cube();
+        let small = Mat4::from_scale(Vec3::splat(0.25));
+        let both = cut(
+            &bar,
+            &[
+                (Op::Intersect, cube(), at(-0.5 * size) * small),
+                (Op::Intersect, cube(), at(0.5 * size) * small),
+            ],
+        )
+        .unwrap();
+        assert!(both.min.x < -0.3 * size && both.max.x > 0.3 * size);
+    }
+
+    #[test]
+    fn a_cutters_faces_can_be_taken_apart() {
+        let size = cube().max.x - cube().min.x;
+        let to_base = Mat4::from_translation(Vec3::new(0.5 * size, 0.0, 0.0))
+            * Mat4::from_scale(Vec3::splat(0.5));
+        let cuts = [(Op::Subtract, cube(), to_base)];
+        let whole = cut(&cube(), &cuts).unwrap();
+        let split = cut_apart(&cube(), &cuts, &[true]);
+        let (base, faces) = (split.base.unwrap(), &split.faces);
+        assert_eq!(faces.len(), 1);
+        assert_eq!(
+            base.indices.len() + faces[0].1.indices.len(),
+            whole.indices.len()
+        );
+        // In the cutter's own space, so within its size.
+        let cutter = &faces[0].1;
+        assert!(cutter.min.cmpge(cube().min - 1e-4).all());
+        assert!(cutter.max.cmple(cube().max + 1e-4).all());
+        // Not asked for: all one.
+        let merged = cut_apart(&cube(), &cuts, &[false]);
+        assert!(merged.faces.is_empty());
+        assert_eq!(merged.base.unwrap().indices.len(), whole.indices.len());
     }
 
     #[test]

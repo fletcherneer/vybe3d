@@ -46,7 +46,7 @@ pub struct Opened {
     /// Objects left out, with why.
     pub skipped: Vec<(String, &'static str)>,
     /// The terrains: each one's object in `scene` and its id in the file.
-    linked: Vec<(ObjectId, u32)>,
+    linked: Vec<(ObjectId, (u32, Option<u32>))>,
 }
 
 impl Opened {
@@ -60,9 +60,10 @@ impl Opened {
         let Source::Library(rel) = file else {
             return;
         };
-        for &(object, id) in &self.linked {
+        for &(object, (id, cutter)) in &self.linked {
             if let Some(o) = self.scene.get_mut(object) {
-                o.source = Source::Library(format!("{rel}#{id}"));
+                let cutter = cutter.map(|c| format!("/{c}")).unwrap_or_default();
+                o.source = Source::Library(format!("{rel}#{id}{cutter}"));
             }
         }
         for o in &mut self.scene.objects {
@@ -95,21 +96,46 @@ pub fn holds_objects(path: &std::path::Path) -> bool {
 
 /// Splits a reference made by [`Opened::link`] into the scene file and the terrain's
 /// id. `None` for any other path.
-pub fn geometry_reference(rel: &str) -> Option<(&str, u32)> {
+pub fn geometry_reference(rel: &str) -> Option<(&str, u32, Option<u32>)> {
     let (file, id) = rel.rsplit_once('#')?;
-    Some((file, id.parse().ok()?)).filter(|(f, _)| holds_objects(std::path::Path::new(f)))
+    // `#12/34` is the surface cutter 34 gave object 12.
+    let (id, cutter) = match id.split_once('/') {
+        Some((id, cutter)) => (id, Some(cutter.parse().ok()?)),
+        None => (id, None),
+    };
+    holds_objects(std::path::Path::new(file)).then_some((file, id.parse().ok()?, cutter))
 }
 
-/// The geometry of the terrain, mesh or cut shape with `id` in the file at `path`.
-pub fn read_geometry(path: &std::path::Path, id: u32) -> crate::Result<Arc<Mesh>> {
+/// The geometry of the terrain, mesh or cut shape with `id` in the file at `path`, or of the
+/// surface `cutter` gave it.
+pub fn read_geometry(
+    path: &std::path::Path,
+    id: u32,
+    cutter: Option<u32>,
+) -> crate::Result<Arc<Mesh>> {
     let scene = decode_file(path)?;
     let found = parts(&scene.objects)
         .into_iter()
-        .find(|p| p.object.id == id);
-    match found.as_ref().and_then(Part::solid) {
+        .find(|p| p.object.id == id)
+        .and_then(|p| {
+            let (base, faces) = p.cut_apart(&|c| wears_its_own(&scene, p.object, c));
+            match cutter {
+                None => base,
+                Some(cutter) => faces
+                    .into_iter()
+                    .find(|(c, _)| c.id == cutter)
+                    .map(|(_, o)| o),
+            }
+        });
+    match found {
         Some(o) => Ok(o.mesh),
         None => crate::error::bail!("{} has no geometry {id}", path.display()),
     }
+}
+
+/// Whether the surface `cutter` leaves on `base` looks different from `base`'s own.
+fn wears_its_own(b: &bryce::Scene, base: &bryce::Object, cutter: &bryce::Object) -> bool {
+    material(b, cutter).is_some_and(|m| Some(m) != material(b, base))
 }
 
 /// Bryce's cube spans ±0.5 in its own space, where its other primitives (and vybe3d's cube)
@@ -120,6 +146,8 @@ const CUBE_SIZE: f32 = 0.5;
 const POSITIVE: u32 = 0x08;
 const NEGATIVE: u32 = 0x10;
 const INTERSECT: u32 = 0x20;
+/// The same word's bit for an object that isn't drawn (its children still are).
+const HIDDEN: u32 = 0x01;
 
 /// An object with its place in the world, and what its group's negative and intersecting
 /// members cut from it.
@@ -178,27 +206,63 @@ fn parts(objects: &[bryce::Object]) -> Vec<Part<'_>> {
     group(objects, &bryce::IDENTITY)
 }
 
-impl Part<'_> {
+impl<'a> Part<'a> {
     /// The object as vybe3d shows it: its shape, place and cuts (not its material). `None` if
     /// it isn't a solid or surface, or nothing is left of it. A cut shape keeps no
     /// [`crate::scene::Source`] of its own; it's linked by id.
     fn solid(&self) -> Option<Object> {
-        let mut obj = shape(self.object, &self.world)?;
+        self.cut_apart(&|_| false).0
+    }
+
+    /// [`Part::solid`], with the surfaces of the cutters `apart` picks as objects of their own
+    /// (each placed like its cutter), so they can wear the cutter's material.
+    fn cut_apart(
+        &self,
+        apart: &dyn Fn(&bryce::Object) -> bool,
+    ) -> (Option<Object>, Vec<(&'a bryce::Object, Object)>) {
+        let Some(mut obj) = shape(self.object, &self.world) else {
+            return (None, Vec::new());
+        };
         if self.cuts.is_empty() {
-            return Some(obj);
+            return (Some(obj), Vec::new());
         }
         let to_base = obj.matrix().inverse();
-        let cuts: Vec<_> = self
+        let cutters: Vec<_> = self
             .cuts
             .iter()
-            .filter_map(|(op, c)| {
-                let c = c.solid()?;
-                Some((*op, c.mesh.clone(), to_base * c.matrix()))
+            .filter_map(|(op, c)| Some((*op, c.object, c.solid()?)))
+            .collect();
+        let cuts: Vec<_> = cutters
+            .iter()
+            .map(|(op, _, c)| (*op, c.mesh.clone(), to_base * c.matrix()))
+            .collect();
+        obj.source = crate::scene::Source::Embedded;
+        // Imported meshes are often open skins (TheLight's lightning), which get no cut faces.
+        if matches!(self.object.kind, Kind::Mesh) && !csg::is_closed(&obj.mesh) {
+            let trimmed = csg::trim(&obj.mesh, &cuts).map(|mesh| {
+                obj.mesh = mesh;
+                obj
+            });
+            return (trimmed, Vec::new());
+        }
+        let wanted: Vec<bool> = cutters.iter().map(|(_, o, _)| apart(o)).collect();
+        let result = csg::cut_apart(&obj.mesh, &cuts, &wanted);
+        let faces = result
+            .faces
+            .into_iter()
+            .map(|(i, mesh)| {
+                let (_, source, cutter) = &cutters[i];
+                let mut face = cutter.clone();
+                face.mesh = mesh;
+                face.source = crate::scene::Source::Embedded;
+                (*source, face)
             })
             .collect();
-        obj.mesh = csg::cut(&obj.mesh, &cuts)?;
-        obj.source = crate::scene::Source::Embedded;
-        Some(obj)
+        let base = result.base.map(|mesh| {
+            obj.mesh = mesh;
+            obj
+        });
+        (base, faces)
     }
 }
 
@@ -380,7 +444,7 @@ fn convert(b: &bryce::Scene, parts: Vec<Part>, mut scene: Scene) -> Opened {
                     color: std::array::from_fn(|i| l.color.0[i] * tint[i]),
                     intensity: l.intensity as f32,
                     matrix: world_matrix(&m),
-                    visible: true,
+                    visible: o.flags2 & vybe_formats::sky::LIGHT_ON != 0,
                 });
                 continue;
             }
@@ -389,17 +453,22 @@ fn convert(b: &bryce::Scene, parts: Vec<Part>, mut scene: Scene) -> Opened {
                 continue;
             }
         };
-        let Some(mut obj) = part.solid() else {
-            continue;
-        };
-        if let Some(mat) = material(b, o) {
-            obj.material = mat;
-        }
+        let (base, faces) = part.cut_apart(&|c| wears_its_own(b, o, c));
         // Shapes with geometry of their own are read back from the file by id.
         let own = !part.cuts.is_empty() || matches!(o.kind, Kind::Terrain | Kind::Mesh);
-        let id = scene.add(obj);
-        if own {
-            linked.push((id, o.id));
+        let base = base.map(|obj| (o, obj, own.then_some((o.id, None))));
+        let faces = faces
+            .into_iter()
+            .map(|(cutter, obj)| (cutter, obj, Some((o.id, Some(cutter.id)))));
+        for (wears, mut obj, link) in base.into_iter().chain(faces) {
+            obj.visible = o.flags2 & HIDDEN == 0;
+            if let Some(mat) = material(b, wears) {
+                obj.material = mat;
+            }
+            let id = scene.add(obj);
+            if let Some(link) = link {
+                linked.push((id, link));
+            }
         }
     }
     Opened {
@@ -830,6 +899,7 @@ mod tests {
             sky: None,
             sun: None,
             size: None,
+            times: None,
             materials: Vec::new(),
             textures: Vec::new(),
             pictures: Vec::new(),
@@ -865,6 +935,19 @@ mod tests {
     }
 
     #[test]
+    fn a_long_lens_is_kept_as_it_is() {
+        // Techno City's: 60° across the diagonal, zoomed to 0.355.
+        let mut b = bryce_camera([0.0; 3], Vec3::Z, std::f64::consts::FRAC_PI_3);
+        b.zoom = [0.355; 2];
+        let c = camera(&b, 640.0 / 192.0);
+        assert!(
+            c.fov_deg > Camera::MIN_FOV && c.fov_deg < 15.0,
+            "{}",
+            c.fov_deg
+        );
+    }
+
+    #[test]
     fn a_materials_pictures_come_with_it() {
         use vybe_formats::material::TextureRef;
         use vybe_formats::picture::{Picture, PictureTexture};
@@ -895,6 +978,7 @@ mod tests {
             sky: None,
             sun: None,
             size: None,
+            times: None,
             materials: vec![(7, material)],
             textures: Vec::new(),
             pictures: vec![(8, picture.clone())],
@@ -955,6 +1039,7 @@ mod tests {
             sky: None,
             sun: None,
             size: None,
+            times: None,
             materials: vec![(7, material)],
             textures: Vec::new(),
             pictures: Vec::new(),
@@ -998,6 +1083,7 @@ mod tests {
             terrain: None,
             mesh: None,
             light: None,
+            path: None,
             children: Vec::new(),
         };
         bryce::Camera {
@@ -1043,17 +1129,19 @@ mod tests {
     fn geometry_references_name_a_scene_and_an_id() {
         assert_eq!(
             geometry_reference("cd/a #1/x.BR3#42"),
-            Some(("cd/a #1/x.BR3", 42))
+            Some(("cd/a #1/x.BR3", 42, None))
         );
         assert_eq!(
-            geometry_reference("cd/x.obp@7#42"),
-            Some(("cd/x.obp@7", 42))
+            geometry_reference("cd/x.obp@7#42/9"),
+            Some(("cd/x.obp@7", 42, Some(9)))
         );
         for other in [
             "cd/x.br3",
             "cd/x.obj#4",
             "cd/x.br3#",
             "cd/x.br3#-1",
+            "cd/x.br3#4/",
+            "cd/x.br3#4/x",
             "cd/x#1.tif",
             "cd/x.obp#4",
             "cd/x.obp@#4",
@@ -1073,7 +1161,7 @@ mod tests {
         };
         let mut t = Object::new("t", Primitive::Cube.mesh(), 1.0);
         t.source = Source::Embedded;
-        o.linked.push((o.scene.add(t), 7));
+        o.linked.push((o.scene.add(t), (7, None)));
         o.link(&Source::Embedded);
         assert_eq!(o.scene.objects[0].source, Source::Embedded);
         o.link(&Source::Library("cd/s.br3".into()));
@@ -1118,6 +1206,7 @@ mod tests {
             sky: None,
             sun: None,
             size: None,
+            times: None,
             materials: Vec::new(),
             textures: Vec::new(),
             pictures: Vec::new(),
@@ -1144,6 +1233,7 @@ mod tests {
             objects,
             cameras: Vec::new(),
             size: None,
+            times: None,
             sky: None,
             sun: None,
             materials: Vec::new(),
@@ -1178,6 +1268,15 @@ mod tests {
     }
 
     #[test]
+    fn a_hidden_object_is_kept_but_not_shown_and_its_children_are() {
+        let mut parent = member(Kind::Sphere, HIDDEN, [1.0; 3], [0.0; 3]);
+        parent.children = vec![member(Kind::Cube, 0, [1.0; 3], [3.0, 0.0, 0.0])];
+        let o = open(&document(vec![parent]));
+        let shown: Vec<bool> = o.scene.objects.iter().map(|o| o.visible).collect();
+        assert_eq!(shown, [false, true]);
+    }
+
+    #[test]
     fn negative_and_intersecting_members_cut_the_positive_ones() {
         let solid = member(Kind::Cube, POSITIVE, [2.0; 3], [0.0; 3]);
         let hole = member(Kind::Cube, NEGATIVE, [1.0, 4.0, 1.0], [0.0; 3]);
@@ -1209,6 +1308,41 @@ mod tests {
         // With nothing positive to cut, there's nothing to show.
         group.children = vec![hole];
         assert!(open(&document(vec![group])).scene.objects.is_empty());
+    }
+
+    #[test]
+    fn a_cut_face_wears_its_cutters_material() {
+        let mut solid = member(Kind::Cube, POSITIVE, [2.0; 3], [0.0; 3]);
+        let mut hole = member(Kind::Cube, NEGATIVE, [1.0, 4.0, 1.0], [0.0; 3]);
+        (solid.id, solid.material) = (10, Some(1));
+        (hole.id, hole.material) = (11, Some(2));
+        let mut group = member(Kind::Group, 0, [1.0; 3], [0.0; 3]);
+        group.children = vec![solid, hole];
+        let mut b = document(vec![group]);
+        let red = vybe_formats::material::Material {
+            name: "red".into(),
+            ..Default::default()
+        };
+        b.materials = vec![(1, Default::default()), (2, red)];
+        let o = open(&b);
+        let names: Vec<_> = (o.scene.objects.iter())
+            .map(|o| o.material.material.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                vybe_formats::material::Material::default().name.as_str(),
+                "red"
+            ]
+        );
+        assert_eq!(
+            o.linked.iter().map(|l| l.1).collect::<Vec<_>>(),
+            [(10, None), (10, Some(11))]
+        );
+
+        // The same material on both: one object.
+        b.materials[1].1 = Default::default();
+        assert_eq!(open(&b).scene.objects.len(), 1);
     }
 
     #[test]

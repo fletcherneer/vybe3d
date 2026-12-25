@@ -61,7 +61,9 @@ crates/
                Sources), br3 (Bryce scene → Scene + Camera: z flips (Bryce is left-handed), ×10 units,
                shear → Object.skew, diagonal FOV → vertical, `default_ground` off; terrains, meshes,
                slabs as planes and point/spot lights come across, negative and intersecting objects cut their
-               group's positive ones via csg; the rest is skipped and listed; `read_model` gives one model
+               group's positive ones via csg (a cut face with a different material is its own object,
+               linked as `file#id/cutter`); hidden objects and switched-off lights stay hidden, linked
+               cameras are placed from their parent or path; the rest is skipped and listed; `read_model` gives one model
                of an `.obp` library), csg (BSP-tree mesh booleans). Errors: thiserror `Error` + a `Context` trait; `e.chain()` gives the full message
   vybe-materials procedural texture evaluator (noise kernels/octaves, filters, colour maps, combination;
                docs/formats/texture.md). `Tables` come from the user's exe (`fallback()` without it).

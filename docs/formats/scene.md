@@ -102,13 +102,24 @@ the cubes and cylinders that cut its openings have matching sizes only then (a c
 radius 1.52 and half-length 2.56 over a cube scaled 3.03 × 3.03 × 5.12), and 17 cubes in CD
 scenes rest exactly on the ground at that size, none at ±1.
 
+### Hidden objects
+Bit 0x01 of the flags word at 0x110 marks an object that isn't drawn, though its children are.
+Evidence: the spheres other things are linked to (`Et eggs`' camera parent among them) carry it,
+and Bryce's renders don't show them. The bit 0x20 of the word at 0x10c, set on the same spheres,
+is not it: Earth's globe has it and is drawn (it's probably the selection).
+
 ### Booleans
 Bits of the flags word at 0x110 say what an object does within its group: 0x08 positive,
 0x10 negative, 0x20 intersect, none of them neutral. A negative member's volume is taken from
-the group's positive members, and an intersect member limits them to its volume; neutral
+the group's positive members, and intersect members limit them to what's inside any one of them
+(Et eggs' shell pieces are a terrain intersected with seven scattered spheres); neutral
 members are left alone, and negative and intersect members aren't drawn. Members may be
-groups, which are evaluated the same way first. vybe3d gives a cut face its positive object's
-material. Evidence: the model libraries' previews (the Wagon Wheel's rim is a cylinder less a
+groups, which are evaluated the same way first. A cut face wears its cutter's material
+(`Et eggs`: plain green terrain cut by marbled spheres renders in Bryce as marbled eggs among
+green shell pieces). vybe3d makes such a surface an object of its own where the two materials
+differ. An imported mesh that isn't watertight is only trimmed (its faces are clipped, and
+none of the cutter's are added): TheLight's lightning, an open mesh with 546 unmatched edges, is
+kept inside its glass by an intersecting sphere. Evidence: the model libraries' previews (the Wagon Wheel's rim is a cylinder less a
 smaller negative one; the Wrench's jaws are negative groups).
 
 ### Object libraries (`.obp`)
@@ -244,6 +255,33 @@ The camera list has a fixed layout in nearly every scene: 0 is the camera object
 flag 0x10000), 1–6 the orthographic views (`top`, `right`, …, FOV 0.175), 7 the Director's view
 (`director`), and from 8 on the eight saved views (`dot0`…`dot7`, or `director`/`perspective`
 once a view has been saved into them). Flag 0x40 is set on all of them except the Director.
+
+The list's first place holds the view that was showing when the file was saved. When that
+isn't the camera object, the camera object (flag 0x10000) is a `C3dBaseCamera` resource outside
+the list. Evidence: `Et eggs` (`dot0` first) and `statue` (`top` first), whose renders match
+the unlisted `perspective` camera; `wet dune2` keeps one too, unflagged.
+
+A camera can be linked to an object, which makes it that object's child in the tree, placed
+relative to it (`Et eggs`: `perspective` is a child of `Sphere 1`; its world position is what
+Bryce renders from).
+
+A camera following a path (flag 0x800) is a child of the `C3dPath` object, and its stored
+translation isn't its position: it sits on the path at the document's saved time. `statue` was
+saved at the end of its animation, and its camera's place is the path's last point, from which
+Bryce renders it. vybe3d places such a camera at the first point (time 0) or the last (time =
+length); in between it leaves the camera out, as the curve and the `Obj_ePathT` track (100-byte
+keys) aren't decoded.
+
+### Paths (`C3dPath`)
+After the object block: u32 version (1) at 0x280, u32 2 at 0x284, u32 point count at 0x288,
+the curve's bounds (two f64 triples) at 0x28c, then from 0x2bc one 0x64-byte record per point,
+starting with its position (3 × f64, in the path's own space). `statue`'s is 0x2bc + 3 × 0x64 =
+1000 bytes, the payload's size.
+
+### Document times
+In the document settings (the `brycedocset` resource's second entry), big-endian f32s: the
+animation's length at 0x3c and the saved time at 0x44. Across the CD scenes the saved time is
+0 or a value up to the length.
 
 Bryce renders through the camera object when the writer @0x5314c0 has set flag 0x20000000 on it
 (it was the active view when the file was saved), and otherwise through the Director's view.

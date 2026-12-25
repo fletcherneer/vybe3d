@@ -29,7 +29,7 @@ The sky block starts at 0x108 with `u32 version = 2` and `u32 flags`. Offsets be
 | 0x17c | rgb | Sky_eHorizontC | horizon colour |
 | 0x188 | rgb | Sky_eDomeC | dome colour |
 | 0x194 | rgb | Sky_eDefaultC | default colour |
-| 0x1a0 | f64 | Sky_eShadowInt | shadow intensity |
+| 0x1a0 | f64 | Sky_eShadowInt | shadow intensity, stored inverted: 0 = full shadows, 1 = none (see shading.md). vybe3d turns it round when reading |
 | 0x1a8 | rgb | Sky_eAmbientC | ambient colour |
 | 0x1b4 | f64 | Sky_eAmbientInt | ambient intensity |
 | 0x1bc | rgb | Sky_eHazeC | haze colour |
@@ -150,6 +150,7 @@ This class inherits from the generic object (`Obj_e*` channels 0–6, writer @0x
 | 0x298 | f64, f64 | unknown (1.0, 0.0 on the CD) |
 | 0x2a8 / 0x2ac | u32 | gel texture class tag / resource id |
 | 0x2b0 | u32×4 | channel handles 7–10 |
+| 0x110 | u32 | object flags: bit 0x100 = the light is switched on. Bryce's object lighting (@0x5e2680) skips lights without it, the sun included; clear only in `statue` and `Skeleton Dream` among the CD scenes. vybe3d reads a switched-off sun as intensity 0 |
 | 0x340 | u32 | sun block version (1) |
 | 0x344 | rgb | SunL_eDiscClr, sun disc colour |
 | 0x350 | rgb | SunL_eHaloClr, halo colour |

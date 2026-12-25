@@ -203,6 +203,6 @@ fn renders_match_bryces_renders_of_the_cd_scenes() {
     println!("{} scenes, median error {median:.1}", errors.len());
     if only.is_none() {
         // A ratchet, lowered as scenes improve. Measured 19.8 with Bryce's sky, haze and fog.
-        assert!(median < 22.0, "median error {median:.1}");
+        assert!(median < 21.0, "median error {median:.1}");
     }
 }

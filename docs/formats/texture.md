@@ -94,7 +94,7 @@ Both use a 256-entry integer permutation `P` (0..255), and `floor(x) = trunc(x) 
 |---|---|---|---|
 | 0 | Nothing | – | no kernel: the mode returns 0.5 |
 | 1 | Sine | @5aa880 | (1 − sin x)/2; 2D: product of x and y terms /4; 3D: three terms /8 |
-| 2 | Square | @5aa910 | not decoded yet |
+| 2 | Square | @5aa910 | per axis, i = trunc(512·x); phase = i mod 3217 (3216 − (−i mod 3217) for i < 0); the axis is high when phase < 1608 (a square wave of period about 2π). 1D: 1 where x is high. 2D, 3D: 1 where an even number of axes are high, else 0 |
 | 3 | Triangle | @5aabd0 | not decoded yet |
 | 4 | RND Discrete | @5aaaa0 | not decoded yet |
 | 5 | RND Linear | @5ac850 | lattice noise, linear blend |
@@ -104,7 +104,8 @@ Both use a 256-entry integer permutation `P` (0..255), and `floor(x) = trunc(x) 
 | 9 | Fractal | @5acfb0 | four RND Continuous octaves on rotated, scaled axes: n(2p)/15 + 2/15·n(R₁p) + 4/15·n(R₂p, z/2) + 8/15·n(R₃p, z/4). R₁ rotates by −60°; R₂ is ×0.5 and rotated by 120°; R₃ is ×0.25 and rotated by 135° |
 | 10 | Turbulence | @5ace90 | two RND Continuous octaves (1/3 and 2/3 weights, R₁ and R₃ axes), each after a 2D domain warp (@5acc00: x += n·amp/512, then y likewise, scale 1.2, amp 2 then 3) |
 | 11 | Spots | @5ad880 | p × 2.5 is fed to the spot-cell helper (@5ad280, cell size s = 20) twice, the second time moved by (+210.31, −210.35, +210.37); the sum is clipped to ≤ 1. The helper: cell i = floor(x/s) per axis, local f = x − i·s; one spot per cell at a hashed centre in the cell's middle half, `P(h) % (s/2) + s/4` per axis (hashes: 1D h = P(P(i) + (i≫8)); 2D h = P(P(i) + (i≫8) + j) for x and P(h + 1) for y; 3D c = P(P(P(i) + (i≫8) + j) + (j≫8) + k) for x, h_y = P(k + 1 + c) for y, P(h_y + 1) for z); returns exp(−(9.5/(s/2))·d) for the distance d to the cell's spot |
-| 12–16, 18, 20–25 | … Distance Origin | – | not decoded yet. Table of kernel functions: @5af120 (a jump table over `mov eax, fn; ret` stubs) |
+| 24 | city blocks (name not matched to a menu entry) | @5adee0, @5adc00 | q = (½ + x/4, ½ + y/4, ⅞ + z/4). In the unit cell holding q, hashed like the lattice noise (1D: P(P(i) + (i≫8)); 2D: P(P(i) + (i≫8) + j); 3D: P(that + (j≫8) + k)): a hash above 128 doubles q and tries again, at most twice. Otherwise the value is twice the distance, on the axes dims uses, to the nearest cell face |
+| 12–16, 18, 20–23, 25 | … Distance Origin | – | not decoded yet. Table of kernel functions: @5af120 (a jump table over `mov eax, fn; ret` stubs) |
 | 17 | Waves | @5adac0 | sum of six radial sine waves around the table centres: frequency starts at 0.7 and grows ×1/0.7 per wave; weight starts at 0.2 and shrinks ×0.7; each term is (sin(d·f) − (−1))·w; clamped to ≤ 1. dims picks 1D/2D/3D distance |
 | 19 | Linear Sine | @5aa5c0 | triangle wave of period 2π per axis (x/π folded to 0..2), multiplied over the dims |
 
@@ -159,7 +160,7 @@ Every map takes a **base colour** from its caller and uses it in place of c0 (@5
 1: colour = final map(value) when the colour bit is set; the gradient becomes the value · 2: value = mean of the colour channels; the gradient comes from the colour (as a normal map) · 3: only that gradient · 4: colour from the gradient; value from the gradient's sum · 5: colour = final map(value). Any other mode with a non-zero final map mixes 25% of the mapped colour into the colour.
 
 ### Mapping scale (measured, not decoded)
-vybe3d draws a texture at a point q = (mapping-space point) · k · (base scale). k was measured against Bryce's material previews (a unit sphere) by matching the pattern size of every exactly reproduced texture there; the medians are Object Space ≈ 0.33 (per unit of the object's own −1..1 box), World Space ≈ 1.0 (per unit of a default-sized object's half width, so the pattern keeps its world size whatever the object's size) and Parametric ≈ 0.2 (drawn in object space; surface coordinates aren't reproduced yet).
+vybe3d draws a texture at a point q = (mapping-space point) · k · (base scale). k was measured against Bryce's material previews (a unit sphere) by matching the pattern size of every exactly reproduced texture there; the medians are Object Space ≈ 0.33 (per unit of the object's own −1..1 box), World Space ≈ 0.5 (measured on the ground instead: `statue`'s checker floor, unprojected from Bryce's render, has 1.34-unit squares where 0.5 gives 1.30; per unit of a default-sized object's half width, so the pattern keeps its world size whatever the object's size) and Parametric ≈ 0.2 (drawn in object space; surface coordinates aren't reproduced yet).
 
 ### Flat preview (@0x5b0b30, the `.brt` `txtprevcimage`)
 Row r and column c of the n × n preview evaluate p = (0.2·c/n, 0.2·(1 − r/n), 0). The slope is c/n and the altitude is 1 − r/n.

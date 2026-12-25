@@ -173,3 +173,37 @@ fn groups_nest() {
     let ball = find(&s, "Beach Ball")[0];
     assert!((ball.origin[3][0] - 1.634).abs() < 1e-3 && (ball.origin[3][2] - 4.912).abs() < 1e-3);
 }
+
+#[test]
+fn a_camera_kept_outside_the_list_is_the_one_that_renders() {
+    let all = scenes();
+    let named = |name: &str| {
+        all.iter()
+            .find(|p| p.file_stem().is_some_and(|s| s == name))
+            .map(|p| read(p))
+    };
+    let (Some(eggs), Some(statue)) = (named("Et eggs"), named("statue")) else {
+        eprintln!("skipping: no extracted CD");
+        return;
+    };
+    let camera = eggs.camera().expect("a camera");
+    assert_eq!(camera.body.name, "perspective");
+    assert!(camera.body.flags & scene::Camera::CURRENT != 0);
+    // It's linked to a sphere, so its place in the world isn't the one stored.
+    let eye = camera.eye();
+    let expected = [-3.59, 2.39, -8.10];
+    assert!(
+        (0..3).all(|i| (eye[i] - expected[i]).abs() < 0.1),
+        "{eye:?}"
+    );
+    // The statue scene was saved at the end of its animation, so its camera object is at the
+    // end of the path it follows.
+    let camera = statue.camera().expect("a camera");
+    assert_eq!(camera.body.name, "perspective");
+    let eye = camera.eye();
+    let expected = [6.43, 10.65, -2.42];
+    assert!(
+        (0..3).all(|i| (eye[i] - expected[i]).abs() < 0.1),
+        "{eye:?}"
+    );
+}

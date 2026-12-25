@@ -115,7 +115,7 @@ fn every_cd_scene_keeps_its_materials_through_a_project() {
     let dir = std::env::temp_dir().join(format!("vybe-br3-materials-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("t.vybe");
-    let mut textured = 0;
+    let (mut textured, mut cut_faces) = (0, 0);
     let scenes = scenes();
     if scenes.is_empty() {
         eprintln!("skipping: no extracted CD");
@@ -124,6 +124,15 @@ fn every_cd_scene_keeps_its_materials_through_a_project() {
     for path in scenes {
         let mut o = br3::read_file(&path).unwrap();
         o.link(&cache.source_for(&path));
+        cut_faces += o
+            .scene
+            .objects
+            .iter()
+            .filter_map(|x| match &x.source {
+                Source::Library(r) => br3::geometry_reference(r)?.2,
+                _ => None,
+            })
+            .count();
         let project = project::Project {
             scene: &o.scene,
             camera: None,
@@ -148,6 +157,7 @@ fn every_cd_scene_keeps_its_materials_through_a_project() {
         }
     }
     assert!(textured > 100, "{textured} textured objects");
+    assert!(cut_faces > 10, "{cut_faces} cut faces linked");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

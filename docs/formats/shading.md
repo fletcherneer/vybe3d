@@ -50,11 +50,14 @@ intensity *I* at the point, unit vector **l** towards it:
 - *c* = n·l. If *c* < 0 the light only counts when the surface is transparent: then *c* = −*c*
   and *I* is multiplied by the transparency (light through the back).
 - **Shadows** (when on in the render options, and not turned off for the light or the
-  surface): the shadow test gives a colour **S** and amount *s* (1 = unblocked). With *k* the sky's
-  shadow intensity, the light becomes *I*·(*s* + (1 − *k*)(1 − *s*)) and **L**·(**S** +
+  surface): the shadow test gives a colour **S** and amount *s* (1 = unblocked). With *k* the
+  shadow strength, the light becomes *I*·(*s* + (1 − *k*)(1 − *s*)) and **L**·(**S** +
   (1 − *k*)(1 − **S**)). *k* = 0 skips the test; at *k* = 1 the shadow is complete.
-  (The routine reads 1 − *k* from its scene record; that it comes from the sky's shadow
-  intensity is inferred from how it is used.)
+  The routine reads 1 − *k* from its scene record and skips the test when that is 1. It is the
+  sky's stored value (0x1a0) as it stands, so *k* = 1 − stored, for the sun and lamps alike.
+  Evidence: read this way 33 of the 53 compared CD scenes (stored 0.1) get Bryce's shadows, and
+  `statue` (stored 0) shows both its spotlights' shadows; read the other way, the median render
+  error is worse (19.9 against 19.4).
 - **Diffuse** = **D** · diffusion · *c*.
 - **Specular**, per colour channel *i*: with the mirror of **l**, r = 2*c*n − l, and the view
   vector v, *e*ᵢ = 255·(1 − haloᵢ) and the term is max(r·v, 0)^*e*ᵢ. It is multiplied by the

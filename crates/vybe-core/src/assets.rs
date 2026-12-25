@@ -76,12 +76,12 @@ impl project::Assets for AssetCache {
             crate::error::bail!("no Bryce library is set up");
         };
         // A terrain inside a scene file: cached under the whole reference.
-        if let Some((file, id)) = crate::br3::geometry_reference(rel) {
+        if let Some((file, id, cutter)) = crate::br3::geometry_reference(rel) {
             let key = safe_join(dir, rel)?;
             if let Some(m) = self.meshes.get(&key) {
                 return Ok(m.clone());
             }
-            let m = crate::br3::read_geometry(&safe_join(dir, file)?, id)?;
+            let m = crate::br3::read_geometry(&safe_join(dir, file)?, id, cutter)?;
             self.meshes.insert(key, m.clone());
             return Ok(m);
         }

@@ -264,20 +264,80 @@ pub fn kernel(index: u8) -> Option<Kernel> {
     Some(match index {
         0 => return None,
         1 => sine,
+        2 => square,
         5 => rnd_linear,
         9 => fractal,
         10 => turbulence,
         11 => spots,
         17 => waves,
         19 => linear_sine,
+        24 => blocks,
         _ => rnd_continuous,
     })
 }
 
 /// True when `kernel(index)` reproduces Bryce's kernel (rather than standing in for it).
 pub fn is_exact(index: u8) -> bool {
-    matches!(index, 0 | 1 | 5 | 6 | 9 | 10 | 11 | 17 | 19 | 26)
+    matches!(index, 0 | 1 | 2 | 5 | 6 | 9 | 10 | 11 | 17 | 19 | 24 | 26)
 }
+
+/// A checker (@0x5aa910): each axis is a square wave of period about 2π, and the value is 1
+/// where an even number of the axes dims uses are high (in 1D, where x is).
+fn square(_: &Tables, p: [f64; 3], dims: u8) -> f64 {
+    let high = |x: f64| {
+        let i = (x * SQUARE_STEPS_PER_UNIT) as i64;
+        let phase = if i >= 0 {
+            i % SQUARE_PERIOD
+        } else {
+            SQUARE_PERIOD - 1 + i % SQUARE_PERIOD
+        };
+        u8::from(phase < SQUARE_HALF)
+    };
+    match dims {
+        0 => f64::from(high(p[0])),
+        1 => f64::from(1 - (high(p[0]) + high(p[1])) % 2),
+        _ => f64::from(1 - (high(p[0]) + high(p[1]) + high(p[2])) % 2),
+    }
+}
+
+/// The square wave is measured in whole steps: this many to a unit, and to a period.
+const SQUARE_STEPS_PER_UNIT: f64 = 512.0;
+const SQUARE_PERIOD: i64 = 3217;
+const SQUARE_HALF: i64 = 1608;
+
+/// City blocks (@0x5adee0): unit cells, some split in two along each axis, twice over. The
+/// value rises from 0 at a cell's edge to 1 in its middle.
+fn blocks(t: &Tables, p: [f64; 3], dims: u8) -> f64 {
+    let mut q = [0.5 + p[0] * 0.25, 0.5 + p[1] * 0.25, 0.875 + p[2] * 0.25];
+    let axes = usize::from(dims.min(2)) + 1;
+    let mut depth = 1;
+    loop {
+        let cell: [i32; 3] = std::array::from_fn(|i| lattice_floor(q[i]));
+        let row = t.p(cell[0]).wrapping_add(cell[0] >> 8);
+        let mut hash = t.p(row);
+        if axes > 1 {
+            hash = t.p(row.wrapping_add(cell[1]));
+            if axes > 2 {
+                let layer = hash.wrapping_add(cell[1] >> 8);
+                hash = t.p(layer.wrapping_add(cell[2]));
+            }
+        }
+        if hash > BLOCK_SPLITS_ABOVE && depth < BLOCK_DEPTH {
+            q = q.map(|v| v * 2.0);
+            depth += 1;
+            continue;
+        }
+        let edge = |i: usize| {
+            let f = q[i] - f64::from(cell[i]);
+            if f > 0.5 { 1.0 - f } else { f }
+        };
+        return (0..axes).map(edge).fold(0.5, f64::min) * 2.0;
+    }
+}
+
+/// A block whose hash is above this splits, down to `BLOCK_DEPTH` levels.
+const BLOCK_SPLITS_ABOVE: i32 = 128;
+const BLOCK_DEPTH: u32 = 3;
 
 /// The value every mode returns when there is no kernel.
 const NO_KERNEL: f64 = 0.5;
@@ -426,6 +486,41 @@ mod tests {
             seen[v as usize] = true;
         }
         assert!(seen.iter().all(|&s| s));
+    }
+
+    #[test]
+    fn square_is_a_checker() {
+        let t = tables();
+        let pi = std::f64::consts::PI;
+        let at = |x: f64, y: f64| square(&t, [x, y, 0.0], 1);
+        // Neighbouring cells differ, and it repeats every two cells each way, either side of 0.
+        for (x, y) in [(1.0, 1.0), (-1.0, 1.0), (-4.0, -7.5)] {
+            assert_eq!(at(x, y) + at(x + pi, y), 1.0, "{x} {y}");
+            assert_eq!(at(x, y) + at(x, y + pi), 1.0, "{x} {y}");
+            assert_eq!(at(x, y), at(x + 2.0 * pi + 0.01, y), "{x} {y}");
+        }
+        assert_eq!(square(&t, [1.0, 99.0, 99.0], 0), 1.0);
+        assert_eq!(square(&t, [4.0, 99.0, 99.0], 0), 0.0);
+        assert!([0.0, 1.0].contains(&square(&t, [f64::NAN, 1e300, -1e300], 2)));
+    }
+
+    #[test]
+    fn city_blocks_are_dark_at_their_edges() {
+        let t = tables();
+        // A cell edge in x (0.5 + x/4 whole) is 0 whatever the split.
+        assert_eq!(blocks(&t, [2.0, 0.3, 0.7], 2), 0.0);
+        for dims in 0..3 {
+            for i in 0..200 {
+                let x = f64::from(i) * 0.137 - 9.0;
+                let v = blocks(&t, [x, x * 0.71, -x * 1.3], dims);
+                assert!((0.0..=1.0).contains(&v), "{v}");
+            }
+        }
+        // One axis ignores the others.
+        assert_eq!(
+            blocks(&t, [1.1, 0.0, 0.0], 0),
+            blocks(&t, [1.1, 5.0, 9.0], 0)
+        );
     }
 
     #[test]

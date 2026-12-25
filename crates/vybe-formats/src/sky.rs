@@ -331,7 +331,8 @@ impl Sky {
             horizon_color: c(0x17c),
             dome_color: c(0x188),
             default_color: c(0x194),
-            shadow_intensity: d(0x1a0),
+            // Stored the other way round: 0 is a full shadow, 1 none.
+            shadow_intensity: 1.0 - d(0x1a0),
             ambient_color: c(0x1a8),
             ambient_intensity: d(0x1b4),
             haze_color: c(0x1bc),
@@ -372,6 +373,9 @@ impl Sky {
 const LIGHT_BLOCK: usize = 0x280;
 const SUN_BLOCK: usize = LIGHT_BLOCK + 0xc0;
 const SUN_LEN: usize = SUN_BLOCK + 0x40;
+/// The object flags word at 0x110, and its bit for a light that's switched on.
+const OBJECT_FLAGS2: usize = 0x110;
+pub const LIGHT_ON: u32 = 0x100;
 
 impl SunLight {
     pub fn decode(data: &[u8]) -> Result<Self> {
@@ -381,7 +385,12 @@ impl SunLight {
         Ok(Self {
             name: p.object_name(),
             light_color: p.rgb(LIGHT_BLOCK + 4),
-            intensity: p.f64(LIGHT_BLOCK + 0x10),
+            // A sun that's switched off lights nothing.
+            intensity: if p.u32(OBJECT_FLAGS2) & LIGHT_ON != 0 {
+                p.f64(LIGHT_BLOCK + 0x10)
+            } else {
+                0.0
+            },
             gel_texture: p.u32(LIGHT_BLOCK + 0x2c),
             disc_color: p.rgb(SUN_BLOCK + 4),
             halo_color: p.rgb(SUN_BLOCK + 0x10),
@@ -466,6 +475,19 @@ mod tests {
     }
 
     #[test]
+    fn a_sun_thats_switched_off_has_no_light() {
+        let mut data = vec![0u8; SUN_LEN];
+        let mut put = |o: usize, v: u32| data[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        put(0, 1);
+        put(LIGHT_BLOCK, 1);
+        put(SUN_BLOCK, 1);
+        data[LIGHT_BLOCK + 0x10..LIGHT_BLOCK + 0x18].copy_from_slice(&0.5f64.to_le_bytes());
+        assert_eq!(SunLight::decode(&data).unwrap().intensity, 0.0);
+        data[OBJECT_FLAGS2..OBJECT_FLAGS2 + 4].copy_from_slice(&LIGHT_ON.to_le_bytes());
+        assert_eq!(SunLight::decode(&data).unwrap().intensity, 0.5);
+    }
+
+    #[test]
     fn decodes_both_byte_orders() {
         for be in [false, true] {
             let s = Sky::decode(&sky_payload(be)).unwrap();
@@ -475,6 +497,7 @@ mod tests {
             assert_eq!(s.horizon_color, Rgb([0.25, 0.5, 1.0]));
             assert_eq!(s.cloud_textures, [0xabcd, 0]);
             assert_eq!(s.wind_turbulence, 0.8);
+            assert_eq!(s.shadow_intensity, 1.0, "a stored 0 is a full shadow");
             assert_eq!(s.channels.len(), 43);
         }
     }

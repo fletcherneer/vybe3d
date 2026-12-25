@@ -55,7 +55,8 @@ impl Camera {
     /// The eye never goes lower than this above the ground.
     pub const MIN_EYE_HEIGHT: f32 = 0.3;
     /// Vertical field of view limits, in degrees.
-    pub const MIN_FOV: f32 = 20.0;
+    /// Low enough for the long lenses in Bryce's scenes (Techno City's is about 14°).
+    pub const MIN_FOV: f32 = 5.0;
     pub const MAX_FOV: f32 = 100.0;
 
     pub fn position(&self) -> Vec3 {

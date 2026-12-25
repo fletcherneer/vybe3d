@@ -31,11 +31,10 @@ const WORLD_MAPPING: u32 = 1;
 /// object's own bounds, or one tile for an infinite plane.
 fn bake_region(o: &vybe_core::scene::Object, mapping: u32) -> ((Vec3, Vec3), MappingSpace, bool) {
     if o.is_infinite() {
-        let half_texel = PLANE_TILE / VOLUME_SIZE as f32 * 0.5;
-        let b = (
-            Vec3::new(0.0, -half_texel, 0.0),
-            Vec3::new(PLANE_TILE, half_texel, PLANE_TILE),
-        );
+        // From the plane upwards only: some patterns (checkers) invert across height 0, and
+        // sampling both sides would average them away.
+        let texel = PLANE_TILE / VOLUME_SIZE as f32;
+        let b = (Vec3::ZERO, Vec3::new(PLANE_TILE, texel, PLANE_TILE));
         return (b, MappingSpace::new(WORLD_MAPPING, b, Vec3::ONE), true);
     }
     let b = bounds(&o.mesh.positions);
@@ -284,6 +283,7 @@ mod tests {
         assert!(tiled);
         assert_eq!((hi.x - lo.x, hi.z - lo.z), (PLANE_TILE, PLANE_TILE));
         assert!(hi.y - lo.y < PLANE_TILE / 10.0, "thin: the plane is flat");
+        assert_eq!(lo.y, 0.0, "nothing below the plane is sampled");
         assert_eq!(space, MappingSpace::new(WORLD_MAPPING, (lo, hi), Vec3::ONE));
         // Other objects bake over their own bounds, in their texture's own mapping.
         let ball = Object::new("Ball", Primitive::Sphere.mesh(), 10.0);

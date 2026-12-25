@@ -84,8 +84,11 @@ impl App {
                 }
                 ui.separator();
                 ui.add(
-                    egui::Slider::new(&mut self.doc.camera.fov_deg, 20.0..=100.0)
-                        .text("Field of view"),
+                    egui::Slider::new(
+                        &mut self.doc.camera.fov_deg,
+                        vybe_core::camera::Camera::MIN_FOV..=vybe_core::camera::Camera::MAX_FOV,
+                    )
+                    .text("Field of view"),
                 );
             });
             ui.menu_button("Render", |ui| {
