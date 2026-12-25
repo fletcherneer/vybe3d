@@ -1,5 +1,5 @@
 //! Render (Ctrl+R): ray traces the current view with `vybe-render` in the background and shows
-//! it over the viewport, filling in band by band. Any change to the scene or the camera, or Esc,
+//! it over the viewport, filling in tile by tile. Any change to the scene or the camera, or Esc,
 //! puts the live viewport back.
 
 use eframe::egui;
@@ -7,14 +7,11 @@ use vybe_core::camera::Camera;
 use vybe_core::material::ObjectMaterial;
 use vybe_core::scene::Scene;
 use vybe_formats::texture::Texture;
-use vybe_render::{Image, RenderScene, Settings};
+use vybe_render::{Image, Progress, RenderScene, Settings, Tile};
 
 use crate::app::App;
 use crate::library::{MaterialLibrary, find_preset};
 use crate::task::Task;
-
-/// Rows rendered per progress update.
-const BAND: u32 = 16;
 
 /// The texture a material refers to, from its preset's library.
 pub fn find_texture(materials: &[MaterialLibrary], m: &ObjectMaterial, id: u32) -> Option<Texture> {
@@ -26,12 +23,20 @@ pub fn find_texture(materials: &[MaterialLibrary], m: &ObjectMaterial, id: u32) 
     materials[l].presets[i].texture(id).cloned()
 }
 
+/// What a render looks like before any tile: nothing, so the live view shows through.
+fn unrendered([w, h]: [u32; 2]) -> egui::ColorImage {
+    egui::ColorImage::filled([w as usize, h as usize], egui::Color32::TRANSPARENT)
+}
+
 /// A render in progress or finished, and what it was made from.
 pub struct RenderView {
     pub image: Image,
-    rows_done: u32,
-    texture: Option<egui::TextureHandle>,
-    task: Option<Task<(u32, Vec<u8>)>>,
+    pixels_done: u64,
+    /// The tiles being worked on.
+    pub active: Vec<Tile>,
+    /// The image so far; see-through where no tile has arrived, so the live view shows.
+    texture: egui::TextureHandle,
+    task: Option<Task<Progress>>,
     scene: Scene,
     camera: Camera,
 }
@@ -47,56 +52,49 @@ impl RenderView {
         threads: usize,
     ) -> Self {
         let task = Task::spawn(ctx, move |sink| {
-            let settings = Settings::default();
             vybe_render::with_threads(threads, move || {
-                for y in (0..h).step_by(BAND as usize) {
-                    if !sink.alive() {
-                        return;
-                    }
-                    let rows =
-                        vybe_render::render_rows(&scene, &camera, (w, h), y..y + BAND, &settings);
-                    if !sink.send((y, rows)) {
-                        return;
-                    }
-                }
+                let settings = Settings::default();
+                vybe_render::render_tiles(&scene, &camera, (w, h), &settings, |news| {
+                    sink.alive() && sink.send(news)
+                });
             });
         });
         Self {
             image: Image::new(w, h),
-            rows_done: 0,
-            texture: None,
+            pixels_done: 0,
+            active: Vec::new(),
+            texture: ctx.load_texture("render", unrendered([w, h]), egui::TextureOptions::LINEAR),
             task: Some(task),
             scene: snapshot,
             camera,
         }
     }
 
-    /// Takes in finished bands. True while rendering.
-    pub fn poll(&mut self, ctx: &egui::Context) -> bool {
+    /// Takes in finished tiles. True while rendering.
+    pub fn poll(&mut self) -> bool {
         let Some(task) = &mut self.task else {
             return false;
         };
-        let (bands, finished) = task.drain();
-        let changed = !bands.is_empty();
-        for (y, rows) in bands {
-            self.image.put_rows(y, &rows);
-            self.rows_done = self.rows_done.max(y + BAND).min(self.image.height);
+        let (news, finished) = task.drain();
+        for item in news {
+            match item {
+                Progress::Started(tile) => self.active.push(tile),
+                Progress::Done(tile, rgb) => {
+                    self.active.retain(|t| *t != tile);
+                    self.pixels_done += u64::from(tile.width) * u64::from(tile.height);
+                    self.image.put_tile(tile, &rgb);
+                    let size = [tile.width as usize, tile.height as usize];
+                    self.texture.set_partial(
+                        [tile.x as usize, tile.y as usize],
+                        egui::ColorImage::from_rgb(size, &rgb),
+                        egui::TextureOptions::LINEAR,
+                    );
+                }
+            }
         }
         if finished {
             self.task = None;
-        }
-        if changed || self.texture.is_none() {
-            let img = egui::ColorImage::from_rgb(
-                [self.image.width as usize, self.image.height as usize],
-                &self.image.rgb,
-            );
-            match &mut self.texture {
-                Some(t) => t.set(img, egui::TextureOptions::LINEAR),
-                None => {
-                    self.texture =
-                        Some(ctx.load_texture("render", img, egui::TextureOptions::LINEAR))
-                }
-            }
+            self.active.clear();
         }
         self.task.is_some()
     }
@@ -107,7 +105,8 @@ impl RenderView {
 
     /// 0..1.
     pub fn progress(&self) -> f32 {
-        self.rows_done as f32 / self.image.height.max(1) as f32
+        let all = u64::from(self.image.width) * u64::from(self.image.height);
+        (self.pixels_done as f64 / all.max(1) as f64) as f32
     }
 
     /// Whether it still shows what's in the document.
@@ -115,8 +114,8 @@ impl RenderView {
         self.camera == *camera && self.scene.same_content(scene)
     }
 
-    pub fn texture(&self) -> Option<&egui::TextureHandle> {
-        self.texture.as_ref()
+    pub fn texture(&self) -> &egui::TextureHandle {
+        &self.texture
     }
 }
 
@@ -142,7 +141,7 @@ impl App {
     }
 
     /// Keeps the render going, and drops it once the document moves on.
-    pub(crate) fn render_frame(&mut self, ctx: &egui::Context) {
+    pub(crate) fn render_frame(&mut self) {
         let Some(r) = &mut self.ui_state.render else {
             return;
         };
@@ -150,7 +149,7 @@ impl App {
             self.ui_state.render = None;
             return;
         }
-        if r.poll(ctx) {
+        if r.poll() {
             self.ui_state.status = format!("Rendering… {:.0}%", r.progress() * 100.0);
         } else if self.ui_state.status.starts_with("Rendering") {
             self.ui_state.status = "Rendered. Esc or any change returns to the live view.".into();
@@ -250,6 +249,13 @@ mod tests {
     }
 
     #[test]
+    fn the_live_view_shows_where_nothing_is_rendered_yet() {
+        let blank = unrendered([3, 2]);
+        assert_eq!(blank.resolution(), [3, 2]);
+        assert!(blank.pixels().iter().all(|p| p.a() == 0));
+    }
+
+    #[test]
     fn a_render_follows_the_document() {
         let ctx = egui::Context::default();
         let mut scene = Scene::default();
@@ -261,12 +267,13 @@ mod tests {
         );
         let cam = Camera::default();
         let mut r = RenderView::start(&ctx, rs, scene.clone(), cam, [20, 40], 0);
-        while r.poll(&ctx) {
+        while r.poll() {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(r.progress(), 1.0);
         assert!(r.image.rgb.iter().any(|&v| v != 0), "something was drawn");
-        assert!(r.texture().is_some());
+        assert!(r.active.is_empty());
+        assert_eq!(r.texture().resolution(), [20, 40]);
         assert!(r.is_current(&scene, &cam));
         let mut moved = cam;
         moved.yaw += 0.1;

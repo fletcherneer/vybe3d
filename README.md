@@ -54,7 +54,7 @@ What works today:
 - **Projects:** save and open `.vybe` files, with Open Recent, Save As and Revert
 - **Viewport:** a real-time preview with shadows (not Bryce's renderer)
 - **Ray-traced rendering:** Render → Render (Ctrl+R) ray traces the view on the CPU using
-  Bryce's shading: highlights, reflections, glass that bends light, see-through shadows and
+  Bryce's shading, appearing in tiles from the middle outwards: highlights, reflections, glass that bends light, see-through shadows and
   textured channels. Cloud, fire and smoke materials fill their object (the live view shows
   it solid). Esc goes back to the live view. Tested against Bryce's own material previews
   and close to most of them. Radial lights and spotlights from Bryce scenes light the render
@@ -67,7 +67,7 @@ What works today:
 - **Texture editor:** change the noise, filters and colours behind a material's textures, in up
   to three blended layers, or make new ones
 - **Image export:** save the view as a PNG at up to 8K, ray traced or preview quality, from
-  File → Export Image… or the command line, with a progress bar and Cancel while it renders
+  File → Export Image… or the command line, with a live preview and Cancel while it renders
 - **Preferences** (Edit → Preferences…, Ctrl+,): the graphics card for the viewport, how many
   processor threads renders use, anti-aliasing and shadow quality, camera speeds and directions,
   autosave, export folder and size, library location, interface size and undo steps. View menu

@@ -3,8 +3,8 @@
 //! shadows, ambient and sky light, then reflection and refracted transparency. The sky and haze
 //! rays see are still the viewport's preview model ([`sky`]).
 //!
-//! Build a [`RenderScene`] from a vybe3d scene, then render bands of rows with
-//! [`render_rows`] (in parallel) and put them together, or the whole image with [`render`].
+//! Build a [`RenderScene`] from a vybe3d scene, then render it in square tiles with
+//! [`render_tiles`] (every thread working on its own), or the whole image with [`render`].
 
 pub mod bvh;
 pub mod mapping;
@@ -15,8 +15,10 @@ pub mod sky;
 pub mod surface;
 pub mod volume;
 
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
 use glam::Vec3;
-use rayon::prelude::*;
 use vybe_core::camera::Camera;
 
 pub use scene::{RenderScene, TextureLookup};
@@ -44,11 +46,21 @@ impl Image {
         [self.rgb[i], self.rgb[i + 1], self.rgb[i + 2]]
     }
 
-    /// Copies `rows` (as [`render_rows`] returns them) in, starting at row `y`.
-    pub fn put_rows(&mut self, y: u32, rows: &[u8]) {
-        let start = (y as usize * self.width as usize * 3).min(self.rgb.len());
-        let end = (start + rows.len()).min(self.rgb.len());
-        self.rgb[start..end].copy_from_slice(&rows[..end - start]);
+    /// Copies a tile's pixels (as [`render_tiles`] reports them) into place. What falls
+    /// outside the image is left out.
+    pub fn put_tile(&mut self, tile: Tile, rgb: &[u8]) {
+        if tile.x >= self.width {
+            return;
+        }
+        let kept = tile.width.min(self.width - tile.x) as usize * 3;
+        for (j, row) in rgb.chunks_exact(tile.width.max(1) as usize * 3).enumerate() {
+            let y = tile.y as usize + j;
+            if y >= self.height as usize {
+                return;
+            }
+            let at = (y * self.width as usize + tile.x as usize) * 3;
+            self.rgb[at..at + kept].copy_from_slice(&row[..kept]);
+        }
     }
 }
 
@@ -85,21 +97,82 @@ pub fn render_pixel(
     to_u8(sum / (n * n) as f32)
 }
 
-/// Rows `rows` of a `width` × `height` image, RGB, top row first. Rows run in parallel.
-pub fn render_rows(
+/// A tile's side in pixels: small enough that no thread is left long with the last one,
+/// big enough to watch each arrive.
+pub const TILE_SIDE: u32 = 48;
+
+/// A rectangle of the image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tile {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// The tiles covering a `width` × `height` image, in the order they're rendered: from the
+/// middle outwards.
+pub fn tiles((width, height): (u32, u32)) -> Vec<Tile> {
+    let side = TILE_SIDE;
+    let mut out: Vec<Tile> = (0..height.div_ceil(side))
+        .flat_map(|j| (0..width.div_ceil(side)).map(move |i| (i * side, j * side)))
+        .map(|(x, y)| Tile {
+            x,
+            y,
+            width: side.min(width - x),
+            height: side.min(height - y),
+        })
+        .collect();
+    out.sort_by_key(|t| {
+        // Twice the distance between centres, to stay in whole numbers.
+        let dx = i64::from(2 * t.x + t.width) - i64::from(width);
+        let dy = i64::from(2 * t.y + t.height) - i64::from(height);
+        dx * dx + dy * dy
+    });
+    out
+}
+
+/// News of a tile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Progress {
+    /// A thread has begun it.
+    Started(Tile),
+    /// Its pixels, RGB, top row first.
+    Done(Tile, Vec<u8>),
+}
+
+/// Renders a `size` image tile by tile, each thread of the current pool taking the next one
+/// as it finishes, and tells `report` as they start and finish (from those threads). Stops
+/// early once `report` returns false.
+pub fn render_tiles(
     scene: &RenderScene,
     camera: &Camera,
-    (width, height): (u32, u32),
-    rows: std::ops::Range<u32>,
+    size: (u32, u32),
     settings: &Settings,
-) -> Vec<u8> {
-    let rows = rows.start.min(height)..rows.end.min(height);
-    rows.into_par_iter()
-        .flat_map_iter(|y| {
-            (0..width)
-                .flat_map(move |x| render_pixel(scene, camera, (width, height), (x, y), settings))
-        })
-        .collect()
+    report: impl Fn(Progress) -> bool + Sync,
+) {
+    let tiles = tiles(size);
+    let (next, stop) = (AtomicUsize::new(0), AtomicBool::new(false));
+    let tell = |news| {
+        if !report(news) {
+            stop.store(true, Ordering::Relaxed);
+        }
+    };
+    rayon::broadcast(|_| {
+        while !stop.load(Ordering::Relaxed)
+            && let Some(&tile) = tiles.get(next.fetch_add(1, Ordering::Relaxed))
+        {
+            tell(Progress::Started(tile));
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let rgb = (tile.y..tile.y + tile.height)
+                .flat_map(|y| (tile.x..tile.x + tile.width).map(move |x| (x, y)))
+                .flat_map(|at| render_pixel(scene, camera, size, at, settings))
+                .collect();
+            tell(Progress::Done(tile, rgb));
+        }
+    });
 }
 
 /// Runs `work` with rendering limited to `threads` processor threads (0: all of them).
@@ -125,11 +198,17 @@ pub fn render(
     (width, height): (u32, u32),
     settings: &Settings,
 ) -> Image {
-    Image {
-        width,
-        height,
-        rgb: render_rows(scene, camera, (width, height), 0..height, settings),
-    }
+    let image = Mutex::new(Image::new(width, height));
+    render_tiles(scene, camera, (width, height), settings, |news| {
+        if let Progress::Done(tile, rgb) = news {
+            image
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .put_tile(tile, &rgb);
+        }
+        true
+    });
+    image.into_inner().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]
@@ -180,15 +259,65 @@ mod tests {
     }
 
     #[test]
-    fn rows_fit_together() {
-        let (scene, cam) = sphere_scene(ObjectMaterial::with_color([0.2, 0.8, 0.2]));
-        let whole = render(&scene, &cam, (16, 12), &quick());
-        let mut pieced = Image::new(16, 12);
-        for y in (0..12).step_by(5) {
-            let rows = render_rows(&scene, &cam, (16, 12), y..y + 5, &quick());
-            pieced.put_rows(y, &rows);
+    fn tiles_cover_the_image_once_from_the_middle_out() {
+        for size in [(200u32, 130u32), (48, 48), (1, 97)] {
+            let mut seen = vec![0; (size.0 * size.1) as usize];
+            for t in tiles(size) {
+                for y in t.y..t.y + t.height {
+                    for x in t.x..t.x + t.width {
+                        seen[(y * size.0 + x) as usize] += 1;
+                    }
+                }
+            }
+            assert!(seen.iter().all(|&n| n == 1), "{size:?}");
         }
-        assert_eq!(pieced, whole);
+        let first = tiles((480, 480))[0];
+        assert!((192..=240).contains(&first.x) && (192..=240).contains(&first.y));
+        assert!(tiles((0, 10)).is_empty());
+    }
+
+    #[test]
+    fn the_tiles_make_the_same_picture_as_one_pixel_at_a_time() {
+        let (scene, cam) = sphere_scene(ObjectMaterial::with_color([0.2, 0.8, 0.2]));
+        let size = (70, 53);
+        let img = render(&scene, &cam, size, &quick());
+        for y in 0..size.1 {
+            for x in 0..size.0 {
+                let want = render_pixel(&scene, &cam, size, (x, y), &quick());
+                assert_eq!(img.pixel(x, y), want, "{x},{y}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_tile_is_reported_started_then_done_and_it_can_be_stopped() {
+        let (scene, cam) = sphere_scene(ObjectMaterial::default());
+        let size = (200, 150);
+        let log = Mutex::new(Vec::new());
+        with_threads(3, || {
+            render_tiles(&scene, &cam, size, &quick(), |news| {
+                log.lock().unwrap().push(news);
+                true
+            });
+        });
+        let log = log.into_inner().unwrap();
+        for tile in tiles(size) {
+            let started = log.iter().position(|p| *p == Progress::Started(tile));
+            let done = log
+                .iter()
+                .position(|p| matches!(p, Progress::Done(t, _) if *t == tile));
+            assert!(started.unwrap() < done.unwrap(), "{tile:?}");
+        }
+        assert_eq!(log.len(), 2 * tiles(size).len());
+        // Told to stop, each thread gives up at once.
+        let calls = AtomicUsize::new(0);
+        with_threads(3, || {
+            render_tiles(&scene, &cam, size, &quick(), |_| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                false
+            });
+        });
+        assert!(calls.into_inner() <= 3);
     }
 
     #[test]
@@ -298,6 +427,15 @@ mod tests {
     fn an_empty_image_is_fine() {
         let (scene, cam) = sphere_scene(ObjectMaterial::default());
         assert!(render(&scene, &cam, (0, 0), &quick()).rgb.is_empty());
-        assert!(render_rows(&scene, &cam, (4, 4), 10..20, &quick()).is_empty());
+        // A tile hanging off the image is trimmed.
+        let mut img = Image::new(4, 4);
+        let tile = Tile {
+            x: 3,
+            y: 3,
+            width: 2,
+            height: 2,
+        };
+        img.put_tile(tile, &[9; 12]);
+        assert_eq!((img.pixel(3, 3), img.pixel(2, 3)), ([9; 3], [0; 3]));
     }
 }

@@ -4,10 +4,12 @@
 //! selection highlight) or the ray tracer (`vybe-render`, Bryce's shading; slower).
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 use vybe_core::camera::Camera;
+use vybe_render::{Progress, Tile};
 
 use crate::app::App;
 use crate::document::Command;
@@ -47,28 +49,130 @@ pub struct Export {
     pub dir: Option<PathBuf>,
     /// An image being rendered or written in the background.
     writing: Option<Job>,
-    /// What the last export wrote, until the dialog saying so is closed.
-    finished: Option<String>,
+    /// The one that just finished, still shown until it's closed.
+    finished: Option<Job>,
+}
+
+/// A small copy of the picture being exported, filled in as it's rendered.
+struct Preview {
+    /// The exported image's size.
+    full: [u32; 2],
+    size: [u32; 2],
+    rgb: Vec<u8>,
+    texture: Option<egui::TextureHandle>,
+    /// Changed since the texture was last brought up to date.
+    stale: bool,
+}
+
+/// The largest picture of `full`'s shape that fits in `room`, never larger than `full`.
+fn preview_size([w, h]: [u32; 2], [room_w, room_h]: [u32; 2]) -> [u32; 2] {
+    let (w, h) = (w.max(1), h.max(1));
+    let scale = (f64::from(room_w) / f64::from(w))
+        .min(f64::from(room_h) / f64::from(h))
+        .min(1.0);
+    [w, h].map(|side| ((f64::from(side) * scale).round() as u32).max(1))
+}
+
+impl Preview {
+    fn new(full: [u32; 2]) -> Self {
+        let size = preview_size(full, theme::EXPORT_PREVIEW);
+        let empty = theme::EXPORT_PREVIEW_EMPTY;
+        let pixels = size[0] as usize * size[1] as usize;
+        Self {
+            full,
+            size,
+            rgb: [empty.r(), empty.g(), empty.b()].repeat(pixels),
+            texture: None,
+            stale: true,
+        }
+    }
+
+    /// Takes in the part of the picture at `tile`, `channels` bytes to a pixel, RGB first.
+    fn put(&mut self, tile: Tile, pixels: &[u8], channels: usize) {
+        // The preview pixels along one side whose middles fall in `from..from + len`.
+        let span = |from: u32, len: u32, small: u32, full: u32| {
+            let (small64, full) = (u64::from(small), u64::from(full.max(1)));
+            let first = (u64::from(from) * small64 / full) as u32;
+            let last = (u64::from(from + len) * small64 / full) as u32 + 1;
+            (first..last.min(small)).filter_map(move |p| {
+                let at = ((2 * u64::from(p) + 1) * full / (2 * small64)) as u32;
+                (from..from + len).contains(&at).then_some((p, at - from))
+            })
+        };
+        let [w, h] = self.size;
+        for (py, y) in span(tile.y, tile.height, h, self.full[1]) {
+            for (px, x) in span(tile.x, tile.width, w, self.full[0]) {
+                let from = (y as usize * tile.width as usize + x as usize) * channels;
+                let to = (py as usize * w as usize + px as usize) * 3;
+                if let Some(rgb) = pixels.get(from..from + 3) {
+                    self.rgb[to..to + 3].copy_from_slice(rgb);
+                    self.stale = true;
+                }
+            }
+        }
+    }
+
+    fn texture(&mut self, ctx: &egui::Context) -> &egui::TextureHandle {
+        let size = self.size.map(|side| side as usize);
+        let image = || egui::ColorImage::from_rgb(size, &self.rgb);
+        let texture = self.texture.get_or_insert_with(|| {
+            self.stale = false;
+            ctx.load_texture("export-preview", image(), egui::TextureOptions::LINEAR)
+        });
+        if std::mem::take(&mut self.stale) {
+            texture.set(image(), egui::TextureOptions::LINEAR);
+        }
+        texture
+    }
 }
 
 /// An export under way.
 struct Job {
     task: Task<Step>,
     name: String,
-    /// How much is rendered, 0..1.
-    rendered: f32,
+    /// Pixels ray traced so far.
+    done: u64,
     saving: bool,
     started: Instant,
+    /// How long it took, once the file is written.
+    took: Option<Duration>,
+    preview: Preview,
 }
 
 impl Job {
-    fn new(name: String, task: Task<Step>) -> Self {
+    fn new(name: String, size: [u32; 2], task: Task<Step>) -> Self {
         Self {
             task,
             name,
-            rendered: 0.0,
+            done: 0,
             saving: false,
             started: Instant::now(),
+            took: None,
+            preview: Preview::new(size),
+        }
+    }
+
+    /// Marks the file as written.
+    fn finish(&mut self) {
+        (self.saving, self.took) = (false, Some(self.started.elapsed()));
+    }
+
+    fn title(&self) -> &'static str {
+        match (self.took, self.saving) {
+            (Some(_), _) => "Export complete",
+            (None, true) => "Saving image",
+            (None, false) => "Exporting image",
+        }
+    }
+
+    /// How much is rendered, 0..1.
+    fn rendered(&self) -> f32 {
+        let [w, h] = self.preview.full;
+        let all = (u64::from(w) * u64::from(h)).max(1);
+        if self.saving || self.took.is_some() {
+            1.0
+        } else {
+            (self.done as f64 / all as f64).min(1.0) as f32
         }
     }
 
@@ -77,8 +181,11 @@ impl Job {
         loop {
             match self.task.poll() {
                 Status::Running => return None,
-                Status::Sent(Step::Rendered(done)) => self.rendered = done,
-                Status::Sent(Step::Saving) => (self.rendered, self.saving) = (1.0, true),
+                Status::Sent(Step::Tile(tile, rgb)) => {
+                    self.done += u64::from(tile.width) * u64::from(tile.height);
+                    self.preview.put(tile, &rgb, 3);
+                }
+                Status::Sent(Step::Saving) => self.saving = true,
                 Status::Sent(Step::Done(result)) => return Some(result),
                 Status::Ended => {
                     return Some(Err("Exporting the image failed unexpectedly.".into()));
@@ -90,15 +197,24 @@ impl Job {
 
 /// What an export's worker reports.
 enum Step {
-    Rendered(f32),
+    /// A ray traced part of the picture, RGB.
+    Tile(Tile, Vec<u8>),
     Saving,
     Done(Result<String, String>),
 }
 
-/// Rows ray traced between progress reports.
-const BAND: u32 = 8;
 /// How often the progress dialog's clock is redrawn.
 const CLOCK_TICK: Duration = Duration::from_millis(500);
+
+/// "5 s", or "2 min 05 s".
+fn clock(elapsed: Duration) -> String {
+    let s = elapsed.as_secs();
+    if s < 60 {
+        format!("{s} s")
+    } else {
+        format!("{} min {:02} s", s / 60, s % 60)
+    }
+}
 
 /// Ray traces `size` pixels and saves them, reporting as it goes. Stops early, writing
 /// nothing, once nobody is listening.
@@ -110,29 +226,24 @@ fn ray_trace_to(
     path: &Path,
 ) {
     let settings = vybe_render::Settings::default();
-    let mut image = vybe_render::Image::new(w, h);
-    for y in (0..h).step_by(BAND as usize) {
-        let end = (y + BAND).min(h);
-        if !sink.alive() {
-            return;
+    let image = Mutex::new(vybe_render::Image::new(w, h));
+    vybe_render::render_tiles(scene, camera, (w, h), &settings, |news| {
+        if let Progress::Done(tile, rgb) = news {
+            image
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .put_tile(tile, &rgb);
+            sink.send(Step::Tile(tile, rgb));
         }
-        let rows = vybe_render::render_rows(scene, camera, (w, h), y..end, &settings);
-        image.put_rows(y, &rows);
-        sink.send(Step::Rendered(end as f32 / h as f32));
+        sink.alive()
+    });
+    if !sink.alive() {
+        return;
     }
+    let image = image.into_inner().unwrap_or_else(|e| e.into_inner());
     if sink.send(Step::Saving) {
         let image = crate::render::to_rgba(&image);
         sink.send(Step::Done(save(path, &image)));
-    }
-}
-
-/// "5 s", or "2 min 05 s".
-fn clock(elapsed: Duration) -> String {
-    let s = elapsed.as_secs();
-    if s < 60 {
-        format!("{s} s")
-    } else {
-        format!("{} min {:02} s", s / 60, s % 60)
     }
 }
 
@@ -189,64 +300,109 @@ impl Export {
     pub fn busy(&self) -> bool {
         self.writing.is_some()
     }
+}
 
-    /// The running export's name and how far it is (unknown while saving).
-    pub fn progress(&self) -> Option<(&'static str, Option<f32>)> {
-        self.writing
-            .as_ref()
-            .map(|j| ("Exporting", (!j.saving).then_some(j.rendered)))
-    }
+/// What the export dialog shows of `job`, running or finished. True once its button
+/// (Cancel, then Close) is clicked.
+fn progress_dialog(ui: &mut egui::Ui, job: &mut Job) -> bool {
+    ui.set_width(theme::EXPORT_WIDTH);
+    let room = egui::vec2(
+        theme::EXPORT_PREVIEW[0] as f32,
+        theme::EXPORT_PREVIEW[1] as f32,
+    );
+    ui.horizontal_top(|ui| {
+        // The picture so far on the left, in a frame that doesn't depend on its shape.
+        let (frame, _) = ui.allocate_exact_size(room, egui::Sense::hover());
+        let [pw, ph] = job.preview.size.map(|side| side as f32);
+        let scale = (room.x / pw).min(room.y / ph);
+        let shown = egui::Rect::from_center_size(frame.center(), egui::vec2(pw, ph) * scale);
+        let whole = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+        let texture = job.preview.texture(ui.ctx()).id();
+        ui.painter()
+            .rect_filled(frame, theme::SPACE_S, theme::EXPORT_PREVIEW_EMPTY);
+        ui.painter()
+            .image(texture, shown, whole, egui::Color32::WHITE);
+        ui.add_space(theme::SPACE_L);
+
+        let side = egui::vec2(ui.available_width(), room.y);
+        let down = egui::Layout::top_down(egui::Align::Min);
+        ui.allocate_ui_with_layout(side, down, |ui| {
+            ui.set_min_size(side);
+            progress_details(ui, job)
+        })
+        .inner
+    })
+    .inner
+}
+
+/// The column beside the picture: what's being written at the top, how far it is and the
+/// button at the bottom.
+fn progress_details(ui: &mut egui::Ui, job: &Job) -> bool {
+    ui.heading(job.title());
+    ui.add_space(theme::SPACE_S);
+    ui.label(&job.name);
+    let [w, h] = job.preview.full;
+    ui.weak(format!("{w} × {h}"));
+
+    // Stacked from the bottom up: button, then the figures. The picture itself shows the
+    // progress.
+    ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+        let row = egui::vec2(ui.available_width(), theme::EXPORT_BUTTON.y);
+        let right = egui::Layout::right_to_left(egui::Align::Center);
+        let clicked = ui
+            .allocate_ui_with_layout(row, right, |ui| {
+                // A file being written is seen through.
+                let label = match job.took {
+                    Some(_) => "Close",
+                    None => "Cancel",
+                };
+                let button = egui::Button::new(label).min_size(theme::EXPORT_BUTTON);
+                ui.add_enabled(!job.saving, button).clicked()
+            })
+            .inner;
+        ui.add_space(theme::SPACE_L);
+        let done = job.rendered();
+        ui.weak(match job.took {
+            Some(took) => format!("Took {}", clock(took)),
+            None => format!("{} elapsed", clock(job.started.elapsed())),
+        });
+        let percent = format!("{:.0}%", done * 100.0);
+        ui.label(egui::RichText::new(percent).size(theme::FONT_EXPORT_PERCENT));
+        clicked
+    })
+    .inner
 }
 
 impl App {
-    /// The dialog over everything while an image is exported, and the one saying it's done.
+    /// The dialog over everything while an image is exported, which stays to say it's done.
     fn export_progress(&mut self, ctx: &egui::Context) {
-        let mut cancel = false;
-        if let Some(job) = &self.export.writing {
+        let running = self.export.writing.is_some();
+        let Some(job) = self
+            .export
+            .writing
+            .as_mut()
+            .or(self.export.finished.as_mut())
+        else {
+            return;
+        };
+        if running {
             ctx.request_repaint_after(CLOCK_TICK);
-            egui::Modal::new(egui::Id::unique("export-progress")).show(ctx, |ui| {
-                ui.set_width(theme::DIALOG_WIDTH);
-                ui.heading(format!("Exporting {}", job.name));
-                ui.add_space(theme::SPACE_M);
-                if job.saving {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label("Saving the file…");
-                    });
-                } else {
-                    ui.add(egui::ProgressBar::new(job.rendered).show_percentage());
-                }
-                ui.weak(format!("{} elapsed", clock(job.started.elapsed())));
-                ui.add_space(theme::SPACE_L);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // A file being written is seen through.
-                    cancel = ui
-                        .add_enabled(!job.saving, egui::Button::new("Cancel"))
-                        .clicked();
-                });
-            });
         }
-        if cancel {
+        let mut clicked = false;
+        let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(theme::EXPORT_MARGIN);
+        let modal = egui::Modal::new(egui::Id::unique("export-progress")).frame(frame);
+        let modal = modal.show(ctx, |ui| {
+            clicked = progress_dialog(ui, job);
+        });
+        if !running {
+            let enter = ctx.input(|i| i.key_pressed(egui::Key::Enter));
+            if clicked || enter || modal.should_close() {
+                self.export.finished = None;
+            }
+        } else if clicked {
             // Dropping the task stops the render.
             self.export.writing = None;
             self.ui_state.status = "Export cancelled".into();
-        }
-        let Some(message) = &self.export.finished else {
-            return;
-        };
-        let mut close = false;
-        let modal = egui::Modal::new(egui::Id::unique("export-done")).show(ctx, |ui| {
-            ui.set_width(theme::DIALOG_WIDTH);
-            ui.heading("Export complete");
-            ui.add_space(theme::SPACE_M);
-            ui.label(message);
-            ui.add_space(theme::SPACE_L);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                close = ui.button("OK").clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter));
-            });
-        });
-        if close || modal.should_close() {
-            self.export.finished = None;
         }
     }
 
@@ -322,13 +478,19 @@ impl App {
     /// The Export Image dialog, plus finishing background writes.
     pub(crate) fn export_frame(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         if let Some(outcome) = self.export.writing.as_mut().and_then(Job::poll) {
-            self.export.writing = None;
+            let job = self.export.writing.take();
             match outcome {
                 Ok(message) => {
-                    self.ui_state.status = message.clone();
-                    self.export.finished = Some(message);
+                    self.ui_state.status = message;
+                    self.export.finished = job.map(|mut job| {
+                        job.finish();
+                        job
+                    });
                 }
-                Err(e) => self.file.error = Some(e),
+                Err(e) => {
+                    self.ui_state.status.clear();
+                    self.file.error = Some(e);
+                }
             }
         }
         self.export_progress(ctx);
@@ -479,7 +641,7 @@ impl App {
                     ray_trace_to(&sink, &scene, &camera, (size[0], size[1]), &path);
                 });
             });
-            self.export.writing = Some(Job::new(name, task));
+            self.export.writing = Some(Job::new(name, size, task));
             return;
         }
         let view = View {
@@ -499,8 +661,18 @@ impl App {
             }
         };
         self.ui_state.status = format!("Exporting {name}…");
+        let mut preview = Preview::new([image.width, image.height]);
+        let all = Tile {
+            x: 0,
+            y: 0,
+            width: image.width,
+            height: image.height,
+        };
+        preview.put(all, &image.rgba, 4);
+        let size = preview.full;
         let task = Task::run(ctx, move || Step::Done(save(&path, &image)));
-        let mut job = Job::new(name, task);
+        let mut job = Job::new(name, size, task);
+        job.preview = preview;
         job.saving = true;
         self.export.writing = Some(job);
     }
@@ -633,7 +805,7 @@ mod tests {
         let task = Task::spawn(&ctx, move |sink| {
             ray_trace_to(&sink, &scene, &Camera::default(), (w, h), &path);
         });
-        Job::new("out.png".into(), task)
+        Job::new("out.png".into(), [w, h], task)
     }
 
     #[test]
@@ -641,16 +813,48 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vybe-export-job-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("out.png");
-        // Not a whole number of bands.
+        // Not a whole number of tiles.
         let mut job = render_job(path.clone(), (20, 21));
+        assert_eq!(job.rendered(), 0.0);
         let message = run(&mut job).unwrap();
         assert!(message.contains("20 × 21"), "{message}");
-        assert_eq!((job.rendered, job.saving), (1.0, true));
+        assert_eq!((job.rendered(), job.title()), (1.0, "Saving image"));
+        job.finish();
+        assert_eq!((job.rendered(), job.title()), (1.0, "Export complete"));
+        assert!(job.took.is_some() && !job.saving);
+        // Every pixel arrived, in the bar and in the preview.
+        assert_eq!((job.done, job.preview.size), (20 * 21, [20, 21]));
         assert!(path.exists());
         // A file that can't be written is reported.
         let mut job = render_job(dir.join("missing").join("out.png"), (16, 16));
         assert!(run(&mut job).is_err());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_preview_fits_its_room_without_growing() {
+        assert_eq!(preview_size([3840, 2160], [480, 270]), [480, 270]);
+        assert_eq!(preview_size([1000, 2000], [480, 270]), [135, 270]);
+        assert_eq!(preview_size([64, 32], [480, 270]), [64, 32]);
+        assert_eq!(preview_size([100_000, 1], [480, 270]), [480, 1]);
+    }
+
+    #[test]
+    fn tiles_fill_the_whole_preview_and_only_their_own_part() {
+        let full = [1001, 777];
+        let mut preview = Preview::new(full);
+        let empty = preview.rgb.clone();
+        let tiles = vybe_render::tiles((full[0], full[1]));
+        let red = |t: &Tile| [200, 0, 0].repeat((t.width * t.height) as usize);
+        preview.put(tiles[0], &red(&tiles[0]), 3);
+        let painted = preview.rgb.chunks(3).filter(|p| *p == [200, 0, 0]).count();
+        assert!(painted > 0 && painted < empty.len() / 30, "{painted}");
+        for t in &tiles {
+            preview.put(*t, &red(t), 3);
+        }
+        assert!(preview.rgb.chunks(3).all(|p| p == [200, 0, 0]));
+        // Too few bytes are left out, not a crash.
+        preview.put(tiles[0], &[1, 2], 3);
     }
 
     #[test]

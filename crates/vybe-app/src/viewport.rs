@@ -453,21 +453,18 @@ impl App {
                 theme::TEXT_MUTED,
             );
         }
-        // A render covers the live view as its rows come in.
-        if let Some(r) = &self.ui_state.render
-            && let Some(tex) = r.texture()
-        {
-            let f = r.progress();
-            let shown = egui::Rect::from_min_max(
-                rect.min,
-                egui::pos2(rect.max.x, rect.min.y + rect.height() * f),
-            );
-            ui.painter().image(
-                tex.id(),
-                shown,
-                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, f)),
-                egui::Color32::WHITE,
-            );
+        // A render's finished tiles cover the live view as they arrive.
+        if let Some(r) = &self.ui_state.render {
+            let painter = ui.painter_at(rect);
+            let whole = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+            painter.image(r.texture().id(), rect, whole, egui::Color32::WHITE);
+            let scale =
+                rect.size() / egui::vec2(r.image.width.max(1) as f32, r.image.height.max(1) as f32);
+            for t in &r.active {
+                let min = rect.min + egui::vec2(t.x as f32, t.y as f32) * scale;
+                let size = egui::vec2(t.width as f32, t.height as f32) * scale;
+                tile_marker(&painter, egui::Rect::from_min_size(min, size));
+            }
         }
         let hint = if self.file.capturing() {
             ""
@@ -499,6 +496,22 @@ impl App {
     fn pan_by(&mut self, ctx: &egui::Context, delta: egui::Vec2) {
         let lift = ctx.input(|i| i.modifiers.shift);
         mouse_pan(&mut self.doc.camera, delta * self.settings.pan_speed, lift);
+    }
+}
+
+/// Brackets the corners of a tile being rendered.
+fn tile_marker(painter: &egui::Painter, tile: egui::Rect) {
+    let tile = tile.shrink(1.0);
+    let arm = tile.width().min(tile.height()) * 0.25;
+    let stroke = egui::Stroke::new(theme::TILE_MARKER_WIDTH, theme::TILE_MARKER);
+    for (corner, x, y) in [
+        (tile.left_top(), arm, arm),
+        (tile.right_top(), -arm, arm),
+        (tile.left_bottom(), arm, -arm),
+        (tile.right_bottom(), -arm, -arm),
+    ] {
+        painter.line_segment([corner, corner + egui::vec2(x, 0.0)], stroke);
+        painter.line_segment([corner, corner + egui::vec2(0.0, y)], stroke);
     }
 }
 

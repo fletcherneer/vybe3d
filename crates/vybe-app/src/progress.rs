@@ -106,8 +106,6 @@ impl App {
         let realtime = ui.input(|i| i.pointer.any_down());
         let work = if let Some(j) = &self.progress.job {
             Some((j.label.as_str(), None))
-        } else if let Some((name, fraction)) = self.export.progress() {
-            Some((name, fraction))
         } else if let Some(r) = self.ui_state.render.as_ref().filter(|r| r.rendering()) {
             Some(("Rendering", Some(r.progress())))
         } else {

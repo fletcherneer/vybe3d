@@ -102,12 +102,12 @@ crates/
                channel + repaint; dropping it tells the worker to stop): use it for any new async job.
                progress.rs is the bar in the status strip: it shows only for work longer than SHOW_AFTER
                (never for plain clicks); slow actions go through `App::start_job`, which runs them in a
-               Task with input locked. Export has its own modal with Cancel.
+               Task with input locked. Export has its own modal (live preview filling in as the progress, percentage, Cancel) and nothing in the status strip.
                document.rs is the File workflow (New/Open/Open Recent/Save/Save As/Revert, save-changes
                prompt, native dialogs via rfd, thumbnail from a viewport screenshot); export.rs is File →
                Export Image (PNG via `renderer::render_image`: off-screen render at any size + readback;
                `--export FILE --size WxH [--render]` renders and quits, handy for testing); render.rs is
-               Render (Ctrl+R): vybe-render in a Task, band by band, shown over the viewport until the
+               Render (Ctrl+R): vybe-render in a Task, tile by tile (`render_tiles`, one tile per thread), shown over the viewport until the
                scene or camera changes; settings.rs is the user's preferences
                (`settings.json` in the config folder, edited in ui/preferences.rs, applied by
                `App::apply_settings`); recovery.rs autosaves unsaved work and offers it after a crash;

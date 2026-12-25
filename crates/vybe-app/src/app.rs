@@ -752,7 +752,7 @@ impl eframe::App for App {
         let lib = &mut self.library;
         lib.textures
             .update(&ctx, &self.doc.scene, &lib.materials, false);
-        self.render_frame(&ctx);
+        self.render_frame();
 
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
         egui::Panel::bottom("status").show(ui, |ui| {

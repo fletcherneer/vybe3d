@@ -24,6 +24,9 @@ pub const WELL: Color32 = Color32::from_rgb(32, 32, 36);
 pub const SHADE: Color32 = Color32::from_black_alpha(120);
 /// The viewport when there's no GPU picture to show.
 pub const VIEWPORT_EMPTY: Color32 = Color32::from_gray(30);
+/// The corners drawn round each tile being rendered.
+pub const TILE_MARKER: Color32 = Color32::from_gray(150);
+pub const TILE_MARKER_WIDTH: f32 = 2.0;
 
 // ------------------------------------------------------------------ rows and lines
 
@@ -98,6 +101,15 @@ pub const SPACE_L: f32 = 12.0;
 /// The progress bar in the status strip.
 pub const PROGRESS_WIDTH: f32 = 220.0;
 pub const PROGRESS_HEIGHT: f32 = 10.0;
+/// The dialog shown while an image is exported: its width, the frame (pixels) for the
+/// picture so far and its colour before the picture arrives, the margin, button and
+/// percentage.
+pub const EXPORT_WIDTH: f32 = 700.0;
+pub const EXPORT_PREVIEW: [u32; 2] = [448, 252];
+pub const EXPORT_MARGIN: i8 = 18;
+pub const EXPORT_PREVIEW_EMPTY: Color32 = Color32::from_gray(18);
+pub const EXPORT_BUTTON: egui::Vec2 = egui::vec2(96.0, 28.0);
+pub const FONT_EXPORT_PERCENT: f32 = 22.0;
 
 /// The Material Lab: its preview (and the pixels rendered for it), its controls' size, its
 /// texture pickers, and where it first opens.
