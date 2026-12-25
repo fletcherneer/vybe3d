@@ -12,8 +12,8 @@ struct Globals {
     cam_right: vec4<f32>,  // w = aspect
     cam_up: vec4<f32>,     // w = time
     sun_dir: vec4<f32>,    // w = sun intensity
-    sun_color: vec4<f32>,  // disc colour
-    halo_color: vec4<f32>,
+    sun_color: vec4<f32>,  // disc colour; w = disc radius (radians)
+    halo_color: vec4<f32>, // the glow around the sun; w = its exponent, 0 without a sky
     horizon: vec4<f32>,    // horizon colour for the current sky mode (computed on the CPU)
     dome: vec4<f32>,       // zenith colour for the current sky mode
     ambient: vec4<f32>,    // w = ambient intensity
@@ -99,32 +99,87 @@ fn cloud_density(d: vec3<f32>, height: f32, scale: f32, cover: f32, soft: f32) -
     return smoothstep(1.0 - cover, 1.0 - cover + soft, n) * smoothstep(0.0, 0.15, d.y);
 }
 
-/// How much haze colour replaces the sky looking `up` (sine of the elevation): grows with the
-/// path length through the haze, and with the square of the amount. Fitted to Bryce's preset
-/// thumbnails (light haze barely tints; haze above ~2 owns the horizon and tints the zenith).
-fn haze_weight(up: f32) -> f32 {
+/// World units per Bryce unit, which haze and fog are measured in.
+const BRYCE_UNIT: f32 = 10.0;
+
+/// How much of the haze colour replaces each channel over `dist` Bryce units. The same as
+/// `vybe_render::sky` (docs/formats/sky.md): keep the two together.
+fn haze_weights(dist: f32) -> vec3<f32> {
     let h = g.haze.w;
-    return 1.0 - exp(-h * h * 0.035 / max(up, 0.03));
+    let past = max(dist - 4.8828125, 0.0);
+    let over = max(390.625 - h * 76.171875, 1.0);
+    let bright = (g.haze.x + g.haze.y + g.haze.z) / 3.0;
+    let height = 4.0 * abs(g.sun_dir.y);
+    let k = vec3<f32>(
+        1.0 + (max(2.0 - height, 0.5) - 1.0) * bright,
+        1.0,
+        1.0 + (max(height, 0.5) - 1.0) * bright,
+    ) * (1.0 - exp(-2.4 * h));
+    return 1.0 - exp(-k * (past / over));
 }
 
-/// Haze lit from behind: looking towards a low sun, even light haze glows in its colour
-/// (Bryce's sunset presets are mostly haze colour around the sun).
-fn haze_glow(d: vec3<f32>) -> f32 {
-    let toward = max(dot(d, g.sun_dir.xyz), 0.0);
-    let low_sun = 1.0 - smoothstep(0.0, 0.5, g.sun_dir.y);
-    return clamp(g.haze.w * 1.6, 0.0, 1.0) * pow(toward, 3.0) * low_sun * step(0.0, g.sun_dir.y + 0.1);
+/// Height fog, then distance haze, for `c` seen `dist` world units away along `d`.
+fn atmosphere(c0: vec3<f32>, d: vec3<f32>, dist0: f32) -> vec3<f32> {
+    var c = c0;
+    var dist = min(dist0 / BRYCE_UNIT, 1.0e9);
+    let fog_height = g.extra.x;
+    if (g.fog.w > 0.0 && fog_height > 0.0 && dist > 0.390625) {
+        let eye = g.cam_pos.y / BRYCE_UNIT;
+        let near = max(1.0 - (eye + 0.390625 * d.y) / fog_height, 0.0);
+        let far = max(1.0 - (eye + dist * d.y) / fog_height, 0.0);
+        let thick = (near + far) / 2.0 * (dist - 0.390625) * min(g.fog.w / 0.1, 1.0);
+        let solid = mix(19.53125, 1.0, g.fog.w);
+        c = mix(c, g.fog.rgb, clamp(thick / solid, 0.0, 1.0));
+    }
+    if (g.haze.w > 0.0) {
+        if (d.y > 0.0) {
+            dist = min(dist, g.clouds.w / (2.0 * d.y));
+        }
+        c += (g.haze.rgb - c) * haze_weights(dist);
+    }
+    return c;
+}
+
+/// What surfaces see of the sky low down. Not `g.horizon`: under a Bryce sky that is only the
+/// glow haze brings in, deep red at sunset.
+fn pale_horizon() -> vec3<f32> {
+    return mix(mix(g.dome.rgb, g.horizon.rgb, 0.2), vec3<f32>(1.0), 0.15);
+}
+
+/// The cloudless sky under Bryce's sun glow.
+fn glowing(d: vec3<f32>) -> vec3<f32> {
+    let cosine = dot(d, g.sun_dir.xyz);
+    let toward = clamp((cosine + 1.0) / 2.0, 0.0, 1.0);
+    let hazy = clamp(g.haze.w * 0.2, 0.0, 1.0) * 0.5;
+    let low = clamp(1.0 - abs(d.y), 0.0, 1.0);
+    var c = mix(g.dome.rgb, g.horizon.rgb, min(hazy * low * low, 1.0));
+    c = mix(c, g.halo_color.rgb, pow(toward, g.halo_color.w));
+    if (cosine < min(cos(g.sun_color.w), 0.999403)) {
+        c = mix(c, g.sun_color.rgb, pow(toward * toward, 170.0));
+    } else {
+        c = g.sun_color.rgb + 0.305;
+    }
+    c *= 0.7 + 0.5 * toward;
+    let e = g.sun_dir.y;
+    let weight = pow(1.0 - toward, 2.0 * g.halo_color.w)
+        * exp(-10.0 * max(g.dome.r, max(g.dome.g, g.dome.b)));
+    return mix(c, vec3<f32>(-0.5, -0.5, -0.625) * e, weight);
 }
 
 fn sky_color(d: vec3<f32>) -> vec3<f32> {
     let up = clamp(d.y, 0.0, 1.0);
+    // The sky is hazed as if it were half the cloud height away.
+    let dist = g.clouds.w / (2.0 * abs(d.y)) * BRYCE_UNIT;
     if (g.wash.w > 0.5) {
-        // Atmosphere Off: a flat background; haze still blends its colour in.
-        return mix(g.dome.rgb, g.haze.rgb, haze_weight(up));
+        // Atmosphere Off: a flat background.
+        return atmosphere(g.dome.rgb, d, dist);
     }
-    // Bryce's horizon colour is a thin band right at the horizon.
-    var c = mix(g.horizon.rgb, g.dome.rgb, 1.0 - exp(-up * 20.0));
-    let haze = max(haze_weight(up), haze_glow(d));
-    c = mix(c, g.haze.rgb, haze);
+    var c: vec3<f32>;
+    if (g.halo_color.w > 0.0) {
+        c = glowing(d);
+    } else {
+        c = mix(g.horizon.rgb, g.dome.rgb, 1.0 - exp(-up * 20.0));
+    }
 
     if (d.y > 0.01 && g.clouds.x > -1.0) {
         let cover = clamp(0.5 + g.clouds.x * 0.25, 0.0, 1.0);
@@ -132,34 +187,22 @@ fn sky_color(d: vec3<f32>) -> vec3<f32> {
         if (has_layer(2.0)) {
             // Stratus: a high, thin, stretched layer.
             let s = cloud_density(d * vec3<f32>(0.35, 1.0, 1.0), g.clouds.w * 70.0, 0.0012 + 0.003 * g.clouds.y, cover * 0.8, 0.5);
-            c = mix(c, mix(g.stratus.rgb * lit, g.haze.rgb, haze * 0.6), s * 0.6);
+            c = mix(c, g.stratus.rgb * lit, s * 0.6);
         }
         if (has_layer(1.0)) {
             let s = cloud_density(d, g.clouds.w * 40.0, 0.0005 + 0.002 * g.clouds.y, cover, 0.25 + 0.1 * abs(g.clouds.z));
-            // Clouds sit in front of most of the haze.
-            c = mix(c, mix(g.cumulus.rgb * lit, g.haze.rgb, haze * 0.6), s);
+            c = mix(c, g.cumulus.rgb * lit, s);
         }
+    }
+    c = atmosphere(c, d, dist);
+    if (g.halo_color.w > 0.0) {
+        return c;
     }
     c += g.wash.rgb * 0.08;
 
     let ang = acos(clamp(dot(d, g.sun_dir.xyz), -1.0, 1.0));
     c += g.halo_color.rgb * exp(-ang * 14.0) * 0.25;
     c = mix(c, g.sun_color.rgb * 1.5, smoothstep(0.022, 0.016, ang));
-    return c;
-}
-
-/// Haze with distance, then height fog. `y` is the world height of the shaded point.
-fn atmosphere(c0: vec3<f32>, dist: f32, y: f32) -> vec3<f32> {
-    var c = c0;
-    // Distant ground fades into the sky colour at the horizon.
-    let hz = 1.0 - exp(-dist * (0.0005 + g.haze.w * g.haze.w * 0.0012));
-    let far = mix(g.horizon.rgb, g.haze.rgb, haze_weight(0.0));
-    c = mix(c, far, hz);
-    if (g.fog.w > 0.0) {
-        let fh = max(g.extra.x * 20.0, 1.0);
-        let f = g.fog.w * exp(-max(y, 0.0) / fh) * (1.0 - exp(-min(dist, 4000.0) * 0.002));
-        c = mix(c, g.fog.rgb, clamp(f, 0.0, 1.0));
-    }
     return c;
 }
 
@@ -188,7 +231,7 @@ fn sun_visibility(p: vec3<f32>, n: vec3<f32>) -> f32 {
 fn irradiance(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     let ndl = max(dot(n, g.sun_dir.xyz), 0.0);
     let vis = sun_visibility(p, n);
-    let sky_fill = mix(g.horizon.rgb, g.dome.rgb, n.y * 0.5 + 0.5) * 0.15;
+    let sky_fill = mix(pale_horizon(), g.dome.rgb, n.y * 0.5 + 0.5) * 0.15;
     let ambient = g.ambient.rgb * g.ambient.w * 0.35 + sky_fill + g.wash.rgb * (1.0 - g.wash.w) * 0.15;
     return g.light.rgb * g.sun_dir.w * ndl * vis + ambient;
 }
@@ -202,7 +245,7 @@ fn environment(d: vec3<f32>) -> vec3<f32> {
     if (d.y >= 0.0) {
         return sky_color(d);
     }
-    return mix(vec3<f32>(0.55, 0.53, 0.5) * (g.light.rgb * g.sun_dir.w * max(g.sun_dir.y, 0.0) + 0.3), g.horizon.rgb, exp(d.y * 6.0));
+    return mix(vec3<f32>(0.55, 0.53, 0.5) * (g.light.rgb * g.sun_dir.w * max(g.sun_dir.y, 0.0) + 0.3), pale_horizon(), exp(d.y * 6.0));
 }
 
 fn tone(c: vec3<f32>) -> vec3<f32> {
@@ -246,16 +289,11 @@ fn sky_fs(in: SkyOut) -> SkyFrag {
         if (g.extra.y > 0.5) {
             col = mix(col, vec3<f32>(0.9, 0.9, 0.95), grid(hit.xz, dist) * 0.35);
         }
-        c = atmosphere(col, dist, 0.0);
+        c = atmosphere(col, d, dist);
         let clip = g.view_proj * vec4<f32>(hit, 1.0);
         out.depth = clamp(clip.z / clip.w, 0.0, 1.0);
     } else {
         c = sky_color(d);
-        if (g.fog.w > 0.0) {
-            // Looking out through the fog layer near the horizon.
-            let f = g.fog.w * exp(-max(g.cam_pos.y, 0.0) / max(g.extra.x * 20.0, 1.0)) * exp(-max(d.y, 0.0) * 8.0);
-            c = mix(c, g.fog.rgb, clamp(f, 0.0, 1.0));
-        }
     }
     out.color = vec4<f32>(tone(c), 1.0);
     return out;
@@ -420,7 +458,7 @@ fn mesh_fs(in: MeshOut) -> @location(0) vec4<f32> {
     if (obj.shine.y > 0.5 && g.extra.y > 0.5) {
         c = mix(c, vec3<f32>(0.9, 0.9, 0.95), grid(in.world.xz, dist) * 0.35);
     }
-    c = atmosphere(c, dist, in.world.y);
+    c = atmosphere(c, normalize(in.world - g.cam_pos.xyz), dist);
     if (obj.color.w > 0.5) {
         // An endless plane seen edge-on would be all rim: it gets a light, even tint instead.
         var rim = pow(1.0 - max(dot(n, view), 0.0), 2.5);

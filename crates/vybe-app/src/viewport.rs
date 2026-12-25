@@ -7,7 +7,6 @@ use glam::{Mat4, Vec3};
 use vybe_core::camera::Camera;
 use vybe_core::scene::ObjectId;
 use vybe_formats::Rgb;
-use vybe_formats::sky::SkyMode;
 
 use crate::app::App;
 use vybe_render::mapping::PictureFrame;
@@ -257,21 +256,27 @@ impl App {
         if let Some(cur) = &self.doc.scene.sky {
             let (s, sun) = (&cur.sky, &cur.sun);
             let rgb = |c: Rgb, w: f64| [c.0[0], c.0[1], c.0[2], w as f32];
-            let (zenith, horizon) = vybe_render::sky::palette(s, sd.y);
-            let off = s.mode() == SkyMode::AtmosphereOff;
+            // The same colours and amounts the ray tracer uses, but for the sun's tint on
+            // haze and fog.
+            let sky = vybe_render::sky::Background::new(cur);
+            let c4 = |c: Vec3, w: f32| [c.x, c.y, c.z, w];
             g.sun_dir[3] = sun.intensity as f32;
-            g.sun_color = rgb(sun.disc_color, 0.0);
-            g.halo_color = rgb(sun.halo_color, 0.0);
+            g.sun_color = c4(sky.sun_disc, sky.glow.map_or(0.0, |glow| glow.sun_radius));
+            g.halo_color = match sky.glow {
+                Some(glow) => c4(glow.color, glow.exponent),
+                None => c4(sky.sun_halo, 0.0),
+            };
             g.light = rgb(sun.light_color, 0.0);
-            g.horizon = rgb(horizon, 0.0);
-            g.dome = rgb(zenith, 0.0);
+            g.horizon = c4(sky.horizon, 0.0);
+            g.dome = c4(sky.zenith, 0.0);
+            let off = sky.flat;
             let (cumulus, stratus) = s.cloud_layers();
             let layers = u8::from(cumulus) | (u8::from(stratus) << 1);
             g.stratus = rgb(s.cirrus_color, f64::from(layers));
             g.wash = rgb(s.dome_color, if off { 1.0 } else { 0.0 });
             g.ambient = rgb(s.ambient_color, s.ambient_intensity);
-            g.haze = rgb(s.haze_color, s.haze_amount);
-            g.fog = rgb(s.fog_color, s.fog_amount);
+            g.haze = c4(sky.haze, sky.haze_amount);
+            g.fog = c4(sky.fog, sky.fog_amount);
             g.clouds = [
                 s.cloud_cover as f32,
                 s.cloud_frequency as f32,

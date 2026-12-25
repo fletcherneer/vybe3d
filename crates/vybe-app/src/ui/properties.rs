@@ -353,11 +353,25 @@ impl App {
         });
 
         section(ui, "Atmosphere", |ui| {
+            let atmosphere = |s: &vybe_formats::sky::Sky| {
+                (
+                    s.haze_amount,
+                    s.haze_color,
+                    s.fog_amount,
+                    s.fog_height,
+                    s.fog_color,
+                )
+            };
+            let before = atmosphere(s);
             slider(ui, "Haze", &mut s.haze_amount, 0.0..=5.0);
             color(ui, "Haze colour", &mut s.haze_color);
             slider(ui, "Fog", &mut s.fog_amount, 0.0..=1.0);
             slider(ui, "Fog height", &mut s.fog_height, 0.0..=5.0);
             color(ui, "Fog colour", &mut s.fog_color);
+            // Some skies have haze and fog switched off: editing them turns them on.
+            if atmosphere(s) != before {
+                s.show_atmosphere();
+            }
         });
     }
 }

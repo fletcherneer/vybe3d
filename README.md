@@ -58,8 +58,8 @@ What works today:
   textured channels. Cloud, fire and smoke materials fill their object (the live view shows
   it solid). Esc goes back to the live view. Tested against Bryce's own material previews
   and close to most of them. Radial lights and spotlights from Bryce scenes light the render
-  (vybe3d can't add lights itself yet). Cloud layers use the sky's own cloud textures. Sky colours, lighting
-  and haze are simpler than Bryce's, and soft
+  (vybe3d can't add lights itself yet). Cloud layers use the sky's own cloud textures. The sky, haze
+  and fog follow Bryce's formulas; its moon and sun rings, soft
   shadows and blurred reflections aren't done yet
 - **Material Lab:** edit every channel of an object's material (colours, shine, reflection,
   transparency, bumps, volume settings), choose which channels a texture drives, and watch a
@@ -91,7 +91,7 @@ Still to come, roughly in this order:
   type, mode and colour map)
 - The other volume materials (shapes cut from solid textures, visible light beams)
 - The rest of the Terrain Editor: zooming into part of a map, colour mapping and animation
-- The rest of the renderer: Bryce's sky and haze, lights, soft shadows, anti-aliasing options
+- The rest of the renderer: the moon and sun rings, lights, soft shadows, anti-aliasing options
 - Animation and video export
 - macOS and Windows builds
 

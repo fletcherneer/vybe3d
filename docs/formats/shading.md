@@ -20,7 +20,7 @@ For a ray that hits an object, Bryce:
    bends the ray by Snell's law with the ratio of the refraction indices on the two sides
    (unless refraction is off or the ratio is 1), traces it, and adds its colour × weight the
    same way.
-6. Applies haze and fog along the ray (@0x594620, not decoded yet).
+6. Applies haze and fog along the ray (@0x594620, `sky.md`).
 
 So the three terms simply add: a glass sphere with diffusion still shows its diffuse colour
 under the transmitted light. Bryce clamps the final colour per channel.
@@ -98,9 +98,8 @@ Sources 2 and 4 (the blends of `material.md`) mix the column-A and column-B resu
 by (point height / scene height)², source 4 by column C's value clamped to 0..1.
 
 ## Not decoded yet
-The sky and atmosphere seen by rays that miss (@0x5913c0), haze and fog along rays (@0x594620),
-light gels, volume modes 0x200/0x400, soft shadows and blurred reflections.
-vybe3d draws these with the viewport's preview model for now.
+Light gels, volume modes 0x200/0x400, soft shadows and blurred reflections, and the sky's
+moon and rings (`sky.md`).
 
 ## Volumes (@0x5e7ce0, material flag 0x100)
 The object holds matter rather than having a surface. Samples are taken along the ray from

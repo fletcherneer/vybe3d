@@ -111,6 +111,14 @@ pub mod flag {
     pub const CUMULUS: u32 = 0x20;
     pub const STRATUS: u32 = 0x40;
     pub const SUN_LINKED_TO_VIEW: u32 = 0x200;
+    /// The sun looks bigger the lower it is.
+    pub const SUN_GROWS_LOW: u32 = 0x10_0000;
+    /// Haze and fog are drawn (and neither of the two bits below is set).
+    pub const HAZE: u32 = 0x80;
+    pub const HAZE_OFF: u32 = 0x400 | 0x800;
+    /// Haze / fog take the sun's colour looking towards it.
+    pub const HAZE_SUN_TINT: u32 = 0x2000;
+    pub const FOG_SUN_TINT: u32 = 0x20_0000;
 }
 
 impl Sky {
@@ -145,10 +153,69 @@ impl Sky {
         }
     }
 
+    /// Whether haze and fog are drawn at all, whatever their amounts.
+    pub fn atmosphere_shows(&self) -> bool {
+        self.has(flag::HAZE) && !self.has(flag::HAZE_OFF)
+    }
+
+    /// Turns haze and fog on, for a sky whose amounts were just edited.
+    pub fn show_atmosphere(&mut self) {
+        self.set(flag::HAZE, true);
+        self.set(flag::HAZE_OFF, false);
+    }
+
     /// Whether the cumulus / stratus cloud layers render (both need the master cloud bit).
     pub fn cloud_layers(&self) -> (bool, bool) {
         let on = self.has(flag::CLOUDS);
         (on && self.has(flag::CUMULUS), on && self.has(flag::STRATUS))
+    }
+
+    /// The colour the sky glows towards a sun at elevation `e` (its direction's y), and how
+    /// tight that glow is: the higher the exponent, the closer to the sun it stays.
+    pub fn sun_glow(&self, e: f64, disc: Rgb, halo: Rgb) -> (Rgb, f64) {
+        let e = e.clamp(-1.0, 1.0);
+        let below = 1.0 - e;
+        // How much haze there is, 0..1: it widens the glow.
+        let haze = if self.atmosphere_shows() {
+            (self.haze_amount * 0.2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let (color, exponent) = match self.mode() {
+            SkyMode::Soft if e >= 0.0 => (
+                hls((160.0 + 60.0 * below) / 255.0, 200.0 / 255.0, 1.0),
+                3.0 - haze,
+            ),
+            SkyMode::Soft => (
+                hls(220.0 / 255.0, (200.0 + 128.0 * e) / 255.0, 1.0 + e),
+                3.0 - haze,
+            ),
+            SkyMode::Darker => {
+                let color = if e >= 0.0 {
+                    hls(
+                        (140.0 + 115.0 * below) / 255.0,
+                        (200.0 - 60.0 * below) / 255.0,
+                        1.0,
+                    )
+                } else {
+                    hls(1.0, (140.0 + 128.0 * e) / 255.0, 1.0 + e)
+                };
+                (color, 4.0 + 6.0 * below - 2.0 * haze)
+            }
+            SkyMode::Custom | SkyMode::AtmosphereOff => (halo, 6.0),
+        };
+        let color = Rgb(std::array::from_fn(|i| (color.0[i] + disc.0[i]) / 2.0));
+        (color, exponent)
+    }
+
+    /// The angular radius of the sun's disc, in radians, at elevation `e`.
+    pub fn sun_radius(&self, e: f64) -> f64 {
+        let mut size = self.base_illumination_scale;
+        if self.has(flag::SUN_GROWS_LOW) {
+            let low = (1.0 - e.abs()).clamp(0.0, 1.0).powi(3);
+            size += (self.max_illumination_scale - size) * low;
+        }
+        (size * 1.22).to_radians()
     }
 
     /// The sky colour Soft/Darker mode derives from the sun's elevation `e` (sun direction y,
@@ -434,6 +501,25 @@ mod tests {
         assert!(noon[2] > 0.9 && noon[0] < 0.1 && noon[1] > 0.4, "{noon:?}");
         assert_eq!(Sky::sun_sky_color(-0.6).0, [0.0; 3]);
         assert_eq!(Sky::sun_horizon_color(0.25).0, [1.0, 0.5, 0.25]);
+
+        let mut sky = Sky::default();
+        sky.set_mode(SkyMode::Darker);
+        let white = Rgb([1.0; 3]);
+        // The glow tightens as the sun sinks, and haze widens it again.
+        let (_, high) = sky.sun_glow(1.0, white, white);
+        let (color, low) = sky.sun_glow(0.0, white, white);
+        assert!(low > high);
+        assert!(color.0.iter().all(|&v| (0.5..=1.0).contains(&v)));
+        sky.haze_amount = 2.0;
+        sky.show_atmosphere();
+        assert!(sky.sun_glow(0.0, white, white).1 < low);
+
+        sky.base_illumination_scale = 1.0;
+        sky.max_illumination_scale = 4.0;
+        let fixed = sky.sun_radius(0.0);
+        sky.set(flag::SUN_GROWS_LOW, true);
+        assert!((sky.sun_radius(1.0) - fixed).abs() < 1e-9);
+        assert!((sky.sun_radius(0.0) - 4.0 * fixed).abs() < 1e-9);
         let grey = hls(0.3, 0.5, 0.0).0;
         assert!(grey.iter().all(|&v| (v - 0.5).abs() < 1e-6));
         let red = hls(0.0, 0.5, 1.0).0;

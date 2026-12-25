@@ -52,10 +52,12 @@ The sky block starts at 0x108 with `u32 version = 2` and `u32 flags`. Offsets be
 | 0x10 | clouds on (evaluated only for rays going up) | @0x5913c0 |
 | 0x20 | cumulus layer (first cloud texture, 0x1f4) | ibid., reads texture slot sky+0x5a8 |
 | 0x40 | stratus layer (second cloud texture, 0x1f8) | ibid., sky+0x5ac |
-| 0x80, 0x400 | haze-based sun dimming (on when 0x80 is set and 0x400 is clear) | @0x58ef90 |
+| 0x80, 0x400, 0x800 | haze and fog are drawn only when 0x80 is set and 0x400 and 0x800 are clear; 0x80 without 0x400 also lets haze widen the sun glow and dim the sun. 0x800 also flattens the sky to the default colour | @0x594620, @0x58ef90, @0x5913c0 |
+| 0x2000 / 0x200000 | haze / fog are tinted by the sun | @0x594620 |
+| 0x100000 | the sun disc grows as the sun gets low | @0x5913c0 |
 | 0x100 | adds a sky-colour term to object lighting | @0x5e2680 (object lighting) |
 | 0x200 | sun linked to the camera view | @0x58ef90 |
-| 0x800, 0x2000, 0x8000, 0x10000, 0x20000, 0x40000, 0x400000, 0x2000000 | tested by the sky code (0x40000 involves the wind direction) but not identified yet | |
+| 0x8000, 0x10000, 0x20000, 0x40000, 0x400000, 0x2000000 | tested by the sky code (0x40000 involves the wind direction) but not identified yet | |
 | 17, 26, 28, 29 | occasionally set in CD files, never seen tested | |
 
 **Colour roles.** Here is what the UI controls map to (user guide ch. 6):
@@ -67,7 +69,58 @@ The sky block starts at 0x108 with `u32 version = 2` and `u32 flags`. Offsets be
 - sky colour: if e ≥ 0, HLS((200 − 55e)/255, (1 + e)·64/255, 240/255). If e < 0, HLS((200 + 55e)/255, (1 + 2e)·64/255, 240/255), or black once L ≤ 0.
 - horizon glow: (e + 1, 0, 0) for e < 0; (1, 2e, e) for e ≤ 0.5; (1, 1, (128 + 127(2e − 1))/255) above that.
 
-Haze, fog and the dome wash are applied on top of these later in the pipeline. That part still has to be reverse engineered; the preview shader approximates it.
+Custom mode uses the file's sky colour (0x170) and horizon colour (0x17c) in their place.
+
+## The sky's colour (@0x5913c0, set up at @0x58ef90)
+For a ray along *d*, with *s* towards the sun, f = (d·s + 1)/2, e = s.y, and
+h = clamp(0.2·haze amount, 0, 1) (0 when haze is off):
+
+1. Start with the sky colour and blend towards the horizon colour (the "horizon glow" above)
+   by min(½h·(1 − |d.y|)², 1). So without haze the horizon colour never shows.
+2. Blend towards the **glow colour** by f^p. The glow colour is the mean of the sun's disc
+   colour and:
+
+| mode | glow, as HLS (0–255 except S) | exponent p |
+|---|---|---|
+| Soft, e ≥ 0 | (160 + 60(1 − e), 200, 1) | 3 − h |
+| Soft, e < 0 | (220, 200 + 128e, 1 + e) | 3 − h |
+| Darker, e ≥ 0 | (140 + 115(1 − e), 200 − 60(1 − e), 1) | 4 + 6(1 − e) − 2h |
+| Darker, e < 0 | (255, 140 + 128e, 1 + e) | 4 + 6(1 − e) − 2h |
+| Custom | the sun's halo colour | 6 |
+
+3. The sun: its angular radius is 1.22° × *b*, where *b* is f64 0x2c8 (BaseIllScl). With flag
+   0x100000, *b* moves towards f64 0x2d0 (MaxIllScl) by (1 − |e|)³. The cosine of the radius
+   is capped at 0.999403. Inside the disc the colour is the disc colour + 0.305; outside it
+   blends towards the disc colour by f^170.
+4. Multiply by 0.7 + 0.5f.
+5. Opposite the sun, blend towards (−½e, −½e, −0.625e) by
+   (1 − f)^2p · e^(−10·brightest sky colour channel).
+
+Clouds go over this, then haze and fog. Not implemented: the moon (0x8000) and the rings
+around the sun and moon (0x10000, 0x2000000).
+
+## Haze and fog (@0x594620)
+One routine serves every ray, in Bryce units. A ray that hits something uses the distance to
+the hit. A ray that sees sky uses cloud height / (2·|d.y|).
+
+**Fog** first, when fog height H and amount A are above 0, from 0.3906 to the distance t: the
+depth at each end is max(1 − height/H, 0); thickness = mean depth × (t − 0.3906), times 10A
+when A < 0.1; the colour blends towards the fog colour by
+min(thickness / (19.53 − 18.53A), 1).
+
+**Haze** next, when its amount a is above 0. A ray going up only counts as far as
+cloud height / (2·d.y). With x = max(distance − 4.883, 0) / (390.625 − 76.17a), each channel
+blends towards the haze colour by 1 − e^(−k·x), where k = (kr, 1, kb) · (1 − e^(−2.4a)),
+kr = 1 + (max(2 − 4|e|, ½) − 1)·L, kb = 1 + (max(4|e|, ½) − 1)·L, and L is the mean of the
+haze colour's channels. So distance turns blue under a high sun and red under a low one.
+(vybe3d keeps the divisor at least 1; amounts past 5.1 would make it negative.)
+
+**Sun tint** (flag 0x2000 for haze, 0x200000 for fog): before blending, the colour moves
+towards the sun's disc colour by B·max(d·s, 0), where B is the product of the two sun-link
+amounts (f64 0x2d8 and 0x2e0). On the other side it moves towards
+min(−e·(½, ½, 0.625), c) + c, with c = (0.374, 0.374, 0.438), by 0.85·B·max(−d·s, 0).
+
+The dome colour wash isn't part of either routine.
 
 ## Cloud layers (@0x5913c0, set up at @0x58ef90)
 Only rays going up see them. Positions are in Bryce units and frame; each layer is a flat

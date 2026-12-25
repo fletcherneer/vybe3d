@@ -1,20 +1,19 @@
-//! What rays see when they miss everything, and the haze and fog along the way. Bryce's own
-//! atmosphere (@0x5913c0, @0x594620) isn't decoded yet: this is the viewport's preview model
-//! (`vybe-app/src/scene.wgsl`) without its clouds, so the two agree.
+//! What rays see when they miss everything, and the haze and fog along the way. Haze and fog
+//! are Bryce's (@0x594620, docs/formats/sky.md); the viewport (`vybe-app/src/scene.wgsl`) has
+//! the same formulas, so keep the two together.
 
 use std::sync::Arc;
 
 use glam::Vec3;
 use vybe_core::scene::{BRYCE_UNIT, SceneSky};
 use vybe_formats::Rgb;
-use vybe_formats::sky::{Sky, SkyMode};
+use vybe_formats::sky::{Sky, SkyMode, flag};
 use vybe_formats::texture::Texture;
 use vybe_materials::{Env, Tables, TextureEval};
 
-/// Zenith and horizon colours for the sky's mode (docs/formats/sky.md). `e` is the sun's
-/// elevation (direction y). The Soft/Darker fit comes from Bryce's own thumbnails of cloudless,
-/// low-haze presets: the sun-driven colour is the zenith, lifted slightly towards white when the
-/// sun is high. Darker mode differs mainly near the horizon.
+/// A rough zenith and horizon colour for the sky's mode, for the light surfaces get from the
+/// sky. (The sky itself is drawn by [`Background`].) Darker mode differs mainly near the
+/// horizon.
 pub fn palette(s: &Sky, e: f32) -> (Rgb, Rgb) {
     let mix =
         |a: Rgb, b: [f32; 3], t: f32| Rgb(std::array::from_fn(|i| a.0[i] + (b[i] - a.0[i]) * t));
@@ -34,6 +33,17 @@ pub fn palette(s: &Sky, e: f32) -> (Rgb, Rgb) {
     }
 }
 
+/// How a Bryce sky takes on the sun's colour (@0x5913c0, docs/formats/sky.md). With it,
+/// `zenith` is the sky's own colour and `horizon` the glow haze brings in low down.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Glow {
+    pub color: Vec3,
+    /// How tight the glow is around the sun.
+    pub exponent: f32,
+    /// The sun disc's angular radius, in radians.
+    pub sun_radius: f32,
+}
+
 /// The sky's look, resolved for rendering.
 #[derive(Debug, Clone)]
 pub struct Background {
@@ -49,10 +59,18 @@ pub struct Background {
     pub wash: Vec3,
     /// Atmosphere Off: a flat background.
     pub flat: bool,
-    /// Draw the pale line along the horizon.
-    pub horizon_line: bool,
+    /// The cloud height, in Bryce units: the sky is hazed as if it were this far up.
+    pub sky_height: f32,
+    /// Haze and fog take the sun's colour looking towards it.
+    pub haze_tint: bool,
+    pub fog_tint: bool,
+    /// How far that goes: the sky's two sun-link amounts, multiplied.
+    pub tint: f32,
     pub sun_disc: Vec3,
     pub sun_halo: Vec3,
+    /// Bryce's glow around the sun; without it the sky is a plain gradient from `horizon` up
+    /// to `zenith`.
+    pub glow: Option<Glow>,
     pub clouds: Option<Clouds>,
 }
 
@@ -66,13 +84,40 @@ const CUMULUS_LIFT: f64 = 25_000.0 / 1024.0;
 /// What Bryce adds to the stratus coordinates, so the layers don't line up.
 const STRATUS_SHIFT: f64 = 360.3;
 
-/// The sun disc's angular radius, in radians: solid within the first, gone at the second.
-/// Measured against Bryce's Watertest render.
+/// The sun disc's angular radius when there's no sky to say, in radians: solid within the
+/// first, gone at the second.
 const SUN_DISC: (f32, f32) = (0.068, 0.074);
-/// Soft and Darker skies have a thin pale line along the horizon: how quickly it fades going up
-/// (in sine of the elevation), and how far it is from the zenith colour towards white.
-const HORIZON_LINE_HEIGHT: f32 = 0.025;
-const HORIZON_LINE_WHITE: f32 = 0.85;
+/// Haze starts this far from the eye, in Bryce units.
+const HAZE_START: f32 = 5000.0 / 1024.0;
+/// The distance over which haze of amount 0 takes hold, and how much each unit of amount
+/// shortens it (Bryce units). The floor keeps amounts past the slider's range sensible.
+const HAZE_DISTANCE: f32 = 400_000.0 / 1024.0;
+const HAZE_DISTANCE_PER_AMOUNT: f32 = 78_000.0 / 1024.0;
+const HAZE_DISTANCE_MIN: f32 = 1.0;
+/// How quickly haze reaches full strength as its amount goes up.
+const HAZE_STRENGTH: f32 = 2.4;
+/// Where fog starts, and the distance over which it becomes solid at amount 0 and 1 (Bryce
+/// units). Amounts below `FOG_FAINT` fade out altogether.
+const FOG_START: f32 = 400.0 / 1024.0;
+const FOG_DISTANCE: (f32, f32) = (20_000.0 / 1024.0, 1.0);
+const FOG_FAINT: f32 = 0.1;
+/// On the side away from the sun, the most its colour adds to the tint's base, and how much
+/// that side counts.
+const ANTI_SUN_TINT: Vec3 = Vec3::new(0.374, 0.374, 0.438);
+const ANTI_SUN_WEIGHT: f32 = 0.85;
+/// As far as any ray goes through the atmosphere.
+const FARTHEST: f32 = 1e9;
+/// Bryce's sky around the sun: how far from it the disc's halo reaches (the exponent on the
+/// angle term), how much brighter than its colour the disc is, and the most its radius' cosine
+/// can be.
+const HALO_EXPONENT: f32 = 170.0;
+const DISC_LIFT: f32 = 0.305;
+const DISC_MIN_COS: f32 = 0.999_403;
+/// The sky's brightness away from the sun, and how much it gains towards it.
+const SKY_BRIGHTNESS: (f32, f32) = (0.7, 0.5);
+/// How quickly the tint opposite the sun fades as the sky itself gets brighter.
+const OPPOSITE_FADE: f32 = 10.0;
+
 /// The sun's elevations (its direction's y) over which clouds go from night to day, and how
 /// much of their colour they keep at night.
 const DUSK: (f32, f32) = (-0.3, 0.25);
@@ -208,9 +253,13 @@ impl Default for Background {
             fog_height: 0.0,
             wash: Vec3::ZERO,
             flat: false,
-            horizon_line: false,
+            sky_height: 10.0,
+            haze_tint: false,
+            fog_tint: false,
+            tint: 0.0,
             sun_disc: Vec3::ONE,
             sun_halo: Vec3::new(1.0, 0.9, 0.7),
+            glow: None,
             clouds: None,
         }
     }
@@ -224,21 +273,43 @@ impl Background {
     pub fn new(sky: &SceneSky) -> Self {
         let s = &sky.sky;
         let sun_dir = sky.sun_dir();
-        let (zenith, horizon) = palette(s, sun_dir.y);
+        let (zenith, horizon, glow) = match s.mode() {
+            SkyMode::AtmosphereOff => (s.default_color, s.default_color, None),
+            mode => {
+                let e = f64::from(sun_dir.y);
+                let (zenith, horizon) = match mode {
+                    SkyMode::Custom => (s.base_color, s.horizon_color),
+                    _ => (Sky::sun_sky_color(e), Sky::sun_horizon_color(e)),
+                };
+                let (color, exponent) = s.sun_glow(e, sky.sun.disc_color, sky.sun.halo_color);
+                let glow = Glow {
+                    color: v(color),
+                    exponent: exponent as f32,
+                    sun_radius: s.sun_radius(e) as f32,
+                };
+                (zenith, horizon, Some(glow))
+            }
+        };
+        let shows = s.atmosphere_shows();
+        let amount = |a: f64| if shows { a as f32 } else { 0.0 };
         Self {
             sun_dir,
             zenith: v(zenith),
             horizon: v(horizon),
             haze: v(s.haze_color),
-            haze_amount: s.haze_amount as f32,
+            haze_amount: amount(s.haze_amount),
             fog: v(s.fog_color),
-            fog_amount: s.fog_amount as f32,
+            fog_amount: amount(s.fog_amount),
             fog_height: s.fog_height as f32,
             wash: v(s.dome_color),
             flat: s.mode() == SkyMode::AtmosphereOff,
-            horizon_line: matches!(s.mode(), SkyMode::Soft | SkyMode::Darker),
+            sky_height: s.cloud_height as f32,
+            haze_tint: s.has(flag::HAZE_SUN_TINT),
+            fog_tint: s.has(flag::FOG_SUN_TINT),
+            tint: (s.link_color_blend * s.link_value_blend) as f32,
             sun_disc: v(sky.sun.disc_color),
             sun_halo: v(sky.sun.halo_color),
+            glow,
             clouds: None,
         }
     }
@@ -249,40 +320,79 @@ impl Background {
         self
     }
 
-    /// How much haze colour replaces the sky looking `up` (sine of the elevation).
-    fn haze_weight(&self, up: f32) -> f32 {
-        let h = self.haze_amount;
-        1.0 - (-h * h * 0.035 / up.max(0.03)).exp()
+    /// `color` (the haze's or the fog's) tinted by the sun, seen along `d`.
+    fn tinted(&self, color: Vec3, d: Vec3, on: bool) -> Vec3 {
+        if !on {
+            return color;
+        }
+        let toward = d.dot(self.sun_dir);
+        let (sun, weight) = if toward >= 0.0 {
+            (self.sun_disc, toward)
+        } else {
+            let night = Vec3::new(0.5, 0.5, 0.625) * -self.sun_dir.y;
+            (
+                night.min(ANTI_SUN_TINT) + ANTI_SUN_TINT,
+                -toward * ANTI_SUN_WEIGHT,
+            )
+        };
+        color.lerp(sun, self.tint * weight)
     }
 
-    /// Haze lit from behind, looking towards a low sun.
-    fn haze_glow(&self, d: Vec3) -> f32 {
-        let toward = d.dot(self.sun_dir).max(0.0);
-        let t = (self.sun_dir.y / 0.5).clamp(0.0, 1.0);
-        let low_sun = 1.0 - t * t * (3.0 - 2.0 * t);
-        let up = if self.sun_dir.y + 0.1 >= 0.0 {
-            1.0
+    /// How much of the haze colour replaces each of red, green and blue over `dist` Bryce
+    /// units. With the sun high blue hazes first (blue distances); with it low, red.
+    fn haze_weights(&self, dist: f32) -> Vec3 {
+        let h = self.haze_amount;
+        let past = (dist - HAZE_START).max(0.0);
+        let over = (HAZE_DISTANCE - h * HAZE_DISTANCE_PER_AMOUNT).max(HAZE_DISTANCE_MIN);
+        let bright = self.haze.element_sum() / 3.0;
+        // Below the horizon it's the moon, opposite the sun, that's up.
+        let height = 4.0 * self.sun_dir.y.abs();
+        let k = Vec3::new(
+            1.0 + ((2.0 - height).max(0.5) - 1.0) * bright,
+            1.0,
+            1.0 + (height.max(0.5) - 1.0) * bright,
+        ) * (1.0 - (-HAZE_STRENGTH * h).exp());
+        Vec3::ONE - (-k * (past / over)).exp()
+    }
+
+    /// The cloudless sky along `d` under Bryce's sun glow.
+    fn glowing(&self, glow: Glow, d: Vec3) -> Vec3 {
+        // 1 looking at the sun, 0 looking away from it.
+        let toward = ((d.dot(self.sun_dir) + 1.0) / 2.0).clamp(0.0, 1.0);
+        // Haze brings the horizon's glow up from below.
+        let hazy = (self.haze_amount * 0.2).clamp(0.0, 1.0) * 0.5;
+        let low = (1.0 - d.y.abs()).clamp(0.0, 1.0);
+        let mut c = self.zenith.lerp(self.horizon, (hazy * low * low).min(1.0));
+        c = c.lerp(glow.color, toward.powf(glow.exponent));
+        if d.dot(self.sun_dir) < glow.sun_radius.cos().min(DISC_MIN_COS) {
+            c = c.lerp(self.sun_disc, (toward * toward).powf(HALO_EXPONENT));
         } else {
-            0.0
-        };
-        (self.haze_amount * 1.6).clamp(0.0, 1.0) * toward.powi(3) * low_sun * up
+            c = self.sun_disc + DISC_LIFT;
+        }
+        c *= SKY_BRIGHTNESS.0 + SKY_BRIGHTNESS.1 * toward;
+        // Opposite the sun a dim sky takes on a little of the night.
+        let e = self.sun_dir.y;
+        let weight = (1.0 - toward).powf(2.0 * glow.exponent)
+            * (-OPPOSITE_FADE * self.zenith.max_element()).exp();
+        c.lerp(Vec3::new(-0.5 * e, -0.5 * e, -0.625 * e), weight)
     }
 
     /// The sky seen from `eye` along the unit direction `d`.
     pub fn color(&self, eye: Vec3, d: Vec3) -> Vec3 {
         let up = d.y.clamp(0.0, 1.0);
-        if self.flat {
-            return self.zenith.lerp(self.haze, self.haze_weight(up));
-        }
-        let mut c = self.horizon.lerp(self.zenith, 1.0 - (-up * 20.0).exp());
-        if let Some(clouds) = self.clouds.as_ref().filter(|_| d.y > 0.0) {
+        let mut c = match self.glow {
+            _ if self.flat => self.zenith,
+            Some(glow) => self.glowing(glow, d),
+            None => self.horizon.lerp(self.zenith, 1.0 - (-up * 20.0).exp()),
+        };
+        if let Some(clouds) = self.clouds.as_ref().filter(|_| !self.flat && d.y > 0.0) {
             c = clouds.over(c, eye, d);
         }
-        let haze = self.haze_weight(up).max(self.haze_glow(d));
-        c = c.lerp(self.haze, haze);
-        if self.horizon_line && d.y > 0.0 {
-            let line = self.zenith.lerp(Vec3::ONE, HORIZON_LINE_WHITE);
-            c = c.lerp(line, (-up / HORIZON_LINE_HEIGHT).exp());
+        // The sky counts as half the cloud height away, further towards the horizon.
+        let dist = (self.sky_height / (2.0 * d.y.abs())).min(FARTHEST);
+        c = self.atmosphere(c, eye, d, dist * BRYCE_UNIT);
+        if self.flat || self.glow.is_some() {
+            return c;
         }
         c += self.wash * 0.08;
         let ang = d.dot(self.sun_dir).clamp(-1.0, 1.0).acos();
@@ -291,18 +401,29 @@ impl Background {
         c.lerp(self.sun_disc * 1.5, disc * disc * (3.0 - 2.0 * disc))
     }
 
-    /// `c` seen from `dist` away at height `y`: distance haze, then height fog.
-    pub fn atmosphere(&self, c: Vec3, dist: f32, y: f32) -> Vec3 {
-        let h = self.haze_amount;
-        let hz = 1.0 - (-dist * (0.0005 + h * h * 0.0012)).exp();
-        let far = self.horizon.lerp(self.haze, self.haze_weight(0.0));
-        let mut c = c.lerp(far, hz);
-        if self.fog_amount > 0.0 {
-            let fh = (self.fog_height * 20.0).max(1.0);
-            let f = self.fog_amount
-                * (-y.max(0.0) / fh).exp()
-                * (1.0 - (-dist.min(4000.0) * 0.002).exp());
-            c = c.lerp(self.fog, f.clamp(0.0, 1.0));
+    /// `c` seen from `eye` at `dist` along the unit direction `d`: height fog, then distance
+    /// haze.
+    pub fn atmosphere(&self, c: Vec3, eye: Vec3, d: Vec3, dist: f32) -> Vec3 {
+        let mut c = c;
+        let mut dist = (dist / BRYCE_UNIT).min(FARTHEST);
+        if self.fog_amount > 0.0 && self.fog_height > 0.0 && dist > FOG_START {
+            // How deep in the fog the ray is, averaged over its two ends.
+            let depth = |t: f32| (1.0 - (eye.y / BRYCE_UNIT + t * d.y) / self.fog_height).max(0.0);
+            let mut thick = (depth(FOG_START) + depth(dist)) / 2.0 * (dist - FOG_START);
+            if self.fog_amount < FOG_FAINT {
+                thick *= self.fog_amount / FOG_FAINT;
+            }
+            let solid = FOG_DISTANCE.0 + (FOG_DISTANCE.1 - FOG_DISTANCE.0) * self.fog_amount;
+            let fog = self.tinted(self.fog, d, self.fog_tint);
+            c = c.lerp(fog, (thick / solid).clamp(0.0, 1.0));
+        }
+        if self.haze_amount > 0.0 {
+            // Haze doesn't go on above half the cloud height.
+            if d.y > 0.0 {
+                dist = dist.min(self.sky_height / (2.0 * d.y));
+            }
+            let haze = self.tinted(self.haze, d, self.haze_tint);
+            c += (haze - c) * self.haze_weights(dist);
         }
         c
     }
@@ -311,7 +432,6 @@ impl Background {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vybe_formats::sky::flag;
 
     #[test]
     fn the_sky_runs_from_horizon_to_zenith() {
@@ -345,15 +465,98 @@ mod tests {
     }
 
     #[test]
-    fn distance_fades_into_the_horizon() {
+    fn the_sky_glows_in_the_suns_colour() {
+        let mut sky = SceneSky::new(None, Sky::default(), None);
+        sky.sky.set_mode(SkyMode::Custom);
+        sky.sky.base_color = Rgb([0.1, 0.2, 0.3]);
+        sky.sky.base_illumination_scale = 1.0;
+        sky.sun.disc_color = Rgb([0.5, 0.4, 0.3]);
+        sky.sun.halo_color = Rgb([0.5, 0.4, 0.3]);
+        sky.sun.direction = [1.0, 0.0, 0.0];
+        let b = Background::new(&sky);
+        let away = b.color(Vec3::ZERO, -b.sun_dir);
+        let side = b.color(Vec3::ZERO, Vec3::Y);
+        let near = b.color(Vec3::ZERO, Vec3::new(1.0, 0.2, 0.0).normalize());
+        assert!(away.x < side.x && side.x < near.x, "{away} {side} {near}");
+        let disc = b.color(Vec3::ZERO, b.sun_dir);
+        let expected = (b.sun_disc + DISC_LIFT) * (SKY_BRIGHTNESS.0 + SKY_BRIGHTNESS.1);
+        assert!((disc - expected).length() < 1e-4, "{disc}");
+    }
+
+    #[test]
+    fn distance_fades_into_the_haze() {
         let b = Background {
             haze_amount: 1.0,
             ..Default::default()
         };
-        let near = b.atmosphere(Vec3::ZERO, 1.0, 0.0);
-        let far = b.atmosphere(Vec3::ZERO, 100_000.0, 0.0);
-        assert!(near.length() < 0.01);
-        assert!(far.length() > 1.0);
+        let see = |dist| b.atmosphere(Vec3::ZERO, Vec3::ZERO, Vec3::X, dist);
+        // None at all near by, then more and more.
+        assert_eq!(see(HAZE_START * BRYCE_UNIT * 0.9), Vec3::ZERO);
+        assert!(see(500.0).length() < see(5000.0).length());
+        assert!((see(1e12) - b.haze).length() < 1e-3);
+    }
+
+    #[test]
+    fn haze_is_blue_under_a_high_sun_and_red_under_a_low_one() {
+        let mut b = Background {
+            haze_amount: 1.0,
+            haze: Vec3::ONE,
+            sun_dir: Vec3::Y,
+            ..Default::default()
+        };
+        let w = b.haze_weights(100.0);
+        assert!(w.z > w.y && w.y > w.x, "{w}");
+        b.sun_dir = Vec3::X;
+        let w = b.haze_weights(100.0);
+        assert!(w.x > w.y && w.y > w.z, "{w}");
+        // Past the slider's range it stays a fraction.
+        b.haze_amount = 100.0;
+        let w = b.haze_weights(FARTHEST);
+        assert!(w.min_element() >= 0.0 && w.max_element() <= 1.0, "{w}");
+    }
+
+    #[test]
+    fn fog_lies_low() {
+        let b = Background {
+            haze_amount: 0.0,
+            fog_amount: 0.5,
+            fog_height: 2.0,
+            ..Default::default()
+        };
+        let through = |height: f32| {
+            let eye = Vec3::Y * height * BRYCE_UNIT;
+            b.atmosphere(Vec3::ZERO, eye, Vec3::X, 100.0 * BRYCE_UNIT)
+        };
+        assert_eq!(through(0.0), b.fog);
+        assert_eq!(through(3.0), Vec3::ZERO);
+        // A level ray to infinity is a number, not NaN.
+        assert!(b.color(Vec3::ZERO, Vec3::X).is_finite());
+    }
+
+    #[test]
+    fn haze_takes_the_suns_colour_towards_it() {
+        let b = Background {
+            sun_dir: Vec3::X,
+            sun_disc: Vec3::new(1.0, 0.0, 0.0),
+            tint: 1.0,
+            ..Default::default()
+        };
+        assert_eq!(b.tinted(Vec3::ONE, Vec3::X, true), b.sun_disc);
+        assert_eq!(b.tinted(Vec3::ONE, Vec3::X, false), Vec3::ONE);
+        assert_eq!(b.tinted(Vec3::ONE, Vec3::Y, true), Vec3::ONE);
+    }
+
+    #[test]
+    fn a_sky_without_the_haze_flag_has_no_haze_or_fog() {
+        let mut sky = SceneSky::new(None, Sky::default(), None);
+        sky.sky.haze_amount = 2.0;
+        sky.sky.fog_amount = 0.5;
+        let off = Background::new(&sky);
+        assert_eq!((off.haze_amount, off.fog_amount), (0.0, 0.0));
+        sky.sky.set(flag::HAZE_OFF, true);
+        sky.sky.show_atmosphere();
+        let on = Background::new(&sky);
+        assert_eq!((on.haze_amount, on.fog_amount), (2.0, 0.5));
     }
 
     #[test]

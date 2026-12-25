@@ -203,7 +203,7 @@ impl RenderScene {
             let length = self.hit(beyond, dir).map_or(0.0, |exit| exit.t);
             let matter = self.matter(object, h.point, dir, length, settings.textures);
             let c = behind.lerp(matter.color, matter.alpha);
-            return self.background.atmosphere(c, h.t, h.point.y);
+            return self.background.atmosphere(c, origin, dir, h.t);
         }
         let (s, normal) = self.surface(&h, settings);
         // Face the viewer, as Bryce does before lighting.
@@ -272,7 +272,7 @@ impl RenderScene {
                 }
             }
         }
-        self.background.atmosphere(c, h.t, h.point.y)
+        self.background.atmosphere(c, origin, dir, h.t)
     }
 
     /// Bryce's lighting at a point (@0x5e2680): the sun and the other lights, then ambient and
