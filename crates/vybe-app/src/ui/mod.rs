@@ -20,6 +20,7 @@ pub mod material;
 pub mod terrain;
 pub mod texture;
 pub mod theme;
+mod theme_picker;
 
 /// Texture coordinates covering a whole image.
 const FULL_UV: Rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
@@ -30,13 +31,14 @@ fn header(ui: &mut egui::Ui, title: &str, right: impl FnOnce(&mut egui::Ui)) {
         vec2(ui.available_width(), theme::PANEL_TITLE_HEIGHT),
         Sense::hover(),
     );
-    ui.painter().rect_filled(rect, 0.0, theme::HEADER);
+    ui.painter()
+        .rect_filled(rect, 0.0, theme::colors(ui.visuals()).header);
     ui.painter().text(
         rect.left_center() + vec2(10.0, 0.0),
         egui::Align2::LEFT_CENTER,
         title.to_uppercase(),
         egui::FontId::proportional(theme::FONT_TITLE),
-        theme::TEXT_MUTED,
+        theme::colors(ui.visuals()).text_muted,
     );
     let mut child = ui.new_child(
         egui::UiBuilder::new()
@@ -131,7 +133,11 @@ fn paint_icon(p: &egui::Painter, r: Rect, icon: Icon, color: Color32) {
             let a = Rect::from_min_size(c + vec2(-6.0, -6.0), vec2(8.0, 8.0));
             p.rect_stroke(a, 1.0, s, egui::StrokeKind::Inside);
             let b = a.translate(vec2(4.0, 4.0));
-            p.rect_filled(b, 1.0, theme::HEADER);
+            p.rect_filled(
+                b,
+                1.0,
+                theme::colors(&p.ctx().global_style().visuals).header,
+            );
             p.rect_stroke(b, 1.0, s, egui::StrokeKind::Inside);
         }
         Icon::Up | Icon::Down => {
@@ -191,16 +197,16 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, enabled: bool, tip: &str) -> egui:
     let (rect, resp) = ui.allocate_exact_size(theme::ICON_BUTTON, sense);
     if enabled && resp.hovered() {
         ui.painter()
-            .rect_filled(rect, theme::RADIUS, theme::ROW_HOVER);
+            .rect_filled(rect, theme::RADIUS, theme::colors(ui.visuals()).row_hover);
     }
     paint_icon(
         ui.painter(),
         rect,
         icon,
         if enabled {
-            theme::ICON
+            theme::colors(ui.visuals()).icon
         } else {
-            theme::ICON_DIM
+            theme::colors(ui.visuals()).icon_dim
         },
     );
     let resp = resp.on_hover_text(tip);
@@ -229,6 +235,8 @@ enum TileImage<'a> {
     Loading,
     Failed,
     Ready(&'a egui::TextureHandle),
+    /// A drawing we made of a bare shape, tinted to stand out from the theme's tile.
+    Shape(&'a egui::TextureHandle),
 }
 
 /// A clickable square picture for the Library's grids, with a caption underneath when `label`
@@ -243,9 +251,9 @@ fn thumb_tile(ui: &mut egui::Ui, cell: f32, pic: TileImage, label: Option<&str>)
     let frame = Rect::from_min_size(rect.min, vec2(cell, cell));
     let painter = ui.painter();
     let bg = if resp.hovered() {
-        theme::ROW_HOVER
+        theme::colors(ui.visuals()).row_hover
     } else {
-        theme::WELL
+        theme::colors(ui.visuals()).well
     };
     painter.rect_filled(frame, theme::RADIUS, bg);
     let placeholder = |text: &str| {
@@ -254,12 +262,16 @@ fn thumb_tile(ui: &mut egui::Ui, cell: f32, pic: TileImage, label: Option<&str>)
             egui::Align2::CENTER_CENTER,
             text,
             egui::FontId::proportional(theme::FONT_NOTICE),
-            theme::ICON_DIM,
+            theme::colors(ui.visuals()).icon_dim,
         )
     };
     match pic {
         TileImage::Ready(t) => {
             painter.image(t.id(), frame.shrink(cell * 0.08), FULL_UV, theme::UNTINTED);
+        }
+        TileImage::Shape(t) => {
+            let tint = theme::colors(ui.visuals()).shape_tint;
+            painter.image(t.id(), frame.shrink(cell * 0.08), FULL_UV, tint);
         }
         TileImage::Loading => {
             placeholder("…");
@@ -272,7 +284,7 @@ fn thumb_tile(ui: &mut egui::Ui, cell: f32, pic: TileImage, label: Option<&str>)
         painter.rect_stroke(
             frame,
             3.0,
-            Stroke::new(1.0, theme::OUTLINE_HOVER),
+            Stroke::new(1.0, theme::colors(ui.visuals()).outline_hover),
             egui::StrokeKind::Inside,
         );
     }
@@ -282,7 +294,7 @@ fn thumb_tile(ui: &mut egui::Ui, cell: f32, pic: TileImage, label: Option<&str>)
     let galley = painter.layout_no_wrap(
         label.to_owned(),
         egui::FontId::proportional(theme::FONT_CAPTION),
-        theme::TEXT_MUTED,
+        theme::colors(ui.visuals()).text_muted,
     );
     let text = Rect::from_min_size(pos2(rect.left(), frame.bottom() + 2.0), vec2(cell, 14.0));
     let x = text.left() + ((cell - galley.size().x) / 2.0).max(0.0);
@@ -304,7 +316,7 @@ fn preview_tooltip(
     let side = side.max(200.0);
     let (rect, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(rect, theme::RADIUS, theme::WELL);
+    painter.rect_filled(rect, theme::RADIUS, theme::colors(ui.visuals()).well);
     let uv = FULL_UV;
     let large = match thumbs.large(ui.ctx(), path) {
         Thumb::Ready(t) => Some(t.id()),
@@ -324,7 +336,7 @@ fn preview_tooltip(
                 egui::Align2::CENTER_CENTER,
                 "…",
                 egui::FontId::proportional(theme::FONT_BANNER),
-                theme::ICON_DIM,
+                theme::colors(ui.visuals()).icon_dim,
             );
         }
     }

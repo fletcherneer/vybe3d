@@ -82,7 +82,7 @@ impl App {
                         .library
                         .shape_thumbs
                         .get(row * cols + j)
-                        .map(TileImage::Ready);
+                        .map(TileImage::Shape);
                     let resp =
                         thumb_tile(ui, cell, pic.unwrap_or(TileImage::Loading), Some(p.name()));
                     if resp
@@ -186,7 +186,7 @@ impl App {
                                 let pic = match thumbs.get(&a.path) {
                                     Thumb::Loading => TileImage::Loading,
                                     Thumb::Failed => TileImage::Failed,
-                                    Thumb::Ready(t) => TileImage::Ready(t),
+                                    Thumb::Ready(t) => TileImage::Shape(t),
                                 };
                                 let name = meaningful(&a.name).unwrap_or_default();
                                 // Names show on hover only: the CD's file names are often cryptic.
@@ -459,9 +459,9 @@ fn preset_grid<P: Preset>(
                             let outline = if selected {
                                 Stroke::new(2.0, theme::ACCENT)
                             } else if resp.hovered() {
-                                Stroke::new(1.0, theme::OUTLINE_HOVER)
+                                Stroke::new(1.0, theme::colors(ui.visuals()).outline_hover)
                             } else {
-                                Stroke::new(1.0, theme::OUTLINE)
+                                Stroke::new(1.0, theme::colors(ui.visuals()).outline)
                             };
                             painter.rect_stroke(
                                 pic,

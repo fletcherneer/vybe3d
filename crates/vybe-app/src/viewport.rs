@@ -444,13 +444,14 @@ impl App {
             let ppp = ui.ctx().pixels_per_point();
             renderer::paint(ui, rect, self.frame(rect, ppp));
         } else {
-            ui.painter().rect_filled(rect, 0.0, theme::VIEWPORT_EMPTY);
+            ui.painter()
+                .rect_filled(rect, 0.0, theme::colors(ui.visuals()).viewport_empty);
             ui.painter().text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
                 "GPU renderer unavailable",
                 egui::FontId::proportional(theme::FONT_NOTICE),
-                theme::TEXT_MUTED,
+                theme::colors(ui.visuals()).text_muted,
             );
         }
         // A render's finished tiles cover the live view as they arrive.
@@ -485,7 +486,7 @@ impl App {
                 egui::Align2::CENTER_CENTER,
                 "Drop to import",
                 egui::FontId::proportional(theme::FONT_BANNER),
-                theme::TEXT_STRONG,
+                theme::TEXT_ON_DARK,
             );
         }
     }

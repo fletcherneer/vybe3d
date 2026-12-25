@@ -223,7 +223,7 @@ impl App {
 
             match &self.disc.outcome {
                 Some(Ok(msg)) => {
-                    ui.colored_label(theme::SUCCESS, msg);
+                    ui.colored_label(theme::colors(ui.visuals()).success, msg);
                     ui.separator();
                 }
                 Some(Err(e)) => {

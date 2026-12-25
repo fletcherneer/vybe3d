@@ -10,6 +10,7 @@ use crate::gpu::{self, Adapter};
 use crate::settings::{self, Settings};
 use crate::task::{Status, Task};
 use crate::ui::theme;
+use crate::ui::theme_picker::theme_picker;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 enum Tab {
@@ -114,7 +115,10 @@ impl App {
         let mut pick = None;
         let mut close = false;
         let mut reset = false;
-        let modal = egui::Modal::new(egui::Id::unique("preferences")).show(ctx, |ui| {
+        let framed =
+            egui::Frame::popup(&ctx.global_style()).inner_margin(theme::PREFERENCES_MARGIN);
+        let modal = egui::Modal::new(egui::Id::unique("preferences")).frame(framed);
+        let modal = modal.show(ctx, |ui| {
             ui.set_width(theme::DIALOG_WIDTH_WIDE);
             ui.heading("Preferences");
             ui.add_space(theme::SPACE_M);
@@ -129,6 +133,10 @@ impl App {
                 egui::vec2(theme::DIALOG_WIDTH_WIDE, theme::PREFERENCES_HEIGHT),
                 |ui| {
                     ui.set_min_height(theme::PREFERENCES_HEIGHT);
+                    if p.tab == Tab::Interface {
+                        theme_picker(ui, &mut s.theme);
+                        ui.add_space(theme::SPACE_L);
+                    }
                     egui::Grid::new("preferences-grid")
                         .num_columns(2)
                         .spacing([theme::SPACE_L, theme::SPACE_M])
@@ -353,6 +361,39 @@ mod tests {
         take_folder(&mut s, Folder::Export, dir.join("anywhere")).unwrap();
         assert_eq!(s.export_dir, Some(dir.join("anywhere")));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn clicking_a_theme_card_chooses_it() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut choice = settings::ThemeChoice::System;
+        let mut frame = |events| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(460.0, 300.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| theme_picker(ui, &mut choice));
+            choice
+        };
+        let click = |x: f32| {
+            let pos = egui::pos2(x, 50.0);
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+        };
+        frame(Vec::new());
+        assert_eq!(frame(click(230.0)), settings::ThemeChoice::Dark);
+        assert_eq!(frame(click(390.0)), settings::ThemeChoice::Light);
+        assert_eq!(frame(click(70.0)), settings::ThemeChoice::System);
     }
 
     #[test]

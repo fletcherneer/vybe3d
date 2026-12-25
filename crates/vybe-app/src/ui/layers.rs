@@ -50,7 +50,7 @@ impl App {
         egui::Panel::bottom("layer_tools")
             .frame(
                 egui::Frame::NONE
-                    .fill(theme::HEADER)
+                    .fill(theme::colors(ui.visuals()).header)
                     .inner_margin(egui::Margin::symmetric(6, 2)),
             )
             .show(ui, |ui| {
@@ -181,16 +181,16 @@ impl App {
 
         let p = ui.painter();
         let bg = if selected {
-            theme::ROW_SELECTED
+            theme::colors(ui.visuals()).row_selected
         } else if hovered {
-            theme::ROW_HOVER
+            theme::colors(ui.visuals()).row_hover
         } else {
             Color32::TRANSPARENT
         };
         p.rect_filled(rect, 0.0, bg);
         p.line_segment(
             [rect.left_bottom(), rect.right_bottom()],
-            Stroke::new(1.0, theme::ROW_DIVIDER),
+            Stroke::new(1.0, theme::colors(ui.visuals()).row_divider),
         );
 
         let eye = Rect::from_min_size(rect.min, vec2(28.0, rect.height()));
@@ -212,7 +212,7 @@ impl App {
                 pos2(eye.right(), rect.top() + 6.0),
                 pos2(eye.right(), rect.bottom() - 6.0),
             ],
-            Stroke::new(1.0, theme::COLUMN_DIVIDER),
+            Stroke::new(1.0, theme::colors(ui.visuals()).column_divider),
         );
         // The material: Bryce's sphere for a preset, its colour otherwise.
         let thumb = o
@@ -232,7 +232,7 @@ impl App {
         p.rect_stroke(
             swatch,
             3.0,
-            Stroke::new(1.0, theme::OUTLINE),
+            Stroke::new(1.0, theme::colors(ui.visuals()).outline),
             egui::StrokeKind::Inside,
         );
 
@@ -244,15 +244,19 @@ impl App {
                 "Show layer"
             });
         let eye_col = if eye_resp.hovered() {
-            theme::ICON_HOVER
+            theme::colors(ui.visuals()).icon_hover
         } else {
-            theme::ICON
+            theme::colors(ui.visuals()).icon
         };
         paint_icon(
             ui.painter(),
             eye,
             Icon::Eye(o.visible),
-            if o.visible { eye_col } else { theme::ICON_DIM },
+            if o.visible {
+                eye_col
+            } else {
+                theme::colors(ui.visuals()).icon_dim
+            },
         );
         let show = eye_resp.clicked().then_some(!o.visible);
 
@@ -265,9 +269,9 @@ impl App {
             });
         if o.locked || lock_resp.hovered() {
             let c = if o.locked {
-                theme::ICON
+                theme::colors(ui.visuals()).icon
             } else {
-                theme::ICON_DIM
+                theme::colors(ui.visuals()).icon_dim
             };
             paint_icon(ui.painter(), lock, Icon::Lock(o.locked), c);
         }
@@ -295,11 +299,11 @@ impl App {
             }
         } else {
             let color = if !o.visible {
-                theme::TEXT_FAINT
+                theme::colors(ui.visuals()).text_faint
             } else if selected {
-                theme::TEXT_STRONG
+                theme::colors(ui.visuals()).text_strong
             } else {
-                theme::TEXT
+                theme::colors(ui.visuals()).text
             };
             let galley = ui.painter().layout_no_wrap(
                 title.clone(),
@@ -339,9 +343,9 @@ impl App {
                 trash,
                 Icon::Trash,
                 if t.hovered() {
-                    theme::ICON_HOVER
+                    theme::colors(ui.visuals()).icon_hover
                 } else {
-                    theme::ICON
+                    theme::colors(ui.visuals()).icon
                 },
             );
             if t.clicked() {
@@ -408,9 +412,9 @@ impl App {
         );
         let p = ui.painter();
         let bg = if self.ui_state.sky_selected {
-            theme::ROW_SELECTED
+            theme::colors(ui.visuals()).row_selected
         } else if resp.hovered() {
-            theme::ROW_HOVER
+            theme::colors(ui.visuals()).row_hover
         } else {
             Color32::TRANSPARENT
         };
@@ -442,23 +446,28 @@ impl App {
         p.rect_stroke(
             thumb,
             2.0,
-            Stroke::new(1.0, theme::OUTLINE),
+            Stroke::new(1.0, theme::colors(ui.visuals()).outline),
             egui::StrokeKind::Inside,
         );
         let lock = Rect::from_min_size(
             pos2(rect.left() + 28.0, rect.top()),
             vec2(22.0, rect.height()),
         );
-        paint_icon(p, lock, Icon::Lock(true), theme::ICON_DIM);
+        paint_icon(
+            p,
+            lock,
+            Icon::Lock(true),
+            theme::colors(ui.visuals()).icon_dim,
+        );
         p.text(
             pos2(thumb.right() + 8.0, rect.center().y),
             egui::Align2::LEFT_CENTER,
             name,
             egui::FontId::proportional(theme::FONT_ROW),
             if self.ui_state.sky_selected {
-                theme::TEXT_STRONG
+                theme::colors(ui.visuals()).text_strong
             } else {
-                theme::TEXT
+                theme::colors(ui.visuals()).text
             },
         );
         if resp

@@ -68,9 +68,11 @@ What works today:
   to three blended layers, or make new ones
 - **Image export:** save the view as a PNG at up to 8K, ray traced or preview quality, from
   File → Export Image… or the command line, with a live preview and Cancel while it renders
+- **Examples:** File → Open Example lists the sample and tutorial scenes from your imported CD
 - **Preferences** (Edit → Preferences…, Ctrl+,): the graphics card for the viewport, how many
   processor threads renders use, anti-aliasing and shadow quality, camera speeds and directions,
-  autosave, export folder and size, library location, interface size and undo steps. View menu
+  autosave, export folder and size, library location, light or dark theme (following the system
+  by default), interface size and undo steps. View menu
   choices are remembered
 - **Crash recovery:** unsaved work is copied aside every few minutes, and offered back if vybe3d
   didn't close properly

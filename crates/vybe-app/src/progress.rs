@@ -107,7 +107,10 @@ impl App {
         let work = if let Some(j) = &self.progress.job {
             Some((j.label.as_str(), None))
         } else if let Some(r) = self.ui_state.render.as_ref().filter(|r| r.rendering()) {
-            Some(("Rendering", Some(r.progress())))
+            Some(match r.preparing() {
+                true => ("Preparing the scene", None),
+                false => ("Rendering", Some(r.progress())),
+            })
         } else {
             // Painting re-bakes every frame: not something to wait for.
             textures

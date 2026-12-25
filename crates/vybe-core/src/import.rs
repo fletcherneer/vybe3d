@@ -39,6 +39,79 @@ pub fn kind_of(path: &Path) -> Option<AssetKind> {
     }
 }
 
+/// Where the CD keeps its sample scenes and its tutorial scenes.
+const SAMPLE_SCENES: &str = "Sample Scenes With Animation";
+const TUTORIAL_SCENES: &str = "BryceTutorial";
+/// The heading the tutorial scenes go under.
+pub const TUTORIALS: &str = "Tutorials";
+
+/// Scenes to start from, under one heading.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExampleGroup {
+    pub title: String,
+    /// What to call each, and its file.
+    pub scenes: Vec<(String, PathBuf)>,
+}
+
+/// The CD's scenes: the samples under the folder each is in (its author's), then the
+/// tutorials together. Empty without a CD.
+pub fn example_scenes(cd_root: &Path) -> Vec<ExampleGroup> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(&p, out);
+            } else if crate::br3::is_scene(&p) {
+                out.push(p);
+            }
+        }
+    }
+    let named = |path: PathBuf| {
+        let stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().trim().to_owned())
+            .unwrap_or_default();
+        let name = match crate::names::tidy_file_name(&stem) {
+            t if t.is_empty() => stem,
+            t => t,
+        };
+        (name, path)
+    };
+
+    let mut groups = std::collections::BTreeMap::<String, Vec<_>>::new();
+    let mut samples = Vec::new();
+    walk(&cd_root.join(SAMPLE_SCENES), &mut samples);
+    for path in samples {
+        let folder = path
+            .parent()
+            .and_then(Path::file_name)
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        groups.entry(folder).or_default().push(named(path));
+    }
+    let mut tutorials = Vec::new();
+    walk(&cd_root.join(TUTORIAL_SCENES), &mut tutorials);
+
+    let mut out: Vec<ExampleGroup> = groups
+        .into_iter()
+        .map(|(title, scenes)| ExampleGroup { title, scenes })
+        .collect();
+    if !tutorials.is_empty() {
+        out.push(ExampleGroup {
+            title: TUTORIALS.into(),
+            scenes: tutorials.into_iter().map(named).collect(),
+        });
+    }
+    for g in &mut out {
+        g.scenes
+            .sort_by_key(|(name, path)| (name.to_lowercase(), path.clone()));
+    }
+    out
+}
+
 /// Models anywhere on the CD, plus the terrain maps (other TIFFs are textures and gels).
 pub fn scan(cd_root: &Path) -> Vec<Asset> {
     fn walk(dir: &Path, out: &mut Vec<Asset>) {
@@ -543,6 +616,42 @@ mod picture_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn example_scenes_are_grouped_by_folder_with_tutorials_last() {
+        let root = std::env::temp_dir().join(format!("vybe-examples-{}", std::process::id()));
+        for file in [
+            "Sample Scenes With Animation/Bea/zebra.br3",
+            "Sample Scenes With Animation/Bea/apple_tree.BR3",
+            "Sample Scenes With Animation/Movies/Al/wave.br3",
+            "Sample Scenes With Animation/Bea/notes.txt",
+            "BryceTutorial/Lights/Completed/Light_Completed.br3",
+            "Elsewhere/other.br3",
+        ] {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"").unwrap();
+        }
+        let found = example_scenes(&root);
+        let shown: Vec<_> = found
+            .iter()
+            .map(|g| {
+                let names: Vec<&str> = g.scenes.iter().map(|s| s.0.as_str()).collect();
+                (g.title.as_str(), names)
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("Al", vec!["Wave"]),
+                ("Bea", vec!["Apple tree", "Zebra"]),
+                (TUTORIALS, vec!["Light Completed"]),
+            ]
+        );
+        assert!(found[0].scenes[0].1.ends_with("Movies/Al/wave.br3"));
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(example_scenes(&root).is_empty());
+    }
 
     /// A tent-shaped ridge along `ridge(x, z) == 0`, peaking at 1.
     fn ridge_map(n: usize, ridge: impl Fn(f32, f32) -> f32) -> Vec<f32> {

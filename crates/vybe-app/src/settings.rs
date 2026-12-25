@@ -16,6 +16,17 @@ pub const UNDO_RANGE: std::ops::RangeInclusive<usize> = 10..=1000;
 /// Minutes between autosaves; 0 turns them off.
 pub const AUTOSAVE_RANGE: std::ops::RangeInclusive<u32> = 0..=60;
 
+/// Which colours the interface takes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeChoice {
+    /// Whatever the desktop uses.
+    #[default]
+    System,
+    Dark,
+    Light,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -38,6 +49,7 @@ pub struct Settings {
     pub export_preset: usize,
     /// Where the imported Bryce library is, when it isn't in the usual place.
     pub library_dir: Option<PathBuf>,
+    pub theme: ThemeChoice,
     pub ui_scale: f32,
     pub undo_steps: usize,
     // The View menu.
@@ -62,6 +74,7 @@ impl Default for Settings {
             export_dir: None,
             export_preset: 2,
             library_dir: None,
+            theme: ThemeChoice::System,
             ui_scale: 1.0,
             undo_steps: 200,
             show_grid: true,
@@ -153,6 +166,16 @@ pub fn settings_path() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_theme_follows_the_system_unless_chosen() {
+        let read = |json: &str| serde_json::from_str::<Settings>(json).unwrap().theme;
+        assert_eq!(Settings::default().theme, ThemeChoice::System);
+        // Settings saved before there was a choice.
+        assert_eq!(read("{}"), ThemeChoice::System);
+        assert_eq!(read(r#"{"theme": "light"}"#), ThemeChoice::Light);
+        assert_eq!(read(r#"{"theme": "dark"}"#), ThemeChoice::Dark);
+    }
 
     fn temp(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("vybe-settings-{name}-{}", std::process::id()))

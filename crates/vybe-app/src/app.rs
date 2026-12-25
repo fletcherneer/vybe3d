@@ -20,9 +20,11 @@ use vybe_core::project;
 use vybe_core::scene::{self, History, Object, ObjectId, Scene, SceneSky, Source};
 use vybe_core::terrain::Terrain;
 
+use crate::appearance;
 use crate::library::{self, MaterialLibrary, ModelLibrary, SkyLibrary};
 use crate::recovery;
 use crate::settings::Settings;
+use crate::settings::ThemeChoice;
 use crate::{disc, document, export, progress, textures, thumbs, ui, viewport};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -54,6 +56,8 @@ pub struct Library {
     pub models: Vec<ModelLibrary>,
     /// Bryce's picture of each of those models.
     pub library_model_thumbs: ui::PresetThumbs,
+    /// The CD's scenes, offered under File › Open Example.
+    pub examples: Vec<import::ExampleGroup>,
     /// Models and terrain maps found on the imported CD.
     pub assets: Vec<Asset>,
     /// Loaded meshes, and the library folder.
@@ -175,6 +179,14 @@ pub struct App {
     settings_file: Option<PathBuf>,
     /// The crash-recovery copy of unsaved work.
     pub autosave: recovery::Autosave,
+    /// What the desktop wanted when last asked (Linux).
+    desktop_theme: Option<egui::Theme>,
+}
+
+/// Takes on the chosen theme; egui also puts the title bar in it.
+fn set_theme(ctx: &egui::Context, choice: ThemeChoice, desktop: Option<egui::Theme>) {
+    let told_by_window = !cfg!(target_os = "linux");
+    ctx.set_theme(appearance::preference(choice, desktop, told_by_window));
 }
 
 impl App {
@@ -185,6 +197,8 @@ impl App {
             .map(|rs| crate::renderer::init(rs, settings.antialiasing, settings.shadow_size))
             .is_some();
         ui::theme::apply(&cc.egui_ctx);
+        let desktop_theme = appearance::desktop_theme();
+        set_theme(&cc.egui_ctx, settings.theme, desktop_theme);
         cc.egui_ctx.set_zoom_factor(settings.ui_scale);
         let mut app = Self {
             doc: Doc::default(),
@@ -203,6 +217,7 @@ impl App {
             settings,
             settings_file: crate::settings::settings_path(),
             autosave: recovery::Autosave::new(crate::settings::config_dir()),
+            desktop_theme,
         };
         app.export.set_default_size(app.settings.export_preset);
         app.doc.history.set_limit(app.settings.undo_steps);
@@ -284,6 +299,10 @@ impl App {
             .map(library::load_model_libraries)
             .unwrap_or_default();
         errors.extend(model_errors);
+        let examples = dir
+            .as_deref()
+            .map(|d| import::example_scenes(&d.join("cd")))
+            .unwrap_or_default();
         let assets = dir
             .as_deref()
             .map(|d| import::scan(&d.join("cd")))
@@ -325,6 +344,7 @@ impl App {
             skies,
             materials,
             assets,
+            examples,
             cache: AssetCache::new(dir),
             ..Library::default()
         };
@@ -587,6 +607,17 @@ impl App {
     /// Puts changed preferences into effect, and remembers them.
     fn apply_settings(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         let (new, old) = (self.settings.clone(), self.applied.clone());
+        // Asked again when the window comes back, as it does after the system's menus,
+        // and when "System" is chosen.
+        let back = ctx.input(|i| {
+            i.events
+                .iter()
+                .any(|e| matches!(e, egui::Event::WindowFocused(true)))
+        });
+        if new.theme == ThemeChoice::System && (back || old.theme != new.theme) {
+            self.desktop_theme = appearance::desktop_theme();
+        }
+        set_theme(ctx, new.theme, self.desktop_theme);
         if new.ui_scale != old.ui_scale {
             ctx.set_zoom_factor(new.ui_scale);
         } else if ctx.zoom_factor() != new.ui_scale {
@@ -777,12 +808,12 @@ impl eframe::App for App {
         egui::Panel::left("library")
             .resizable(true)
             .default_size(ui::theme::LIBRARY_WIDTH)
-            .frame(ui::theme::panel_frame())
+            .frame(ui::theme::panel_frame(ui.visuals()))
             .show(ui, |ui| self.library_panel(ui));
         egui::Panel::right("inspector")
             .resizable(true)
             .default_size(ui::theme::INSPECTOR_WIDTH)
-            .frame(ui::theme::panel_frame())
+            .frame(ui::theme::panel_frame(ui.visuals()))
             .show(ui, |ui| {
                 // Photoshop-style stack: Properties on top, Layers below.
                 egui::Panel::bottom("layers")

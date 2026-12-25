@@ -3,6 +3,7 @@
 //! a live GPU viewport.
 
 mod app;
+mod appearance;
 mod cli;
 mod disc;
 mod document;

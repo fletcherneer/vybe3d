@@ -774,6 +774,7 @@ impl App {
         }
         ui.add_enabled_ui(!busy, |ui| {
             ui.menu_button("Open Recent", |ui| self.recent_menu(ui));
+            ui.menu_button("Open Example", |ui| self.example_menu(ui));
         });
         ui.separator();
         if item(ui, "Save", "Ctrl+S", !busy) {
@@ -800,6 +801,28 @@ impl App {
         ui.separator();
         if item(ui, "Quit", "Ctrl+Q", true) {
             self.command(Command::Intent(Intent::Quit));
+        }
+    }
+
+    /// The CD's scenes, a submenu to each heading.
+    fn example_menu(&mut self, ui: &mut egui::Ui) {
+        if self.library.examples.is_empty() {
+            ui.add_enabled(false, egui::Button::new("Import your CD to see its scenes"));
+            return;
+        }
+        let mut open = None;
+        for group in &self.library.examples {
+            ui.menu_button(&group.title, |ui| {
+                for (name, path) in &group.scenes {
+                    if ui.button(name).clicked() {
+                        open = Some(path.clone());
+                        ui.close();
+                    }
+                }
+            });
+        }
+        if let Some(path) = open {
+            self.command(Command::Intent(Intent::Open(Some(path))));
         }
     }
 
@@ -855,7 +878,7 @@ impl App {
                             ui.painter().rect_filled(
                                 r,
                                 theme::RADIUS_SMALL,
-                                theme::THUMB_PLACEHOLDER,
+                                theme::colors(ui.visuals()).thumb_placeholder,
                             );
                         }
                     }

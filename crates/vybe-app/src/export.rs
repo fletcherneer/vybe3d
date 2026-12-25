@@ -133,6 +133,8 @@ struct Job {
     /// Pixels ray traced so far.
     done: u64,
     saving: bool,
+    /// The scene to ray trace is still being made ready.
+    preparing: bool,
     started: Instant,
     /// How long it took, once the file is written.
     took: Option<Duration>,
@@ -146,6 +148,7 @@ impl Job {
             name,
             done: 0,
             saving: false,
+            preparing: false,
             started: Instant::now(),
             took: None,
             preview: Preview::new(size),
@@ -161,6 +164,7 @@ impl Job {
         match (self.took, self.saving) {
             (Some(_), _) => "Export complete",
             (None, true) => "Saving image",
+            (None, false) if self.preparing => "Preparing scene",
             (None, false) => "Exporting image",
         }
     }
@@ -181,6 +185,7 @@ impl Job {
         loop {
             match self.task.poll() {
                 Status::Running => return None,
+                Status::Sent(Step::Prepared) => self.preparing = false,
                 Status::Sent(Step::Tile(tile, rgb)) => {
                     self.done += u64::from(tile.width) * u64::from(tile.height);
                     self.preview.put(tile, &rgb, 3);
@@ -197,6 +202,8 @@ impl Job {
 
 /// What an export's worker reports.
 enum Step {
+    /// The scene is ready: ray tracing begins.
+    Prepared,
     /// A ray traced part of the picture, RGB.
     Tile(Tile, Vec<u8>),
     Saving,
@@ -632,16 +639,21 @@ impl App {
         let name = display_name(&path);
         self.export.finished = None;
         if self.export.ray_traced {
-            let scene = self.render_scene();
+            let build = self.render_scene();
             let camera = self.doc.camera;
             self.ui_state.status = format!("Rendering {name}…");
             let threads = self.settings.render_threads;
             let task = Task::spawn(ctx, move |sink| {
                 vybe_render::with_threads(threads, move || {
-                    ray_trace_to(&sink, &scene, &camera, (size[0], size[1]), &path);
+                    let scene = build();
+                    if sink.send(Step::Prepared) {
+                        ray_trace_to(&sink, &scene, &camera, (size[0], size[1]), &path);
+                    }
                 });
             });
-            self.export.writing = Some(Job::new(name, size, task));
+            let mut job = Job::new(name, size, task);
+            job.preparing = true;
+            self.export.writing = Some(job);
             return;
         }
         let view = View {
@@ -816,6 +828,10 @@ mod tests {
         // Not a whole number of tiles.
         let mut job = render_job(path.clone(), (20, 21));
         assert_eq!(job.rendered(), 0.0);
+        job.preparing = true;
+        assert_eq!(job.title(), "Preparing scene");
+        job.preparing = false;
+        assert_eq!(job.title(), "Exporting image");
         let message = run(&mut job).unwrap();
         assert!(message.contains("20 × 21"), "{message}");
         assert_eq!((job.rendered(), job.title()), (1.0, "Saving image"));

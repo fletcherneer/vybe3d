@@ -23,6 +23,23 @@ pub fn find_texture(materials: &[MaterialLibrary], m: &ObjectMaterial, id: u32) 
     materials[l].presets[i].texture(id).cloned()
 }
 
+/// The status line while the scene is being made ready.
+const PREPARING: &str = "Preparing the scene…";
+
+/// A copy of `scene` whose materials carry their presets' textures, so that it can be made
+/// ready to ray trace away from the libraries. An object's own textures still come first.
+fn with_textures(scene: &Scene, materials: &[MaterialLibrary]) -> Scene {
+    let mut scene = scene.clone();
+    for o in &mut scene.objects {
+        let preset = o.material.preset.as_ref();
+        if let Some((l, i)) = preset.and_then(|p| find_preset(materials, p)) {
+            let textures = materials[l].presets[i].textures.clone();
+            o.material.textures.extend(textures);
+        }
+    }
+    scene
+}
+
 /// What a render looks like before any tile: nothing, so the live view shows through.
 fn unrendered([w, h]: [u32; 2]) -> egui::ColorImage {
     egui::ColorImage::filled([w as usize, h as usize], egui::Color32::TRANSPARENT)
@@ -42,10 +59,11 @@ pub struct RenderView {
 }
 
 impl RenderView {
-    /// Starts rendering `scene` from `camera` at `size` pixels.
+    /// Starts rendering what `build` makes, from `camera` at `size` pixels. `snapshot` is the
+    /// document's scene it was taken from.
     pub fn start(
         ctx: &egui::Context,
-        scene: RenderScene,
+        build: impl FnOnce() -> RenderScene + Send + 'static,
         snapshot: Scene,
         camera: Camera,
         [w, h]: [u32; 2],
@@ -53,6 +71,10 @@ impl RenderView {
     ) -> Self {
         let task = Task::spawn(ctx, move |sink| {
             vybe_render::with_threads(threads, move || {
+                let scene = build();
+                if !sink.alive() {
+                    return;
+                }
                 let settings = Settings::default();
                 vybe_render::render_tiles(&scene, &camera, (w, h), &settings, |news| {
                     sink.alive() && sink.send(news)
@@ -103,6 +125,11 @@ impl RenderView {
         self.task.is_some()
     }
 
+    /// Still making the scene ready: no tile has been begun.
+    pub fn preparing(&self) -> bool {
+        self.rendering() && self.pixels_done == 0 && self.active.is_empty()
+    }
+
     /// 0..1.
     pub fn progress(&self) -> f32 {
         let all = u64::from(self.image.width) * u64::from(self.image.height);
@@ -120,15 +147,28 @@ impl RenderView {
 }
 
 impl App {
-    /// The document's scene, ready to ray trace.
-    pub(crate) fn render_scene(&self) -> RenderScene {
-        let materials = &self.library.materials;
-        let lookup = |m: &ObjectMaterial, id: u32| find_texture(materials, m, id);
-        RenderScene::new(&self.doc.scene, &lookup, self.library.textures.tables())
+    /// Makes the document's scene ready to ray trace, when called: that takes seconds for a
+    /// big one, so call it in the background.
+    pub(crate) fn render_scene(&self) -> impl FnOnce() -> RenderScene + Send + 'static {
+        let scene = with_textures(&self.doc.scene, &self.library.materials);
+        let tables = self.library.textures.tables();
+        move || {
+            let lookup = |m: &ObjectMaterial, id: u32| m.texture(id).cloned();
+            RenderScene::new(&scene, &lookup, tables)
+        }
     }
 
     /// Render: starts ray tracing the viewport's view at its size.
     pub(crate) fn start_render(&mut self, ctx: &egui::Context) {
+        // Asking again for what's already under way changes nothing.
+        let under_way = self
+            .ui_state
+            .render
+            .as_ref()
+            .is_some_and(|r| r.rendering() && r.is_current(&self.doc.scene, &self.doc.camera));
+        if under_way {
+            return;
+        }
         let size = self.viewport_pixels(ctx);
         self.ui_state.render = Some(RenderView::start(
             ctx,
@@ -150,8 +190,13 @@ impl App {
             return;
         }
         if r.poll() {
-            self.ui_state.status = format!("Rendering… {:.0}%", r.progress() * 100.0);
-        } else if self.ui_state.status.starts_with("Rendering") {
+            self.ui_state.status = if r.preparing() {
+                PREPARING.into()
+            } else {
+                format!("Rendering… {:.0}%", r.progress() * 100.0)
+            };
+        } else if self.ui_state.status.starts_with("Rendering") || self.ui_state.status == PREPARING
+        {
             self.ui_state.status = "Rendered. Esc or any change returns to the live view.".into();
         }
     }
@@ -159,7 +204,8 @@ impl App {
     /// Esc: back to the live viewport. True if a render was showing.
     pub(crate) fn close_render(&mut self) -> bool {
         let had = self.ui_state.render.take().is_some();
-        if had && self.ui_state.status.starts_with("Render") {
+        let status = &self.ui_state.status;
+        if had && (status.starts_with("Render") || status == PREPARING) {
             self.ui_state.status.clear();
         }
         had
@@ -256,6 +302,61 @@ mod tests {
     }
 
     #[test]
+    fn a_scene_taken_for_rendering_finds_the_same_textures() {
+        let own = Texture {
+            name: "own".into(),
+            ..Default::default()
+        };
+        let preset = MaterialPreset {
+            pictures: Vec::new(),
+            id: 1,
+            name: "P".into(),
+            material: Material::default(),
+            preview: None,
+            textures: vec![(7, Texture::default()), (8, Texture::default())],
+        };
+        let libs = vec![MaterialLibrary {
+            file: Default::default(),
+            name: "L".into(),
+            presets: vec![preset.clone()],
+        }];
+        let mut scene = Scene::default();
+        let mut object = Object::new("a", Primitive::Cube.mesh(), 10.0);
+        object.material = ObjectMaterial::from_preset("L", &preset);
+        object.material.textures = vec![(7, own)];
+        scene.add(object);
+        let taken = with_textures(&scene, &libs);
+        for id in [7, 8, 9] {
+            assert_eq!(
+                taken.objects[0].material.texture(id).cloned(),
+                find_texture(&libs, &scene.objects[0].material, id),
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_window_is_told_while_the_scene_is_being_prepared() {
+        let ctx = egui::Context::default();
+        let (ready, wait) = std::sync::mpsc::channel::<()>();
+        let scene = Scene::default();
+        let build = move || {
+            wait.recv().unwrap();
+            let tables = Arc::new(vybe_materials::Tables::fallback());
+            RenderScene::new(&Scene::default(), &|_, _| None, tables)
+        };
+        // Starting returns at once, though the scene isn't ready.
+        let mut r = RenderView::start(&ctx, build, scene, Camera::default(), [20, 40], 0);
+        assert!(r.poll() && r.preparing());
+        ready.send(()).unwrap();
+        while r.poll() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!r.preparing());
+        assert_eq!(r.progress(), 1.0);
+    }
+
+    #[test]
     fn a_render_follows_the_document() {
         let ctx = egui::Context::default();
         let mut scene = Scene::default();
@@ -266,7 +367,7 @@ mod tests {
             Arc::new(vybe_materials::Tables::fallback()),
         );
         let cam = Camera::default();
-        let mut r = RenderView::start(&ctx, rs, scene.clone(), cam, [20, 40], 0);
+        let mut r = RenderView::start(&ctx, move || rs, scene.clone(), cam, [20, 40], 0);
         while r.poll() {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }

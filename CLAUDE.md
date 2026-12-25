@@ -90,7 +90,9 @@ crates/
                preview in a Task; channel/texture logic is `vybe_core::material::Channel`), texture (the texture editor: edits go in
                `ObjectMaterial::edited`, never into the library), terrain (the Terrain Editor window), library (shapes/models/terrains/materials/skies grids,
                hover previews; material libraries are merged under our own headings, `MATERIAL_SECTIONS`), layers (visibility/lock/reorder/delete; the sky is a pinned bottom layer),
-               properties (contextual), menu; ui/theme.rs is the whole look (colours by role, type sizes,
+               properties (contextual), menu, theme_picker (the theme cards in Preferences); ui/theme.rs is the whole look (light and dark: colours that differ come from
+               `theme::colors(ui.visuals())`, never a single constant; appearance.rs picks the theme;
+               colours by role, type sizes,
                spacing, panel and dialog sizes); ui/mod.rs has icons and shared widgets.
                viewport.rs: mouse interaction and building the renderer::Frame. renderer.rs renders offscreen
                in egui-wgpu's `prepare` (shadow map → sky/ground → meshes, 4× MSAA, reverse-Z) and blits in
@@ -107,12 +109,14 @@ crates/
                prompt, native dialogs via rfd, thumbnail from a viewport screenshot); export.rs is File →
                Export Image (PNG via `renderer::render_image`: off-screen render at any size + readback;
                `--export FILE --size WxH [--render]` renders and quits, handy for testing); render.rs is
-               Render (Ctrl+R): vybe-render in a Task, tile by tile (`render_tiles`, one tile per thread), shown over the viewport until the
+               Render (Ctrl+R): vybe-render in a Task, which also prepares the scene (`App::render_scene` returns the job: building it takes seconds, so never call it on the UI thread; export does the same), then renders tile by tile (`render_tiles`, one tile per thread), shown over the viewport until the
                scene or camera changes; settings.rs is the user's preferences
                (`settings.json` in the config folder, edited in ui/preferences.rs, applied by
                `App::apply_settings`); recovery.rs autosaves unsaved work and offers it after a crash;
                gpu.rs lists graphics cards and picks the viewport's; disc.rs is File → Import
-               Bryce 3D CD (vybe-import in a Task with progress, then `App::use_library` reloads in place)
+               Bryce 3D CD (vybe-import in a Task with progress, then `App::use_library` reloads in place);
+               File → Open Example lists the library's own scenes (`import::example_scenes`). The winit
+               dependency is only there for its `wayland-csd-adwaita` title bar (GNOME draws none)
 docs/formats/  one markdown spec per reverse-engineered format
 re/ghidra/     headless analysis scripts (analyze.sh, ExportDecompiled.java)
 re/bryce-wine/ runs the user's own installed Bryce under Wine in a nested X server (Xephyr) and drives
