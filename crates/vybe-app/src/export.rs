@@ -17,7 +17,7 @@ use crate::ui::theme;
 use crate::viewport::View;
 
 /// Size presets: name, width, height. Zero means "the viewport's own size".
-const PRESETS: [(&str, u32, u32); 7] = [
+pub(crate) const PRESETS: [(&str, u32, u32); 7] = [
     ("Viewport size", 0, 0),
     ("HD (1280 × 720)", 1280, 720),
     ("Full HD (1920 × 1080)", 1920, 1080),
@@ -180,6 +180,11 @@ pub fn parse_size(s: &str) -> Option<[u32; 2]> {
 }
 
 impl Export {
+    /// The size preset the dialog starts on.
+    pub fn set_default_size(&mut self, preset: usize) {
+        self.preset = preset.min(CUSTOM);
+    }
+
     /// An export is running: nothing may change until it's done or cancelled.
     pub fn busy(&self) -> bool {
         self.writing.is_some()
@@ -468,8 +473,11 @@ impl App {
             let scene = self.render_scene();
             let camera = self.doc.camera;
             self.ui_state.status = format!("Rendering {name}…");
+            let threads = self.settings.render_threads;
             let task = Task::spawn(ctx, move |sink| {
-                ray_trace_to(&sink, &scene, &camera, (size[0], size[1]), &path);
+                vybe_render::with_threads(threads, move || {
+                    ray_trace_to(&sink, &scene, &camera, (size[0], size[1]), &path);
+                });
             });
             self.export.writing = Some(Job::new(name, task));
             return;

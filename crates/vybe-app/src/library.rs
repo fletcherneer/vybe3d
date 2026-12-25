@@ -206,14 +206,18 @@ pub fn option(flag: &str) -> Option<String> {
 /// Options that take a value; their values aren't files to import.
 const VALUE_OPTIONS: [&str; 5] = ["--data", "--sky", "--material", "--export", "--size"];
 
-/// Where the imported Bryce data lives: `--data <dir>`, then `$VYBE_DATA`, then the library
+/// Where the imported Bryce data lives: `--data <dir>`, then `$VYBE_DATA`, then the folder
+/// chosen in Preferences, then the library
 /// `vybe3d import` made in the standard location, then a developer's `./re/extracted`.
-pub fn find_data_dir() -> Option<PathBuf> {
+pub fn find_data_dir(chosen: Option<&Path>) -> Option<PathBuf> {
     if let Some(d) = option("--data") {
         return Some(PathBuf::from(d));
     }
     if let Some(d) = std::env::var_os("VYBE_DATA") {
         return Some(PathBuf::from(d));
+    }
+    if let Some(d) = chosen.filter(|d| d.is_dir()) {
+        return Some(d.to_path_buf());
     }
     if let Some(d) = vybe_import::default_library_dir().filter(|d| vybe_import::is_library(d)) {
         return Some(d);

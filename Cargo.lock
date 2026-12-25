@@ -2792,6 +2792,8 @@ dependencies = [
  "png",
  "pollster",
  "rfd",
+ "serde",
+ "serde_json",
  "vybe-ccmf",
  "vybe-core",
  "vybe-formats",

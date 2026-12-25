@@ -68,6 +68,12 @@ What works today:
   to three blended layers, or make new ones
 - **Image export:** save the view as a PNG at up to 8K, ray traced or preview quality, from
   File → Export Image… or the command line, with a progress bar and Cancel while it renders
+- **Preferences** (Edit → Preferences…, Ctrl+,): the graphics card for the viewport, how many
+  processor threads renders use, anti-aliasing and shadow quality, camera speeds and directions,
+  autosave, export folder and size, library location, interface size and undo steps. View menu
+  choices are remembered
+- **Crash recovery:** unsaved work is copied aside every few minutes, and offered back if vybe3d
+  didn't close properly
 - **Progress:** opening files, adding models and reshaping terrains run in the background, with a
   bar at the bottom when they take more than a moment
 - **Bryce scenes (early):** File → Open reads Bryce's `.br3` scene files: shapes, groups,

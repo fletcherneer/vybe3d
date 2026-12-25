@@ -198,8 +198,8 @@ impl App {
         self.frame_sized(
             size,
             View {
-                grid: self.ui_state.show_grid,
-                shadows: self.ui_state.shadows,
+                grid: self.settings.show_grid,
+                shadows: self.settings.shadows,
                 // Thumbnails show the scene, not the selection.
                 selection: !self.file.capturing(),
             },
@@ -329,6 +329,12 @@ impl App {
             (keys, i.modifiers.command, i.modifiers.shift, i.stable_dt)
         });
         if keys != (0.0, 0.0) {
+            let speed = if pan || lift {
+                self.settings.pan_speed
+            } else {
+                self.settings.orbit_factor()
+            };
+            let keys = (keys.0 * speed, keys.1 * speed);
             arrow_move(&mut self.doc.camera, keys, pan, lift, dt);
             ctx.request_repaint();
         }
@@ -388,7 +394,7 @@ impl App {
                 }
                 _ if hand => self.pan_by(ui.ctx(), resp.drag_delta()),
                 _ => {
-                    let d = resp.drag_delta();
+                    let d = resp.drag_delta() * self.settings.orbit_factor();
                     self.doc
                         .camera
                         .orbit(-d.x * controls::ORBIT_YAW, d.y * controls::ORBIT_PITCH);
@@ -428,7 +434,10 @@ impl App {
         if resp.hovered() {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             let zoom = ui.input(|i| i.zoom_delta());
-            self.doc.camera.zoom((1.0 - scroll * controls::ZOOM) / zoom);
+            self.doc.camera.zoom(
+                self.settings
+                    .zoom_by((1.0 - scroll * controls::ZOOM) / zoom),
+            );
         }
 
         if self.gpu_ok {
@@ -489,7 +498,7 @@ impl App {
     /// Pans by a pointer movement in points: the scene follows the pointer at any zoom.
     fn pan_by(&mut self, ctx: &egui::Context, delta: egui::Vec2) {
         let lift = ctx.input(|i| i.modifiers.shift);
-        mouse_pan(&mut self.doc.camera, delta, lift);
+        mouse_pan(&mut self.doc.camera, delta * self.settings.pan_speed, lift);
     }
 }
 

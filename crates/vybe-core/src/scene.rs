@@ -705,6 +705,8 @@ pub struct History {
     undo: Vec<Scene>,
     redo: Vec<Scene>,
     committed: Scene,
+    /// Steps kept, when the user has chosen.
+    limit: Option<usize>,
 }
 
 impl History {
@@ -724,7 +726,17 @@ impl History {
         self.undo
             .push(std::mem::replace(&mut self.committed, scene.clone()));
         self.redo.clear();
-        while self.undo.len() > Self::LIMIT
+        self.trim();
+    }
+
+    /// Keeps at most `steps` undo steps (at least one).
+    pub fn set_limit(&mut self, steps: usize) {
+        self.limit = Some(steps.max(1));
+        self.trim();
+    }
+
+    fn trim(&mut self) {
+        while self.undo.len() > self.limit.unwrap_or(Self::LIMIT)
             || (self.undo.len() > 1 && terrain_triangles(&self.undo) > Self::TERRAIN_BUDGET)
         {
             self.undo.remove(0);
@@ -735,6 +747,7 @@ impl History {
     pub fn reset(&mut self, scene: &Scene) {
         *self = Self {
             committed: scene.clone(),
+            limit: self.limit,
             ..Self::default()
         };
     }
@@ -1187,5 +1200,27 @@ mod tests {
         o.set_terrain(t.clone());
         assert_eq!(o.source, Source::Terrain(t.clone()));
         assert_eq!(o.mesh.positions, t.mesh().positions);
+    }
+    #[test]
+    fn the_undo_limit_can_be_chosen_and_outlasts_a_new_document() {
+        let mut scene = Scene::default();
+        let mut history = History::default();
+        history.reset(&scene);
+        history.set_limit(2);
+        history.reset(&scene);
+        for _ in 0..5 {
+            scene.add(Object::new("a", Primitive::Cube.mesh(), 1.0));
+            history.settle(&scene);
+        }
+        let steps = |h: &mut History, s: &mut Scene| {
+            let mut n = 0;
+            while h.can_undo() {
+                h.undo(s);
+                n += 1;
+            }
+            n
+        };
+        assert_eq!(steps(&mut history, &mut scene), 2);
+        assert_eq!(scene.objects.len(), 3);
     }
 }

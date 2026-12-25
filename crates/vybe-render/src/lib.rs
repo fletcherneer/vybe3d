@@ -102,6 +102,22 @@ pub fn render_rows(
         .collect()
 }
 
+/// Runs `work` with rendering limited to `threads` processor threads (0: all of them).
+pub fn with_threads<R: Send>(threads: usize, work: impl FnOnce() -> R + Send) -> R {
+    let pool = (threads > 0)
+        .then(|| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .ok()
+        })
+        .flatten();
+    match pool {
+        Some(pool) => pool.install(work),
+        None => work(),
+    }
+}
+
 /// The whole image at once.
 pub fn render(
     scene: &RenderScene,
@@ -261,6 +277,15 @@ mod tests {
             1.0,
         );
         assert!(c.length() < 0.05, "only haze: {c}");
+    }
+
+    #[test]
+    fn rendering_keeps_to_the_threads_asked_for() {
+        assert_eq!(with_threads(2, rayon::current_num_threads), 2);
+        assert_eq!(
+            with_threads(0, rayon::current_num_threads),
+            rayon::current_num_threads()
+        );
     }
 
     #[test]

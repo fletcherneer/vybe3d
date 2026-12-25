@@ -21,6 +21,8 @@ use vybe_core::scene::{self, History, Object, ObjectId, Scene, SceneSky, Source}
 use vybe_core::terrain::Terrain;
 
 use crate::library::{self, MaterialLibrary, ModelLibrary, SkyLibrary};
+use crate::recovery;
+use crate::settings::Settings;
 use crate::{disc, document, export, progress, textures, thumbs, ui, viewport};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -118,9 +120,8 @@ pub struct UiState {
     /// Where the viewport was last drawn (thumbnails are cropped from it).
     pub viewport_rect: egui::Rect,
     pub status: String,
-    pub show_grid: bool,
-    pub shadows: bool,
-    pub animate_clouds: bool,
+    /// Edit › Preferences…, when open.
+    pub preferences: Option<ui::preferences::Preferences>,
     pub uniform_scale: bool,
     /// Seconds of cloud animation.
     pub time: f32,
@@ -143,9 +144,7 @@ impl Default for UiState {
             grab: None,
             viewport_rect: egui::Rect::NOTHING,
             status: String::new(),
-            show_grid: true,
-            shadows: true,
-            animate_clouds: false,
+            preferences: None,
             uniform_scale: true,
             time: 0.0,
             render: None,
@@ -168,16 +167,25 @@ pub struct App {
     /// `--export`: render to an image and quit.
     pub auto_export: Option<export::AutoExport>,
     pub gpu_ok: bool,
+    /// The user's preferences.
+    pub settings: Settings,
+    /// Them as last put into effect, and as last written to disk.
+    applied: Settings,
+    written: Settings,
+    settings_file: Option<PathBuf>,
+    /// The crash-recovery copy of unsaved work.
+    pub autosave: recovery::Autosave,
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, settings: Settings) -> Self {
         let gpu_ok = cc
             .wgpu_render_state
             .as_ref()
-            .map(crate::renderer::init)
+            .map(|rs| crate::renderer::init(rs, settings.antialiasing, settings.shadow_size))
             .is_some();
         ui::theme::apply(&cc.egui_ctx);
+        cc.egui_ctx.set_zoom_factor(settings.ui_scale);
         let mut app = Self {
             doc: Doc::default(),
             file: document::FileState::with_recent(
@@ -190,8 +198,18 @@ impl App {
             disc: disc::DiscImport::default(),
             auto_export: None,
             gpu_ok,
+            applied: settings.clone(),
+            written: settings.clone(),
+            settings,
+            settings_file: crate::settings::settings_path(),
+            autosave: recovery::Autosave::new(crate::settings::config_dir()),
         };
-        app.load_library(&cc.egui_ctx, library::find_data_dir());
+        app.export.set_default_size(app.settings.export_preset);
+        app.doc.history.set_limit(app.settings.undo_steps);
+        app.load_library(
+            &cc.egui_ctx,
+            library::find_data_dir(app.settings.library_dir.as_deref()),
+        );
         if !app.library.skies.is_empty() {
             app.select_sky(0, 0);
         }
@@ -243,6 +261,10 @@ impl App {
             }
         }
         app.auto_export = export::AutoExport::from_args();
+        // A scripted export, or files to open, aren't the moment to ask about old work.
+        if app.auto_export.is_some() || !library::startup_files().is_empty() {
+            app.autosave.ask_later();
+        }
         if std::env::args().any(|a| a == "--face-sun") {
             app.face_sun();
         }
@@ -558,6 +580,62 @@ impl App {
         }
     }
 
+    pub(crate) fn open_preferences(&mut self, ctx: &egui::Context) {
+        self.ui_state.preferences = Some(ui::preferences::Preferences::open(ctx));
+    }
+
+    /// Puts changed preferences into effect, and remembers them.
+    fn apply_settings(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        let (new, old) = (self.settings.clone(), self.applied.clone());
+        if new.ui_scale != old.ui_scale {
+            ctx.set_zoom_factor(new.ui_scale);
+        } else if ctx.zoom_factor() != new.ui_scale {
+            // Ctrl + and Ctrl − change it too.
+            let range = crate::settings::UI_SCALE_RANGE;
+            let zoom = ctx.zoom_factor().clamp(*range.start(), *range.end());
+            ctx.set_zoom_factor(zoom);
+            self.settings.ui_scale = zoom;
+        }
+        if (new.antialiasing, new.shadow_size) != (old.antialiasing, old.shadow_size)
+            && let Some(rs) = frame.wgpu_render_state()
+        {
+            crate::renderer::init(rs, new.antialiasing, new.shadow_size);
+        }
+        if new.undo_steps != old.undo_steps {
+            self.doc.history.set_limit(new.undo_steps);
+        }
+        if new.export_preset != old.export_preset {
+            self.export.set_default_size(new.export_preset);
+        }
+        if new.export_dir != old.export_dir {
+            self.export.dir = None;
+        }
+        if new.library_dir != old.library_dir {
+            match library::find_data_dir(new.library_dir.as_deref()) {
+                Some(dir) => self.use_library(ctx, dir),
+                None => self.load_library(ctx, None),
+            }
+        }
+        self.applied = self.settings.clone();
+        // Not while a slider is being dragged, and never for a scripted export.
+        if !ctx.input(|i| i.pointer.any_down()) && self.auto_export.is_none() {
+            self.write_settings();
+        }
+    }
+
+    fn write_settings(&mut self) {
+        if self.settings == self.written {
+            return;
+        }
+        if let Some(path) = &self.settings_file
+            && let Err(e) = self.settings.save(path)
+        {
+            self.ui_state.status = format!("Couldn't save your preferences: {e}");
+        }
+        // Tried once; a broken folder isn't retried every frame.
+        self.written = self.settings.clone();
+    }
+
     fn shortcuts(&mut self, ctx: &egui::Context) {
         // Nothing changes under a running export.
         if self.export.busy() {
@@ -583,11 +661,15 @@ impl App {
                 self.open_export();
             } else if pressed(M::COMMAND, Key::R) {
                 self.start_render(ctx);
+            } else if pressed(M::COMMAND, Key::Comma) {
+                self.open_preferences(ctx);
             } else if pressed(M::COMMAND, Key::Q) {
                 self.command(Command::Intent(Intent::Quit));
             }
         }
         if self.file.confirm.is_some()
+            || self.ui_state.preferences.is_some()
+            || self.autosave.asking()
             || self.file.error.is_some()
             || self.export.open
             || self.disc.open
@@ -634,9 +716,17 @@ impl eframe::App for App {
         storage.set_string(RECENT_KEY, self.file.recent_text());
     }
 
+    /// A clean quit: the recovery copy has done its job.
+    fn on_exit(&mut self) {
+        if self.auto_export.is_none() {
+            self.write_settings();
+        }
+        self.autosave.remove();
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        if self.ui_state.animate_clouds {
+        if self.settings.animate_clouds {
             // A long stall (the window was hidden, a dialog was open) shouldn't make clouds jump.
             const MAX_STEP: f32 = 0.1;
             self.ui_state.time += ctx.input(|i| i.stable_dt).min(MAX_STEP);
@@ -724,7 +814,10 @@ impl eframe::App for App {
         self.export_frame(&ctx, frame);
         self.auto_export_frame(&ctx, frame);
         self.disc_import_frame(&ctx);
+        self.preferences_window(&ctx, frame);
         self.document_frame(&ctx, frame);
+        self.recovery_frame(&ctx);
+        self.apply_settings(&ctx, frame);
     }
 }
 

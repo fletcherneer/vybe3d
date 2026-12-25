@@ -318,6 +318,9 @@ fn picture_uv(p: vec3<f32>) -> vec2<f32> {
     return uv * obj.picture.xy;
 }
 
+/// Without multisampling, see-through parts are cut out whole.
+override cutout: f32 = 0.0;
+
 @fragment
 fn mesh_fs(in: MeshOut) -> @location(0) vec4<f32> {
     // Imported models often have inconsistent winding, so light both sides.

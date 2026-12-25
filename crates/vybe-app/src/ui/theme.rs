@@ -120,6 +120,9 @@ pub const TEXTURE_EDITOR_AT: [f32; 2] = [660.0, 40.0];
 /// Content width of dialogs: most of them, and those with long lists or paths.
 pub const DIALOG_WIDTH: f32 = 400.0;
 pub const DIALOG_WIDTH_WIDE: f32 = 460.0;
+/// The Preferences window's page, and its drop-downs.
+pub const PREFERENCES_HEIGHT: f32 = 230.0;
+pub const PREFERENCES_CHOICE_WIDTH: f32 = 220.0;
 /// A scrolling list inside a dialog stops growing at this height.
 pub const DIALOG_LIST_HEIGHT: f32 = 160.0;
 

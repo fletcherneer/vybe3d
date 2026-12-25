@@ -541,6 +541,7 @@ fn color32(c: [f32; 3]) -> Color32 {
 mod layers;
 mod library;
 mod menu;
+pub mod preferences;
 mod properties;
 
 #[cfg(test)]

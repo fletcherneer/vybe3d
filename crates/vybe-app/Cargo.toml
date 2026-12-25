@@ -22,6 +22,8 @@ vybe-formats = { path = "../vybe-formats", features = ["serde"] }
 vybe-materials = { path = "../vybe-materials" }
 vybe-render = { path = "../vybe-render" }
 rfd = "0.18.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 pollster = "1.0.3"
 png = "0.18.1"
 

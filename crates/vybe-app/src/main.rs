@@ -7,10 +7,13 @@ mod cli;
 mod disc;
 mod document;
 mod export;
+mod gpu;
 mod library;
 mod progress;
+mod recovery;
 mod render;
 mod renderer;
+mod settings;
 mod task;
 mod textures;
 mod thumbs;
@@ -23,7 +26,10 @@ fn main() -> eframe::Result {
     if let Some(code) = cli::run() {
         std::process::exit(code);
     }
-    let options = eframe::NativeOptions {
+    let settings = settings::settings_path()
+        .map(|p| settings::Settings::load(&p))
+        .unwrap_or_default();
+    let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("vybe3d")
             .with_inner_size([1500.0, 900.0])
@@ -32,9 +38,12 @@ fn main() -> eframe::Result {
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
+    if let Some(card) = settings.viewport_gpu.clone() {
+        gpu::prefer(&mut options, card);
+    }
     eframe::run_native(
         "vybe3d",
         options,
-        Box::new(|cc| Ok(Box::new(app::App::new(cc)))),
+        Box::new(|cc| Ok(Box::new(app::App::new(cc, settings)))),
     )
 }

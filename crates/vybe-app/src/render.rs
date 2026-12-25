@@ -44,19 +44,22 @@ impl RenderView {
         snapshot: Scene,
         camera: Camera,
         [w, h]: [u32; 2],
+        threads: usize,
     ) -> Self {
         let task = Task::spawn(ctx, move |sink| {
             let settings = Settings::default();
-            for y in (0..h).step_by(BAND as usize) {
-                if !sink.alive() {
-                    return;
+            vybe_render::with_threads(threads, move || {
+                for y in (0..h).step_by(BAND as usize) {
+                    if !sink.alive() {
+                        return;
+                    }
+                    let rows =
+                        vybe_render::render_rows(&scene, &camera, (w, h), y..y + BAND, &settings);
+                    if !sink.send((y, rows)) {
+                        return;
+                    }
                 }
-                let rows =
-                    vybe_render::render_rows(&scene, &camera, (w, h), y..y + BAND, &settings);
-                if !sink.send((y, rows)) {
-                    return;
-                }
-            }
+            });
         });
         Self {
             image: Image::new(w, h),
@@ -134,6 +137,7 @@ impl App {
             self.doc.scene.clone(),
             self.doc.camera,
             size,
+            self.settings.render_threads,
         ));
     }
 
@@ -256,7 +260,7 @@ mod tests {
             Arc::new(vybe_materials::Tables::fallback()),
         );
         let cam = Camera::default();
-        let mut r = RenderView::start(&ctx, rs, scene.clone(), cam, [20, 40]);
+        let mut r = RenderView::start(&ctx, rs, scene.clone(), cam, [20, 40], 0);
         while r.poll(&ctx) {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }

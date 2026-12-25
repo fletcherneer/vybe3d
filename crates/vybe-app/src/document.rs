@@ -314,7 +314,12 @@ impl App {
                     .map(Path::to_path_buf)
             });
         let dir = match purpose {
-            DialogPurpose::ExportImage => self.export.dir.clone().or(dir),
+            DialogPurpose::ExportImage => self
+                .export
+                .dir
+                .clone()
+                .or_else(|| self.settings.export_dir.clone())
+                .or(dir),
             _ => dir,
         };
         let mut d = rfd::AsyncFileDialog::new().set_parent(frame);

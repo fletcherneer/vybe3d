@@ -108,7 +108,10 @@ crates/
                Export Image (PNG via `renderer::render_image`: off-screen render at any size + readback;
                `--export FILE --size WxH [--render]` renders and quits, handy for testing); render.rs is
                Render (Ctrl+R): vybe-render in a Task, band by band, shown over the viewport until the
-               scene or camera changes; disc.rs is File → Import
+               scene or camera changes; settings.rs is the user's preferences
+               (`settings.json` in the config folder, edited in ui/preferences.rs, applied by
+               `App::apply_settings`); recovery.rs autosaves unsaved work and offers it after a crash;
+               gpu.rs lists graphics cards and picks the viewport's; disc.rs is File → Import
                Bryce 3D CD (vybe-import in a Task with progress, then `App::use_library` reloads in place)
 docs/formats/  one markdown spec per reverse-engineered format
 re/ghidra/     headless analysis scripts (analyze.sh, ExportDecompiled.java)

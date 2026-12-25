@@ -17,9 +17,9 @@ use crate::textures::Volume;
 use vybe_formats::preview::Preview;
 use vybe_render::mapping::PictureFrame;
 
-const SAMPLES: u32 = 4;
+/// Samples per pixel with anti-aliasing on (every graphics card has 4).
+const SMOOTH_SAMPLES: u32 = 4;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-const SHADOW_SIZE: u32 = 2048;
 /// Bytes between objects' uniforms: room for `ObjectUniform`, in steps of the 256-byte offset
 /// alignment every wgpu device accepts.
 const OBJECT_STRIDE: u64 = 512;
@@ -195,6 +195,7 @@ struct Targets {
 
 struct Gpu {
     format: wgpu::TextureFormat,
+    samples: u32,
     sky: wgpu::RenderPipeline,
     mesh: wgpu::RenderPipeline,
     shadow: wgpu::RenderPipeline,
@@ -268,7 +269,10 @@ const VERTEX_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayou
     attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3],
 };
 
-pub fn init(rs: &egui_wgpu::RenderState) {
+/// Sets up (or, when the quality settings change, rebuilds) the viewport's GPU state.
+pub fn init(rs: &egui_wgpu::RenderState, antialiasing: bool, shadow_size: u32) {
+    let samples = if antialiasing { SMOOTH_SAMPLES } else { 1 };
+    let shadow_size = shadow_size.min(rs.device.limits().max_texture_dimension_2d);
     let device = &rs.device;
     let format = rs.target_format;
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -391,7 +395,7 @@ pub fn init(rs: &egui_wgpu::RenderState) {
     let blit_layout = layout(&[Some(&blit_bgl)]);
 
     let msaa = wgpu::MultisampleState {
-        count: SAMPLES,
+        count: samples,
         ..Default::default()
     };
     let depth = |write: bool, compare| wgpu::DepthStencilState {
@@ -435,7 +439,11 @@ pub fn init(rs: &egui_wgpu::RenderState) {
         fragment: Some(wgpu::FragmentState {
             module: &shader,
             entry_point: Some("mesh_fs"),
-            compilation_options: Default::default(),
+            // Without multisampling there's no coverage to cut see-through parts with.
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: &[("cutout", if antialiasing { 0.0 } else { 1.0 })],
+                ..Default::default()
+            },
             targets: &color_target,
         }),
         primitive: wgpu::PrimitiveState {
@@ -445,7 +453,7 @@ pub fn init(rs: &egui_wgpu::RenderState) {
         depth_stencil: Some(depth(true, wgpu::CompareFunction::Greater)),
         // Coverage from the fragment's alpha: texture-driven transparency (scene.wgsl).
         multisample: wgpu::MultisampleState {
-            alpha_to_coverage_enabled: true,
+            alpha_to_coverage_enabled: antialiasing,
             ..msaa
         },
         multiview_mask: None,
@@ -507,8 +515,8 @@ pub fn init(rs: &egui_wgpu::RenderState) {
     let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("shadow map"),
         size: wgpu::Extent3d {
-            width: SHADOW_SIZE,
-            height: SHADOW_SIZE,
+            width: shadow_size,
+            height: shadow_size,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
@@ -592,6 +600,7 @@ pub fn init(rs: &egui_wgpu::RenderState) {
         no_picture,
         pictures: HashMap::new(),
         targets: None,
+        samples,
     });
 }
 
@@ -741,7 +750,7 @@ impl Gpu {
         let color = tex(
             "scene msaa",
             self.format,
-            SAMPLES,
+            self.samples,
             wgpu::TextureUsages::RENDER_ATTACHMENT,
         );
         let resolve_tex = texture(
@@ -756,7 +765,7 @@ impl Gpu {
         let depth = tex(
             "scene depth",
             DEPTH,
-            SAMPLES,
+            self.samples,
             wgpu::TextureUsages::RENDER_ATTACHMENT,
         );
         let blit = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -921,12 +930,21 @@ impl Gpu {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("scene"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &t.color,
+                // With one sample there's nothing to resolve: draw the image directly.
+                view: if self.samples > 1 {
+                    &t.color
+                } else {
+                    &t.resolve
+                },
                 depth_slice: None,
-                resolve_target: Some(&t.resolve),
+                resolve_target: (self.samples > 1).then_some(&t.resolve),
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Discard,
+                    store: if self.samples > 1 {
+                        wgpu::StoreOp::Discard
+                    } else {
+                        wgpu::StoreOp::Store
+                    },
                 },
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {

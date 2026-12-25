@@ -53,11 +53,18 @@ impl App {
                     self.doc.scene.selected = None;
                     self.ui_state.sky_selected = false;
                 }
+                ui.separator();
+                if ui
+                    .add(egui::Button::new("Preferences…").shortcut_text("Ctrl+,"))
+                    .clicked()
+                {
+                    self.open_preferences(ui.ctx());
+                }
             });
             ui.menu_button("View", |ui| {
-                ui.checkbox(&mut self.ui_state.show_grid, "Ground grid");
-                ui.checkbox(&mut self.ui_state.shadows, "Shadows");
-                ui.checkbox(&mut self.ui_state.animate_clouds, "Animate clouds");
+                ui.checkbox(&mut self.settings.show_grid, "Ground grid");
+                ui.checkbox(&mut self.settings.shadows, "Shadows");
+                ui.checkbox(&mut self.settings.animate_clouds, "Animate clouds");
                 ui.separator();
                 if ui
                     .add(egui::Button::new("Frame selection").shortcut_text("F"))
