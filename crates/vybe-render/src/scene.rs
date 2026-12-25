@@ -296,10 +296,9 @@ impl RenderScene {
             return Vec::new();
         }
         let local = object.to_object.transform_point3(p);
-        let span = (object.local_max - object.local_min).max(Vec3::splat(1e-6));
         let env = Env {
             altitude: f64::from(
-                ((local.y - object.local_min.y) / span.y).clamp(0.0, 1.0)
+                object.height_at(local)
                     - if object.material.flags & FLAG_VOLUME != 0 {
                         0.5
                     } else {
@@ -322,6 +321,19 @@ impl RenderScene {
             })
             .chain(pictures)
             .collect()
+    }
+}
+
+impl RenderObject {
+    /// How far up the object the object-space point `p` is, 0 at the bottom to 1 at the top.
+    /// Something flat (an infinite plane) has no height: it's all at 0, where dividing by
+    /// next to nothing would turn rounding noise into a random altitude.
+    pub(crate) fn height_at(&self, p: Vec3) -> f32 {
+        let span = self.local_max.y - self.local_min.y;
+        if span <= 1e-6 {
+            return 0.0;
+        }
+        ((p.y - self.local_min.y) / span).clamp(0.0, 1.0)
     }
 }
 
@@ -435,6 +447,22 @@ mod tests {
             intensity: 10.0,
             matrix,
             visible: true,
+        }
+    }
+
+    #[test]
+    fn a_flat_plane_has_no_height() {
+        use vybe_core::plane::PlaneKind;
+        let mut g = vybe_core::scene::Object::plane(PlaneKind::Ground);
+        g.position.y = 0.01;
+        let mut scene = vybe_core::scene::Scene::default();
+        scene.add(g);
+        let tables = std::sync::Arc::new(vybe_materials::Tables::fallback());
+        let rs = RenderScene::new(&scene, &|_, _| None, tables);
+        let plane = &rs.objects[rs.planes[0].1 as usize];
+        // Rounding leaves hit points a hair above or below the plane.
+        for noise in [-1e-5, -1e-7, 0.0, 1e-7, 1e-5] {
+            assert_eq!(plane.height_at(Vec3::new(3.0, noise, 4.0)), 0.0, "{noise}");
         }
     }
 

@@ -156,12 +156,11 @@ impl RenderScene {
             samples.iter().find(|(t, _)| *t == r).map(|(_, s)| *s)
         };
         let local = obj.to_object.transform_point3(h.point);
-        let span = (obj.local_max.y - obj.local_min.y).max(1e-6);
         let (s, bump) = Surface::textured(
             h.material,
             &Textures {
                 sample: &lookup,
-                height: ((local.y - obj.local_min.y) / span).clamp(0.0, 1.0),
+                height: obj.height_at(local),
             },
         );
         let n = if bump == Vec3::ZERO {
