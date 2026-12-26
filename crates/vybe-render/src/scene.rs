@@ -12,6 +12,7 @@ use vybe_core::scene::Source;
 use vybe_core::scene::{BRYCE_UNIT, Light, LightKind, Scene, SceneSky};
 use vybe_formats::material::{Material, TextureRef};
 use vybe_formats::picture::Picture;
+use vybe_formats::sky::{Sky, SkyMode};
 use vybe_formats::texture::Texture;
 use vybe_materials::{Env, Sample, Tables, TextureEval};
 
@@ -22,6 +23,8 @@ use crate::volume::FLAG_VOLUME;
 
 /// Sky flag: the sky's colour also lights surfaces from above (`docs/formats/sky.md`).
 const SKY_LIGHT_FLAG: u32 = 0x100;
+/// The weight of the sky's and light's colours beside the dome colour in the sky light.
+const SKY_LIGHT_MIX: f32 = 0.2;
 
 /// The ground's colour: the viewport's ground, so the two look alike.
 pub use vybe_core::plane::GROUND_COLOR;
@@ -71,7 +74,8 @@ pub(crate) struct TriangleSource {
 /// The sun and the sky's light, as the lighting routine reads them.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Lighting {
-    /// Unit vector towards the sun.
+    /// Unit vector towards the sun, or at night towards the moon
+    /// ([`SceneSky::key_light`]); likewise its colour and intensity.
     pub sun_dir: Vec3,
     pub sun_color: Vec3,
     pub sun_intensity: f32,
@@ -406,27 +410,45 @@ impl Lighting {
         let Some(sky) = sky else {
             let s = SceneSky::new(None, Default::default(), None);
             let (c, i) = DEFAULT_AMBIENT;
+            let key = s.key_light();
             return Self {
-                sun_dir: s.sun_dir(),
-                sun_color: Vec3::from_array(s.sun.light_color.0),
-                sun_intensity: s.sun.intensity as f32,
+                sun_dir: key.dir,
+                sun_color: key.color,
+                sun_intensity: key.intensity,
                 ambient: Vec3::from_array(c) * i,
                 shadow_intensity: DEFAULT_SHADOW_INTENSITY,
                 sky_light: None,
             };
         };
         let s = &sky.sky;
-        let sun_dir = sky.sun_dir();
+        let key = sky.key_light();
         Self {
-            sun_dir,
-            sun_color: Vec3::from_array(sky.sun.light_color.0),
-            sun_intensity: sky.sun.intensity as f32,
+            sun_dir: key.dir,
+            sun_color: key.color,
+            sun_intensity: key.intensity,
             ambient: Vec3::from_array(s.ambient_color.0) * s.ambient_intensity as f32,
             shadow_intensity: (s.shadow_intensity as f32).clamp(0.0, 1.0),
-            sky_light: (s.flags & SKY_LIGHT_FLAG != 0)
-                .then(|| Vec3::from_array(crate::sky::palette(s, sun_dir.y).0.0)),
+            sky_light: (s.flags & SKY_LIGHT_FLAG != 0).then(|| sky_light(sky)),
         }
     }
+}
+
+/// The colour a sky with [`SKY_LIGHT_FLAG`] lights surfaces with from above (@0x58ef90): mostly
+/// its Sky Dome colour. Skies that work out their own colours add some of those, and of the
+/// light's; Custom skies don't.
+fn sky_light(sky: &SceneSky) -> Vec3 {
+    let s = &sky.sky;
+    let dome = Vec3::from_array(s.dome_color.0);
+    if s.mode() == SkyMode::Custom {
+        return dome;
+    }
+    let own = Vec3::from_array(Sky::sun_sky_color(f64::from(sky.sun_dir().y)).0);
+    // Bryce adjusts the halo and cloud colours for the sun's height first; at this weight
+    // the stored ones are close enough.
+    let halo = Vec3::from_array(sky.sun.halo_color.0);
+    let cloud = Vec3::from_array(s.cumulus_color.0);
+    let mixed = 2.0 * own + halo + cloud + sky.key_light().color;
+    (mixed * SKY_LIGHT_MIX + dome) * 0.5
 }
 
 #[cfg(test)]
@@ -594,7 +616,18 @@ mod tests {
         assert_eq!(l.shadow_intensity, 1.0, "clamped");
         assert!(l.sky_light.is_none());
         sky.sky.flags |= SKY_LIGHT_FLAG;
-        assert!(Lighting::new(Some(&sky)).sky_light.is_some());
+        sky.sky.dome_color = vybe_formats::Rgb([1.0, 0.5, 0.0]);
+        // A Custom sky lights with its dome colour alone.
+        sky.sky.set_mode(SkyMode::Custom);
+        let custom = Lighting::new(Some(&sky)).sky_light.unwrap();
+        assert_eq!(custom, Vec3::new(1.0, 0.5, 0.0));
+        // Others add their own colours to half of it.
+        sky.sky.set_mode(SkyMode::Soft);
+        let soft = Lighting::new(Some(&sky)).sky_light.unwrap();
+        assert!(
+            soft.cmpge(custom * 0.5).all() && soft != custom * 0.5,
+            "{soft}"
+        );
         // Without a sky, the viewport's defaults.
         let d = Lighting::new(None);
         assert_eq!(d.shadow_intensity, DEFAULT_SHADOW_INTENSITY);

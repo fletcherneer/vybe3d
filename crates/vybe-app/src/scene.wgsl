@@ -11,7 +11,7 @@ struct Globals {
     cam_fwd: vec4<f32>,    // w = tan(fov / 2)
     cam_right: vec4<f32>,  // w = aspect
     cam_up: vec4<f32>,     // w = time
-    sun_dir: vec4<f32>,    // w = sun intensity
+    sun_dir: vec4<f32>,    // where the sky draws the sun
     sun_color: vec4<f32>,  // disc colour; w = disc radius (radians)
     halo_color: vec4<f32>, // the glow around the sun; w = its exponent, 0 without a sky
     horizon: vec4<f32>,    // horizon colour for the current sky mode (computed on the CPU)
@@ -25,6 +25,7 @@ struct Globals {
     light: vec4<f32>,      // sun light colour
     stratus: vec4<f32>,    // stratus colour; w = layer bits (1 cumulus, 2 stratus)
     wash: vec4<f32>,       // Sky Dome colour wash; w = 1 in Atmosphere Off mode
+    key: vec4<f32>,        // towards the light (sun, or moon at night); w = its intensity
 };
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var shadow_map: texture_depth_2d;
@@ -208,7 +209,7 @@ fn sky_color(d: vec3<f32>) -> vec3<f32> {
 
 /// 1 = lit, 0 = in shadow. 3×3 PCF.
 fn sun_visibility(p: vec3<f32>, n: vec3<f32>) -> f32 {
-    if (g.extra.z < 0.5 || g.sun_dir.y <= 0.0) {
+    if (g.extra.z < 0.5 || g.key.y <= 0.0) {
         return 1.0;
     }
     let lp = g.light_vp * vec4<f32>(p + n * 0.05, 1.0);
@@ -229,11 +230,11 @@ fn sun_visibility(p: vec3<f32>, n: vec3<f32>) -> f32 {
 
 /// Light reaching a surface facing `n` at `p`: the sun (shadowed) plus the sky's fill.
 fn irradiance(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
-    let ndl = max(dot(n, g.sun_dir.xyz), 0.0);
+    let ndl = max(dot(n, g.key.xyz), 0.0);
     let vis = sun_visibility(p, n);
     let sky_fill = mix(pale_horizon(), g.dome.rgb, n.y * 0.5 + 0.5) * 0.15;
     let ambient = g.ambient.rgb * g.ambient.w * 0.35 + sky_fill + g.wash.rgb * (1.0 - g.wash.w) * 0.15;
-    return g.light.rgb * g.sun_dir.w * ndl * vis + ambient;
+    return g.light.rgb * g.key.w * ndl * vis + ambient;
 }
 
 fn shade(albedo: vec3<f32>, p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
@@ -245,7 +246,7 @@ fn environment(d: vec3<f32>) -> vec3<f32> {
     if (d.y >= 0.0) {
         return sky_color(d);
     }
-    return mix(vec3<f32>(0.55, 0.53, 0.5) * (g.light.rgb * g.sun_dir.w * max(g.sun_dir.y, 0.0) + 0.3), pale_horizon(), exp(d.y * 6.0));
+    return mix(vec3<f32>(0.55, 0.53, 0.5) * (g.light.rgb * g.key.w * max(g.key.y, 0.0) + 0.3), pale_horizon(), exp(d.y * 6.0));
 }
 
 fn tone(c: vec3<f32>) -> vec3<f32> {
@@ -451,8 +452,8 @@ fn mesh_fs(in: MeshOut) -> @location(0) vec4<f32> {
         let behind = environment(-view) * obj.transparent.rgb;
         c = mix(c, behind, transparency);
     }
-    let h = normalize(view + g.sun_dir.xyz);
-    c += specular * g.light.rgb * g.sun_dir.w * pow(max(dot(n, h), 0.0), max(obj.shine.x, 1.0)) * sun_visibility(in.world, n);
+    let h = normalize(view + g.key.xyz);
+    c += specular * g.light.rgb * g.key.w * pow(max(dot(n, h), 0.0), max(obj.shine.x, 1.0)) * sun_visibility(in.world, n);
     let dist = length(g.cam_pos.xyz - in.world);
     // A ground plane carries the grid the default ground would.
     if (obj.shine.y > 0.5 && g.extra.y > 0.5) {

@@ -73,7 +73,7 @@ Then two terms that don't depend on the lights:
 - **Ambient** = the sky's ambient colour × ambient intensity × ambient colour × ambience (the
   scene record's colour and intensity fields, taken to be the sky's by their role).
 - **Sky light** (sky flag 0x100): when the normal points up, + 0.5 · n_y · (diffusion +
-  ambience) · the sky colour · **D**.
+  ambience) · the sky light colour (sky.md, *The light on objects*) · **D**.
 
 ## Reflection and transmission amounts
 With *u* = |n·v|:

@@ -90,12 +90,8 @@ const MIN_SHADOW_ELEVATION: f32 = 0.25;
 /// so without this there'd be nothing to see the scene by.
 const FILL_SUN: f32 = 0.6;
 
-fn viewport_sun(intensity: f64) -> f32 {
-    if intensity > 0.0 {
-        intensity as f32
-    } else {
-        FILL_SUN
-    }
+fn viewport_sun(intensity: f32) -> f32 {
+    if intensity > 0.0 { intensity } else { FILL_SUN }
 }
 
 /// What to draw besides the scene itself.
@@ -182,9 +178,17 @@ impl App {
         }
     }
 
+    /// The light the scene is lit and shadowed by: the sun, or the moon at night.
+    fn key_light(&self) -> vybe_core::scene::KeyLight {
+        match &self.doc.scene.sky {
+            Some(s) => s.key_light(),
+            None => vybe_core::scene::SceneSky::new(None, Default::default(), None).key_light(),
+        }
+    }
+
     /// An orthographic sun camera covering every object and the shadows they cast on the ground.
     fn light_matrix(&self) -> Mat4 {
-        let d = self.sun_dir();
+        let d = self.key_light().dir;
         let Some((mut lo, mut hi)) = self.doc.scene.visible_bounds() else {
             return Mat4::IDENTITY;
         };
@@ -239,7 +243,7 @@ impl App {
             cam_fwd: v4(aim, tan),
             cam_right: v4(right, aspect),
             cam_up: v4(up, self.ui_state.time),
-            sun_dir: v4(sd, 1.0),
+            sun_dir: v4(sd, 0.0),
             sun_color: [1.0; 4],
             halo_color: [1.0, 0.9, 0.7, 0.0],
             horizon: [0.75, 0.8, 0.9, 0.0],
@@ -263,21 +267,23 @@ impl App {
             light: [1.0; 4],
             stratus: [1.0, 1.0, 1.0, 1.0],
             wash: [0.0; 4],
+            key: [0.0; 4],
         };
+        let key = self.key_light();
+        g.key = v4(key.dir, viewport_sun(key.intensity));
+        g.light = v4(key.color, 0.0);
         if let Some(cur) = &self.doc.scene.sky {
-            let (s, sun) = (&cur.sky, &cur.sun);
+            let s = &cur.sky;
             let rgb = |c: Rgb, w: f64| [c.0[0], c.0[1], c.0[2], w as f32];
             // The same colours and amounts the ray tracer uses, but for the sun's tint on
             // haze and fog.
             let sky = vybe_render::sky::Background::new(cur);
             let c4 = |c: Vec3, w: f32| [c.x, c.y, c.z, w];
-            g.sun_dir[3] = viewport_sun(sun.intensity);
             g.sun_color = c4(sky.sun_disc, sky.glow.map_or(0.0, |glow| glow.sun_radius));
             g.halo_color = match sky.glow {
                 Some(glow) => c4(glow.color, glow.exponent),
                 None => c4(sky.sun_halo, 0.0),
             };
-            g.light = rgb(sun.light_color, 0.0);
             g.horizon = c4(sky.horizon, 0.0);
             g.dome = c4(sky.zenith, 0.0);
             let off = sky.flat;

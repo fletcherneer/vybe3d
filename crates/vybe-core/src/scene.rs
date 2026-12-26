@@ -97,7 +97,42 @@ impl SceneSky {
         let d = self.sun.direction;
         Vec3::new(d[0] as f32, d[1] as f32, -d[2] as f32).normalize_or(Vec3::Y)
     }
+
+    /// The light that actually lights the scene (@0x58ef90): the sun, or once it's below the
+    /// horizon a moon opposite it, which is brighter the deeper the sun has sunk. The sky
+    /// still draws the sun where [`Self::sun_dir`] says.
+    pub fn key_light(&self) -> KeyLight {
+        let dir = self.sun_dir();
+        let intensity = self.sun.intensity as f32 * SUN_INTENSITY_SCALE;
+        if dir.y >= 0.0 {
+            return KeyLight {
+                dir,
+                color: Vec3::from_array(self.sun.light_color.0),
+                intensity,
+            };
+        }
+        KeyLight {
+            dir: -dir,
+            color: (MOON_COLOR_PER_DEPTH * -dir.y).min(MOON_COLOR_MAX),
+            intensity,
+        }
+    }
 }
+
+/// The directional light of a sky: see [`SceneSky::key_light`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KeyLight {
+    /// Unit vector towards the light.
+    pub dir: Vec3,
+    pub color: Vec3,
+    pub intensity: f32,
+}
+
+/// What Bryce multiplies the sun's stored intensity by (@0x58ef90).
+const SUN_INTENSITY_SCALE: f32 = 1.1255;
+/// The moon's colour for each unit the sun's direction points down, and the most it gets.
+const MOON_COLOR_PER_DEPTH: Vec3 = Vec3::new(0.5, 0.5, 0.625);
+const MOON_COLOR_MAX: Vec3 = Vec3::new(0.374, 0.374, 0.438);
 
 /// The scale new objects get. Shapes and imported models are sized to fit the cube [-1, 1]³, so
 /// at this scale they're 20 units across.
@@ -794,6 +829,35 @@ pub fn edit_settled(pointer_down: bool, typing: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sun_below_the_horizon_hands_over_to_a_moon_opposite_it() {
+        let lit = |direction: [f64; 3], intensity: f64| {
+            let mut sun = default_sun();
+            sun.direction = direction;
+            sun.intensity = intensity;
+            sun.light_color = Rgb([1.0, 0.5, 0.25]);
+            SceneSky::new(None, Default::default(), Some(sun))
+        };
+        // Up, the horizon included: the sun itself, a little stronger than stored.
+        for direction in [[0.0, 0.6, 0.8], [1.0, 0.0, 0.0]] {
+            let sky = lit(direction, 2.0);
+            let key = sky.key_light();
+            assert_eq!(key.dir, sky.sun_dir());
+            assert_eq!(key.color, Vec3::new(1.0, 0.5, 0.25));
+            assert_eq!(key.intensity, 2.0 * SUN_INTENSITY_SCALE);
+        }
+        // Down: the exact opposite direction, in a colour that isn't the sun's.
+        let sky = lit([0.8, -0.6, 0.0], 1.0);
+        let key = sky.key_light();
+        assert_eq!(key.dir, -sky.sun_dir());
+        assert!(key.dir.y > 0.0);
+        assert!((key.color - Vec3::new(0.3, 0.3, 0.375)).length() < 1e-5);
+        // Far down it stops growing.
+        assert_eq!(lit([0.0, -1.0, 0.0], 1.0).key_light().color, MOON_COLOR_MAX);
+        // A switched-off sun leaves no moon either.
+        assert_eq!(lit([0.0, -1.0, 0.0], 0.0).key_light().intensity, 0.0);
+    }
 
     #[test]
     fn restyling_covers_the_parts_that_looked_the_same() {

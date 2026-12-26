@@ -55,7 +55,7 @@ The sky block starts at 0x108 with `u32 version = 2` and `u32 flags`. Offsets be
 | 0x80, 0x400, 0x800 | haze and fog are drawn only when 0x80 is set and 0x400 and 0x800 are clear; 0x80 without 0x400 also lets haze widen the sun glow and dim the sun. 0x800 also flattens the sky to the default colour | @0x594620, @0x58ef90, @0x5913c0 |
 | 0x2000 / 0x200000 | haze / fog are tinted by the sun | @0x594620 |
 | 0x100000 | the sun disc grows as the sun gets low | @0x5913c0 |
-| 0x100 | adds a sky-colour term to object lighting | @0x5e2680 (object lighting) |
+| 0x100 | adds a sky light to object lighting (see *The light on objects*) | @0x5e2680 (object lighting) |
 | 0x200 | sun linked to the camera view | @0x58ef90 |
 | 0x8000, 0x10000, 0x20000, 0x40000, 0x400000, 0x2000000 | tested by the sky code (0x40000 involves the wind direction) but not identified yet | |
 | 17, 26, 28, 29 | occasionally set in CD files, never seen tested | |
@@ -138,6 +138,28 @@ horizon's glow by (1 − up)², and the second is tinted with the cumulus colour
 thick and lit at its thin edges towards the sun. vybe3d approximates the colouring: both go
 from the cirrus colour where thin to the cumulus colour where solid, dimmed when the sun is
 low. Not implemented: a further fractal break-up, whose strength isn't stored in the file.
+
+## The light on objects (@0x58ef90)
+The same routine that works out the sky's colours leaves on the sun object the light that
+objects get, which its lighting method (vtable 0x62b4c0, slot +0x1b4, @0x5a0270) hands back:
+
+- **Sun up** (direction y ≥ 0): the sun's direction and disc colour.
+- **Sun down:** a moon. The direction is the sun's reversed, and the colour is
+  (0.5, 0.5, 0.625) × −y, at most (0.374, 0.374, 0.438). The sky still draws the sun where it
+  is.
+- **Intensity:** the sun's stored intensity × 1.1255 (constant @0x62a9f0), either way.
+
+vybe3d takes the sun-up colour from the sun's light colour (0x284) rather than its disc
+colour; the two differ in only two CD scenes, and their renders score the same either way.
+
+**Sky light colour** (sky flag 0x100; scene record 0x33c). In Custom mode it's the dome colour
+(0x188). Otherwise it's ½·(dome + 0.2·(2 × sky colour + halo colour + cloud colour + the
+light colour above)). Bryce adjusts the halo and cloud colours for the sun's height first;
+vybe3d uses the stored ones.
+
+Evidence: over the CD scenes these rules take the median render error from 19.4 to 14.8 (the
+moon and intensity), and `Et eggs`, whose dome colour is white, from 46.2 to 24.7 (the sky
+light).
 
 ## `C3dSunLight` (0x380 bytes)
 This class inherits from the generic object (`Obj_e*` channels 0–6, writer @0x578b60, block 0x108–0x27f; layout TBD in `object.md`) and from the light (writer @0x55e200).

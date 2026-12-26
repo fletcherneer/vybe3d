@@ -49,6 +49,8 @@ pub struct Globals {
     pub stratus: [f32; 4],
     /// Sky Dome colour wash; w = 1 in Atmosphere Off mode.
     pub wash: [f32; 4],
+    /// Towards the light that lights the scene (the sun, or the moon); w = its intensity.
+    pub key: [f32; 4],
 }
 
 #[repr(C)]
