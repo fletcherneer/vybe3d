@@ -51,6 +51,10 @@ impl App {
         ui.horizontal(|ui| {
             ui.checkbox(&mut o.visible, "Visible");
             ui.checkbox(&mut o.locked, "Locked");
+            if !o.is_infinite() {
+                ui.checkbox(&mut o.cuts_ground, "Cuts the ground")
+                    .on_hover_text("Renders as a hole in the ground; shown in the live view only while selected");
+            }
             match plane {
                 Some(_) => ui.weak("Infinite plane"),
                 None => ui.weak(format!("{} triangles", o.mesh.triangle_count())),

@@ -89,7 +89,7 @@ pub fn render_pixel(
             let ndc_x = px / width.max(1) as f32 * 2.0 - 1.0;
             let ndc_y = 1.0 - py / height.max(1) as f32 * 2.0;
             let (o, d) = camera.ray(ndc_x, ndc_y, aspect);
-            let c = scene.trace(o, d, settings, 0, Vec3::ONE, 1.0);
+            let c = scene.primary(o, d, settings);
             // Clip each sample, as Bryce's colours are clipped, before averaging.
             sum += c.clamp(Vec3::ZERO, Vec3::ONE);
         }

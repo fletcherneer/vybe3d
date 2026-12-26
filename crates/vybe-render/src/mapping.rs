@@ -15,7 +15,7 @@ pub mod mapping_scale {
     /// coordinates (−1..1 across its widest side).
     pub const OBJECT: f64 = 0.33;
     /// World Space and World Top: per unit of a default-sized object's half width, so the
-    /// pattern keeps its size in the world whatever the object's size.
+    /// pattern keeps its size and place in the world whatever the object does.
     /// Checked against `statue`'s checkered floor: its squares are within 3% of this.
     pub const WORLD: f64 = 0.5;
     /// Parametric, drawn in object space (a volume has no surface coordinates).
@@ -35,16 +35,15 @@ pub struct MappingSpace {
 }
 
 impl MappingSpace {
-    /// The space for Bryce `mapping` mode on an object with these object-space bounds and this
-    /// scale (object to world).
-    pub fn new(mapping: u32, (min, max): (Vec3, Vec3), object_scale: Vec3) -> Self {
+    /// The space for Bryce `mapping` mode on an object with these object-space bounds. World
+    /// mappings ignore the object: give them world points.
+    pub fn new(mapping: u32, (min, max): (Vec3, Vec3)) -> Self {
         if is_world_mapping(mapping) {
-            // Bryce's world is left-handed, so its z runs the other way. The ray tracer passes
-            // world points (with a scale of one); the viewport bakes around the object instead.
-            let s = object_scale.abs().max(Vec3::splat(1e-6)) * Vec3::new(1.0, 1.0, -1.0);
+            // Bryce's world is left-handed, so its z runs the other way.
+            let k = mapping_scale::WORLD as f32 / DEFAULT_OBJECT_SCALE;
             return Self {
                 origin: Vec3::ZERO,
-                units: s / DEFAULT_OBJECT_SCALE * mapping_scale::WORLD as f32,
+                units: Vec3::new(k, k, -k),
             };
         }
         let k = match mapping {
@@ -125,7 +124,8 @@ impl PictureFrame {
         });
         if plane || is_world_mapping(mapping) {
             // In the world's units: half a default-sized object's width each way per repeat.
-            let units = MappingSpace::new(1, (min, max), object_scale).units;
+            let units = object_scale.abs().max(Vec3::splat(1e-6)) / DEFAULT_OBJECT_SCALE
+                * mapping_scale::WORLD as f32;
             return Self {
                 kind: if plane {
                     PictureWrap::Top
@@ -246,18 +246,18 @@ mod tests {
     #[test]
     fn object_space_is_normalised_by_the_widest_side() {
         let b = (Vec3::new(-10.0, 0.0, -1.0), Vec3::new(10.0, 2.0, 1.0));
-        let space = MappingSpace::new(0, b, Vec3::splat(3.0));
+        let space = MappingSpace::new(0, b);
         let p = texture_point(Vec3::new(10.0, 1.0, 0.0), &space, [2.0, 1.0, 0.0]);
         assert!((p[0] - 2.0 * mapping_scale::OBJECT).abs() < 1e-6);
         assert_eq!(&p[1..], &[0.0, 0.0], "centred; a zero scale counts as 1");
-        // The same shape at another size (or object scale) gets the same pattern.
-        let small = MappingSpace::new(0, (b.0 / 10.0, b.1 / 10.0), Vec3::ONE);
+        // The same shape at another size gets the same pattern.
+        let small = MappingSpace::new(0, (b.0 / 10.0, b.1 / 10.0));
         let q = texture_point(Vec3::new(1.0, 0.1, 0.0), &small, [2.0, 1.0, 0.0]);
         assert!((q[0] - p[0]).abs() < 1e-6);
         // Parametric is drawn the same way at its own scale; unknown modes like Object Space.
-        let par = MappingSpace::new(2, b, Vec3::ONE);
+        let par = MappingSpace::new(2, b);
         assert!((par.units.x * 10.0 - mapping_scale::PARAMETRIC as f32).abs() < 1e-6);
-        assert_eq!(MappingSpace::new(99, b, Vec3::ONE), space);
+        assert_eq!(MappingSpace::new(99, b), space);
     }
 
     fn close(a: (f64, f64), b: (f64, f64)) -> bool {
@@ -341,19 +341,16 @@ mod tests {
     }
 
     #[test]
-    fn world_space_follows_the_objects_size() {
+    fn world_space_takes_world_points_whatever_the_object() {
         let b = (Vec3::splat(-1.0), Vec3::splat(1.0));
-        let default = MappingSpace::new(1, b, Vec3::splat(DEFAULT_OBJECT_SCALE));
-        let p = texture_point(Vec3::X, &default, [1.0; 3]);
-        assert!((p[0] - mapping_scale::WORLD).abs() < 1e-6, "{p:?}");
-        // Twice the size: twice as many repeats across it. Stretching stretches the space too.
-        let big = MappingSpace::new(4, b, Vec3::new(20.0, 10.0, 10.0));
-        let q = texture_point(Vec3::new(1.0, 1.0, 0.0), &big, [1.0; 3]);
-        assert!((q[0] - 2.0 * p[0]).abs() < 1e-6 && (q[1] - p[0]).abs() < 1e-6);
-        assert_eq!(
-            big.origin,
-            Vec3::ZERO,
-            "the object's own origin, not its box centre"
-        );
+        let space = MappingSpace::new(1, b);
+        // One default object's width from the origin, and z the other way, as in Bryce.
+        let p = texture_point(Vec3::splat(DEFAULT_OBJECT_SCALE), &space, [1.0; 3]);
+        let k = mapping_scale::WORLD;
+        for (got, want) in p.into_iter().zip([k, k, -k]) {
+            assert!((got - want).abs() < 1e-6, "{p:?}");
+        }
+        let elsewhere = (Vec3::splat(5.0), Vec3::splat(9.0));
+        assert_eq!(MappingSpace::new(4, elsewhere), space);
     }
 }

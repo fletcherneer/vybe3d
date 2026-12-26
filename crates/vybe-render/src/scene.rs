@@ -9,7 +9,7 @@ use vybe_core::material::ObjectMaterial;
 use vybe_core::mesh::Mesh;
 use vybe_core::mesh::Primitive;
 use vybe_core::scene::Source;
-use vybe_core::scene::{BRYCE_UNIT, Light, LightKind, Scene, SceneSky};
+use vybe_core::scene::{BRYCE_UNIT, Dimming, Light, LightKind, Scene, SceneSky};
 use vybe_formats::material::{Material, TextureRef};
 use vybe_formats::picture::Picture;
 use vybe_formats::sky::{Sky, SkyMode};
@@ -48,20 +48,12 @@ struct ObjectTexture {
 }
 
 impl ObjectTexture {
-    fn new(
-        reference: TextureRef,
-        texture: &Texture,
-        mapping: u32,
-        bounds: (Vec3, Vec3),
-        scale: Vec3,
-    ) -> Self {
-        let world = is_world_mapping(mapping);
-        let scale = if world { Vec3::ONE } else { scale };
+    fn new(reference: TextureRef, texture: &Texture, mapping: u32, bounds: (Vec3, Vec3)) -> Self {
         Self {
             reference,
-            space: MappingSpace::new(mapping, bounds, scale),
+            space: MappingSpace::new(mapping, bounds),
             eval: TextureEval::new(texture),
-            world,
+            world: is_world_mapping(mapping),
         }
     }
 
@@ -86,6 +78,10 @@ pub(crate) struct RenderObject {
     scale: Vec3,
     /// An infinite plane, which tiles pictures.
     pub(crate) plane: bool,
+    /// A visible lamp's ball, which mustn't shade its own light.
+    pub(crate) lamp: bool,
+    /// Opens the ground where it is (`Object::cuts_ground`).
+    pub(crate) cuts_ground: bool,
     /// The object's own bounds (object space), for texture altitude.
     pub local_min: Vec3,
     pub local_max: Vec3,
@@ -124,6 +120,10 @@ pub struct RenderScene {
     /// The scene's infinite planes: height, index into `objects`, and whether things rest on
     /// it (a ground plane; water and clouds are passed through). Hit exactly, not as triangles.
     pub(crate) planes: Vec<(f32, u32, bool)>,
+    /// The solids of the objects that cut the ground, each on its own for inside tests.
+    holes: Vec<Bvh>,
+    /// The height of the ground they cut.
+    pub(crate) ground_level: f32,
     pub lighting: Lighting,
     /// Lights besides the sun.
     pub(crate) lights: Vec<RenderLight>,
@@ -134,6 +134,10 @@ pub struct RenderScene {
 /// A point or spotlight, ready to light points.
 #[derive(Debug, Clone)]
 pub(crate) struct RenderLight {
+    dimming: Dimming,
+    pub(crate) casts_shadows: bool,
+    /// Shows beams in light volumes.
+    beams: bool,
     position: Vec3,
     color: Vec3,
     intensity: f32,
@@ -151,6 +155,9 @@ impl RenderLight {
             position: l.position(),
             color: Vec3::from_array(l.color),
             intensity: l.intensity,
+            dimming: l.dimming,
+            casts_shadows: l.casts_shadows,
+            beams: l.glow.is_some(),
             spot: match l.kind {
                 LightKind::Point => None,
                 LightKind::Spot { falloff } => Some((l.matrix.inverse(), falloff)),
@@ -159,9 +166,24 @@ impl RenderLight {
     }
 
     /// The light reaching world point `p`: unit vector towards the light, colour, intensity
-    /// after the spotlight's cone and distance falloff (1/(d + 1), d in Bryce units, @0x5e2680),
+    /// after the spotlight's cone and distance falloff ([`Dimming`], @0x5e2680),
     /// and the distance. `None` where it doesn't shine.
     pub(crate) fn at(&self, p: Vec3) -> Option<(Vec3, Vec3, f32, f32)> {
+        self.shine(p, self.dimming)
+    }
+
+    /// The same for a point in a light volume: only visible lamps show there, and their beams
+    /// dim linearly even where their light on surfaces falls off with the square (measured
+    /// against Bryce's render, `docs/formats/shading.md` "Volumes").
+    pub(crate) fn beam_at(&self, p: Vec3) -> Option<(Vec3, Vec3, f32, f32)> {
+        let dimming = match self.dimming {
+            Dimming::None => Dimming::None,
+            _ => Dimming::Linear,
+        };
+        self.beams.then(|| self.shine(p, dimming)).flatten()
+    }
+
+    fn shine(&self, p: Vec3, dimming: Dimming) -> Option<(Vec3, Vec3, f32, f32)> {
         let mut intensity = self.intensity;
         if let Some((to_local, falloff)) = self.spot {
             let q = to_local.transform_point3(p);
@@ -182,13 +204,18 @@ impl RenderLight {
         if distance <= 0.0 || intensity == 0.0 {
             return None;
         }
-        let falloff = 1.0 / (distance / BRYCE_UNIT + 1.0);
-        Some((to / distance, self.color, intensity * falloff, distance))
+        let left = dimming.at(distance / BRYCE_UNIT);
+        Some((to / distance, self.color, intensity * left, distance))
     }
 }
 
 /// Finds the procedural texture `id` an object's material refers to (in its preset's library).
 pub type TextureLookup<'a> = &'a dyn Fn(&ObjectMaterial, u32) -> Option<Texture>;
+
+/// Where an inside test gives up counting.
+const MAX_CROSSINGS: u32 = 64;
+/// How far under the ground it's tested for being open.
+pub(crate) const HOLE_DEPTH: f32 = 1e-3;
 
 impl RenderScene {
     /// The visible objects of `scene` on the ground, under its sky. `texture` finds the
@@ -198,7 +225,14 @@ impl RenderScene {
         let mut sources = Vec::new();
         let mut objects = Vec::new();
         let mut planes = Vec::new();
-        for o in scene.objects.iter().filter(|o| o.visible) {
+        let mut holes = Vec::new();
+        // Visible lamps are seen as balls of their own.
+        let lamps: Vec<_> = scene.lights.iter().filter_map(|l| l.shape()).collect();
+        let shown = scene.objects.iter().filter(|o| o.visible);
+        for (o, lamp) in shown
+            .map(|o| (o, false))
+            .chain(lamps.iter().map(|o| (o, true)))
+        {
             let m = o.matrix();
             if !m.is_finite() || m.determinant().abs() < 1e-20 {
                 continue;
@@ -215,12 +249,13 @@ impl RenderScene {
                     textures: object_textures(
                         &o.material,
                         (local_min, local_max),
-                        Vec3::ONE,
                         Some(WORLD_MAPPING),
                         texture,
                     ),
                     pictures: object_pictures(&o.material),
                     plane: true,
+                    lamp,
+                    cuts_ground: false,
                     shape: Some(Primitive::Square),
                     scale: Vec3::ONE,
                     material: o.material.material.clone(),
@@ -235,6 +270,7 @@ impl RenderScene {
                 .iter()
                 .map(|p| m.transform_point3(*p))
                 .collect();
+            let mut hole = Vec::new();
             for t in o.mesh.indices.as_chunks::<3>().0 {
                 let &[a, b, c] = t;
                 let (Some(pa), Some(pb), Some(pc)) = (
@@ -244,25 +280,27 @@ impl RenderScene {
                 ) else {
                     continue;
                 };
+                if o.cuts_ground {
+                    hole.push(Triangle::new(*pa, *pb, *pc));
+                }
                 triangles.push(Triangle::new(*pa, *pb, *pc));
                 sources.push(TriangleSource {
                     object: index,
                     vertices: [a, b, c],
                 });
             }
+            if !hole.is_empty() {
+                holes.push(Bvh::build(hole));
+            }
             objects.push(RenderObject {
                 mesh: o.mesh.clone(),
                 to_object: m.inverse(),
                 normal_matrix: Mat3::from_mat4(m.inverse().transpose()),
-                textures: object_textures(
-                    &o.material,
-                    (local_min, local_max),
-                    o.scale,
-                    None,
-                    texture,
-                ),
+                textures: object_textures(&o.material, (local_min, local_max), None, texture),
                 pictures: object_pictures(&o.material),
                 plane: false,
+                lamp,
+                cuts_ground: o.cuts_ground,
                 shape: match o.source {
                     Source::Primitive(p) => Some(p),
                     _ => None,
@@ -286,7 +324,12 @@ impl RenderScene {
             objects,
             // A ground plane of the scene's own replaces the default one.
             ground: scene.shows_default_ground().then_some(ground),
+            ground_level: planes
+                .iter()
+                .find(|(_, _, solid)| *solid)
+                .map_or(0.0, |p| p.0),
             planes,
+            holes,
             lighting: Lighting::new(scene.sky.as_ref()),
             lights: scene
                 .lights
@@ -312,6 +355,25 @@ impl RenderScene {
     pub fn with_ground(mut self, ground: Option<Material>) -> Self {
         self.ground = ground;
         self
+    }
+
+    /// Whether the ground is open at `p`, a point on it: inside an object that cuts it.
+    pub(crate) fn cut_open(&self, p: Vec3) -> bool {
+        // Looking down from just under the surface: a closed solid around the point is crossed
+        // once, and so is a terrain hanging below it, while its flat edges (level with the
+        // ground, where it's no thickness) are above and don't count.
+        let p = p - Vec3::Y * HOLE_DEPTH;
+        self.holes.iter().any(|solid| {
+            let (mut from, mut crossings) = (p, 0);
+            while let Some(hit) = solid.intersect(from, -Vec3::Y, f32::MAX) {
+                crossings += 1;
+                from.y -= hit.t + HOLE_DEPTH;
+                if crossings > MAX_CROSSINGS {
+                    break;
+                }
+            }
+            crossings % 2 == 1
+        })
     }
 
     /// Every texture `object`'s material uses, evaluated at world point `p` with normal `n`.
@@ -411,7 +473,6 @@ fn object_pictures(m: &ObjectMaterial) -> Vec<(TextureRef, Picture)> {
 fn object_textures(
     m: &ObjectMaterial,
     bounds: (Vec3, Vec3),
-    scale: Vec3,
     mapping: Option<u32>,
     lookup: TextureLookup,
 ) -> Vec<ObjectTexture> {
@@ -425,7 +486,7 @@ fn object_textures(
         }
         if let Some(t) = lookup(m, id) {
             let mapping = mapping.unwrap_or(t.mapping);
-            out.push(ObjectTexture::new(r, &t, mapping, bounds, scale));
+            out.push(ObjectTexture::new(r, &t, mapping, bounds));
         }
     }
     out
@@ -499,7 +560,6 @@ mod tests {
                 &texture,
                 mapping,
                 (Vec3::splat(-1.0), Vec3::ONE),
-                Vec3::splat(10.0),
             )
         };
         let (world, object) = (make(1), make(0));
@@ -523,7 +583,69 @@ mod tests {
             intensity: 10.0,
             matrix,
             visible: true,
+            dimming: Dimming::Linear,
+            casts_shadows: true,
+            glow: None,
         }
+    }
+
+    #[test]
+    fn only_visible_lamps_make_beams_and_those_dim_linearly() {
+        let mut l = light(LightKind::Point, Mat4::IDENTITY);
+        l.dimming = Dimming::Squared;
+        let below = Vec3::new(0.0, -3.0 * BRYCE_UNIT, 0.0);
+        let hidden = RenderLight::new(&l);
+        assert!(hidden.beam_at(below).is_none());
+        l.glow = Some(Box::default());
+        let shown = RenderLight::new(&l);
+        let on_surface = shown.at(below).unwrap().2;
+        let in_beam = shown.beam_at(below).unwrap().2;
+        assert!((on_surface - 10.0 / 16.0).abs() < 1e-4, "{on_surface}");
+        assert!((in_beam - 10.0 / 4.0).abs() < 1e-4, "{in_beam}");
+    }
+
+    #[test]
+    fn a_visible_lamp_is_seen_but_casts_no_shadow() {
+        let mut l = light(LightKind::Point, Mat4::from_scale(Vec3::splat(3.0)));
+        l.glow = Some(Box::default());
+        let mut scene = Scene::default();
+        scene.default_ground = false;
+        scene.lights.push(l);
+        let tables = || Arc::new(Tables::fallback());
+        let rs = RenderScene::new(&scene, &no_textures, tables());
+        let from = Vec3::new(0.0, -20.0, 0.0);
+        let hit = rs.distance(from, Vec3::Y).expect("the ball is there");
+        assert!((hit - 17.0).abs() < 0.1, "{hit}");
+        let settings = crate::Settings::default();
+        assert_eq!(rs.shadow(from, Vec3::Y, 20.0, &settings).1, 1.0);
+        // Switched off, or not a visible lamp: nothing to see.
+        scene.lights[0].visible = false;
+        let rs = RenderScene::new(&scene, &no_textures, tables());
+        assert_eq!(rs.distance(from, Vec3::Y), None);
+    }
+
+    #[test]
+    fn a_cutting_object_opens_the_ground_and_shows_only_below_it() {
+        use vybe_core::plane::PlaneKind;
+        use vybe_core::scene::Object;
+        let mut scene = Scene::default();
+        scene.default_ground = false;
+        scene.add(Object::plane(PlaneKind::Ground));
+        // A box from 10 under the ground to 10 over it.
+        let mut pit = Object::new("pit", Primitive::Cube.mesh(), 10.0);
+        pit.position = Vec3::ZERO;
+        pit.cuts_ground = true;
+        scene.add(pit);
+        let rs = RenderScene::new(&scene, &no_textures, Arc::new(Tables::fallback()));
+        let above = |x: f32| Vec3::new(x, 50.0, 0.0);
+        // Down the hole to its floor; beside it, the ground.
+        let down = rs.distance(above(0.0), -Vec3::Y).unwrap();
+        assert!((down - 60.0).abs() < 0.01, "{down}");
+        assert!((rs.distance(above(30.0), -Vec3::Y).unwrap() - 50.0).abs() < 0.01);
+        assert!(rs.cut_open(Vec3::ZERO) && !rs.cut_open(Vec3::new(30.0, 0.0, 0.0)));
+        // Nothing of it stands above the ground.
+        let across = rs.distance(Vec3::new(-50.0, 5.0, 0.0), Vec3::X);
+        assert_eq!(across, None);
     }
 
     #[test]

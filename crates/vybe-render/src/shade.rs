@@ -6,9 +6,9 @@ use vybe_formats::material::{Material, TextureRef};
 use vybe_materials::Sample;
 
 use crate::bvh::Hit;
-use crate::scene::{RenderObject, RenderScene};
+use crate::scene::{HOLE_DEPTH, RenderObject, RenderScene};
 use crate::surface::{FLAG_ADDITIVE, FLAG_BLEND_TRANSPARENCY, Surface, Textures};
-use crate::volume::FLAG_VOLUME;
+use crate::volume::{FLAG_BEAMS, FLAG_VOLUME};
 
 /// What to compute, like Bryce's render options.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -97,11 +97,30 @@ impl RenderScene {
         self.hit_within(origin, dir, f32::MAX)
     }
 
+    /// The nearest triangle, leaving out what of the ground-cutting objects stands above it.
+    fn triangle_hit(&self, origin: Vec3, dir: Vec3, limit: f32) -> Option<Hit> {
+        let mut from = 0.0;
+        for _ in 0..MAX_SHADOW_LAYERS {
+            let start = origin + dir * from;
+            let mut hit = self.bvh.intersect(start, dir, limit - from)?;
+            hit.t += from;
+            let object = self.sources[hit.triangle as usize].object;
+            let point = origin + dir * hit.t;
+            if !self.objects[object as usize].cuts_ground
+                || point.y < self.ground_level - HOLE_DEPTH
+            {
+                return Some(hit);
+            }
+            from = hit.t + offset(point);
+        }
+        None
+    }
+
     /// The nearest surface along the ray closer than `limit`.
     fn hit_within(&self, origin: Vec3, dir: Vec3, limit: f32) -> Option<SurfaceHit<'_>> {
         let mut limit = limit;
         let mut best: Option<SurfaceHit> = None;
-        if let Some(Hit { t, triangle, u, v }) = self.bvh.intersect(origin, dir, limit) {
+        if let Some(Hit { t, triangle, u, v }) = self.triangle_hit(origin, dir, limit) {
             let src = self.sources[triangle as usize];
             let obj = &self.objects[src.object as usize];
             let [a, b, c] = src.vertices.map(|i| i as usize);
@@ -126,6 +145,7 @@ impl RenderScene {
         }
         if let Some(ground) = &self.ground
             && let Some(t) = plane_hit(origin, dir, 0.0, limit, true)
+            && !self.cut_open(origin + dir * t)
         {
             best = Some(SurfaceHit {
                 t,
@@ -138,7 +158,9 @@ impl RenderScene {
             limit = t;
         }
         for &(height, index, solid) in &self.planes {
-            if let Some(t) = plane_hit(origin, dir, height, limit, solid) {
+            if let Some(t) = plane_hit(origin, dir, height, limit, solid)
+                && !(solid && self.cut_open(origin + dir * t))
+            {
                 let obj = &self.objects[index as usize];
                 best = Some(SurfaceHit {
                     t,
@@ -211,7 +233,7 @@ impl RenderScene {
                 return behind;
             }
             let length = self.hit(beyond, dir).map_or(0.0, |exit| exit.t);
-            let matter = self.matter(object, h.point, dir, length, settings.textures);
+            let matter = self.matter(object, h.point, dir, length, settings);
             let c = matter.over(behind, object.material.flags & FLAG_ADDITIVE != 0);
             return self.background.atmosphere(c, origin, dir, h.t);
         }
@@ -296,11 +318,12 @@ impl RenderScene {
         let l = &self.lighting;
         let mut c = Vec3::ZERO;
         if s.diffusion > 0.0 || s.specularity > 0.0 {
-            let sun = (l.sun_dir, l.sun_color, l.sun_intensity, f32::MAX);
-            for (dir, color, intensity, distance) in
-                std::iter::once(sun).chain(self.lights.iter().filter_map(|light| light.at(p)))
-            {
-                c += self.light_from(s, p, n, v, settings, dir, color, intensity, distance);
+            for (dir, color, intensity, distance, shadows) in self.lights_at(p) {
+                let settings = Settings {
+                    shadows: settings.shadows && shadows,
+                    ..*settings
+                };
+                c += self.light_from(s, p, n, v, &settings, dir, color, intensity, distance);
             }
         }
         c += l.ambient * s.ambient * s.ambience;
@@ -310,6 +333,17 @@ impl RenderScene {
             c += sky * (0.5 * n.y * (s.diffusion + s.ambience)) * s.diffuse;
         }
         c
+    }
+
+    /// The sun, then the lamps that shine on `p`: direction, colour, intensity, distance and
+    /// whether it casts shadows.
+    pub(crate) fn lights_at(&self, p: Vec3) -> impl Iterator<Item = (Vec3, Vec3, f32, f32, bool)> {
+        let l = &self.lighting;
+        let sun = (l.sun_dir, l.sun_color, l.sun_intensity, f32::MAX, true);
+        std::iter::once(sun).chain(self.lights.iter().filter_map(move |light| {
+            let (dir, color, intensity, distance) = light.at(p)?;
+            Some((dir, color, intensity, distance, light.casts_shadows))
+        }))
     }
 
     /// What one light adds: unit vector `dir` towards it, its colour and intensity at the point,
@@ -371,6 +405,17 @@ impl RenderScene {
         c
     }
 
+    /// How far the first surface along the ray is.
+    pub(crate) fn distance(&self, origin: Vec3, dir: Vec3) -> Option<f32> {
+        self.hit(origin, dir).map(|h| h.t)
+    }
+
+    /// What a camera ray sees: [`trace`](Self::trace), plus any volume the camera is inside.
+    pub(crate) fn primary(&self, origin: Vec3, dir: Vec3, settings: &Settings) -> Vec3 {
+        let seen = self.trace(origin, dir, settings, 0, Vec3::ONE, 1.0);
+        self.around(origin, dir, settings, seen)
+    }
+
     /// What reaches `p` from a light along `dir`, `distance` away: its colour and amount after
     /// passing through whatever is in the way (zero behind anything opaque).
     pub(crate) fn shadow(
@@ -392,11 +437,16 @@ impl RenderScene {
                 }
                 return (color, amount);
             };
+            if h.object.is_some_and(|o| o.lamp) {
+                origin = h.point + dir * offset(h.point);
+                continue;
+            }
             if let Some(object) = h.object.filter(|_| is_volume(h.material)) {
                 let beyond = h.point + dir * offset(h.point);
-                if h.geometric.dot(dir) < 0.0 {
+                // Light volumes cast no shadows.
+                if h.geometric.dot(dir) < 0.0 && h.material.flags & FLAG_BEAMS == 0 {
                     let length = self.hit(beyond, dir).map_or(0.0, |exit| exit.t);
-                    let matter = self.matter(object, h.point, dir, length, settings.textures);
+                    let matter = self.matter(object, h.point, dir, length, settings);
                     amount *= 1.0 - matter.alpha;
                     if amount <= 0.0 {
                         return (Vec3::ZERO, 0.0);
@@ -427,7 +477,7 @@ impl RenderScene {
 }
 
 fn is_volume(m: &Material) -> bool {
-    m.flags & FLAG_VOLUME != 0
+    m.flags & (FLAG_VOLUME | FLAG_BEAMS) != 0
 }
 
 /// `d` bent through a surface with normal `n` (facing back along `d`) at index ratio

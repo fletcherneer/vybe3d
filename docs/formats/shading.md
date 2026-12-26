@@ -129,8 +129,26 @@ The march returns that colour (the sum of each step's colour times what it added
 opacity, and no lighting is applied to it. Laying it over what's behind weights the colour by the
 opacity a second time: behind + opacity × (colour − behind), or with material flag 0x2000,
 behind + opacity × colour (@0x5e3f40, after the call). Thin matter is therefore darker than its
-material, which the CD scene `Clouds` confirms. Inside a volume vybe3d measures the textures' altitude from
+material, which the CD scene `Clouds` confirms.
+
+### Visible lights (light flag 0x200)
+The lamp is also drawn: a ball, or for a spotlight its cone, of the light's size wearing the light object's material, either
+a surface (`VLX`: additive with flat glow) or a volume (`Skeleton Dream`: a light volume). It
+is lit like any object, its own lamp included, and vybe3d doesn't let it shade that lamp.
+
+### Light volumes (@0x5e9f20, material flag 0x400)
+The same march, but a sample's opacity comes from the light reaching it. With *a* the sample's
+own opacity (steps 1–4 above), each light adds *a* × intensity × 0.09 (0.02 for the sun), the
+intensity after distance, cone and whatever the shadow ray lets through, without the sky's
+shadow strength. The sum, at most 1, takes *a*'s place, and the step adds
+1 − (1 − sum)^(10·step). The colour is the diffuse colour multiplied by every light's colour in
+turn. A light volume casts no shadow.
+
+Two things differ from a plain reading of the code and are measured against the CD scene `VLX`:
+only visible lights (flag 0x200) make beams, and their beams dim as 1/(*d* + 1) even with the
+squared-falloff flag, which the same lamp does obey on surfaces. With them the render error goes
+from 53.9 to about 19; following the flags literally gives 74. Inside a volume vybe3d measures the textures' altitude from
 the object's middle (−½ to ½), which is what makes the CD's altitude-filtered fire match
 Bryce's render; it isn't confirmed in the code. vybe3d leaves out step 3, and takes at least
-24 samples. The other volume modes (0x200, shapes cut from a solid texture; 0x400, light
-beams) aren't implemented: they render as surfaces.
+24 samples. Light volumes (below) are the 0x400 mode. The 0x200 mode (shapes cut from a solid
+texture) isn't implemented: it renders as a surface.

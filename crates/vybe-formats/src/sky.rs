@@ -378,6 +378,14 @@ const SUN_LEN: usize = SUN_BLOCK + 0x40;
 /// The object flags word at 0x110, and its bit for a light that's switched on.
 const OBJECT_FLAGS2: usize = 0x110;
 pub const LIGHT_ON: u32 = 0x100;
+/// In the same word, for lights: doesn't weaken with distance.
+pub const LIGHT_NO_DIMMING: u32 = 0x400;
+/// A "visible light".
+pub const LIGHT_VISIBLE: u32 = 0x200;
+/// Casts no shadows.
+pub const LIGHT_NO_SHADOWS: u32 = 0x800;
+/// Weakens with the square of the distance.
+pub const LIGHT_SQUARED_DIMMING: u32 = 0x8000_0000;
 
 impl SunLight {
     pub fn decode(data: &[u8]) -> Result<Self> {

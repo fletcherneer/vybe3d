@@ -99,7 +99,7 @@ crates/
                viewport.rs: mouse interaction and building the renderer::Frame. renderer.rs renders offscreen
                in egui-wgpu's `prepare` (shadow map → sky/ground → meshes, 4× MSAA, reverse-Z) and blits in
                `paint`; textures.rs bakes each textured object's material into a 64³ volume over its
-               bounds (background Task, cached by mesh + texture, + size for World Space mappings; the
+               bounds (background Task, cached by mesh + texture, + the object's placement for World Space mappings; the
                scale per Bryce mapping mode is `vybe_render::mapping::mapping_scale`) that the mesh shader samples in
                object space; scene.wgsl is a preview look, not Bryce's renderer. thumbs.rs renders Library
                thumbnails in the background. task.rs: `Task<T>`, the one way to run background work (thread +

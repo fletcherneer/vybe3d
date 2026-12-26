@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use glam::{EulerRot, Mat3, Mat4, Quat, Vec3};
 use vybe_formats::Rgb;
+use vybe_formats::material::Material;
 use vybe_formats::sky::{Sky, SkyPreset, SunLight};
 use vybe_formats::texture::Texture;
 
@@ -180,6 +181,9 @@ pub struct Object {
     pub locked: bool,
     /// Parts of one model move, copy and go as one. Members sit together in the list.
     pub group: Option<Group>,
+    /// Bryce's "negative" against the ground: the ray tracer opens the ground where this
+    /// object is, and shows only what of it lies below, as the walls of the hole.
+    pub cuts_ground: bool,
 }
 
 /// What the parts of one model share.
@@ -203,6 +207,7 @@ impl PartialEq for Object {
             && self.visible == o.visible
             && self.locked == o.locked
             && self.group == o.group
+            && self.cuts_ground == o.cuts_ground
     }
 }
 
@@ -222,6 +227,7 @@ impl Object {
             visible: true,
             locked: false,
             group: None,
+            cuts_ground: false,
         };
         o.drop_to_ground();
         o
@@ -250,6 +256,7 @@ impl Object {
             visible: true,
             locked: false,
             group: None,
+            cuts_ground: false,
         }
     }
 
@@ -353,6 +360,36 @@ pub struct Light {
     /// direction and shape (apex at y = 1, base of radius 1 at y = −1, light going down).
     pub matrix: Mat4,
     pub visible: bool,
+    /// How it weakens with distance.
+    pub dimming: Dimming,
+    pub casts_shadows: bool,
+    /// Bryce's "visible light": the lamp is also a ball in the picture, wearing this material
+    /// (a glowing surface or a volume), and its beams show in light volumes.
+    pub glow: Option<Box<Material>>,
+}
+
+/// How a light weakens over a distance of `d` Bryce units.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Dimming {
+    /// 1 / (d + 1).
+    #[default]
+    Linear,
+    /// 1 / (d + 1)².
+    Squared,
+    /// Not at all.
+    None,
+}
+
+impl Dimming {
+    /// The share of the light left at `d` Bryce units.
+    pub fn at(self, d: f32) -> f32 {
+        let linear = 1.0 / (d + 1.0);
+        match self {
+            Dimming::Linear => linear,
+            Dimming::Squared => linear * linear,
+            Dimming::None => 1.0,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -365,6 +402,22 @@ pub enum LightKind {
 }
 
 impl Light {
+    /// The shape a visible lamp is seen as (a ball, or a spotlight's cone), unless it's
+    /// switched off.
+    pub fn shape(&self) -> Option<Object> {
+        let material = self.glow.as_ref().filter(|_| self.visible)?;
+        let primitive = match self.kind {
+            LightKind::Point => Primitive::Sphere,
+            LightKind::Spot { .. } => Primitive::Cone,
+        };
+        let mut shape = Object::new(self.name.clone(), primitive.mesh(), 1.0);
+        shape.source = Source::Primitive(primitive);
+        shape.position = self.matrix.w_axis.truncate();
+        shape.skew = Mat3::from_mat4(self.matrix);
+        shape.material.material = (**material).clone();
+        Some(shape)
+    }
+
     pub fn position(&self) -> Vec3 {
         self.matrix.w_axis.truncate()
     }
@@ -829,6 +882,34 @@ pub fn edit_settled(pointer_down: bool, typing: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_visible_lamp_has_its_lights_shape_and_place() {
+        let matrix = Mat4::from_translation(Vec3::new(1.0, 2.0, 3.0))
+            * Mat4::from_rotation_z(0.5)
+            * Mat4::from_scale(Vec3::splat(4.0));
+        let mut lamp = Light {
+            name: "lamp".into(),
+            kind: LightKind::Point,
+            color: [1.0; 3],
+            intensity: 1.0,
+            matrix,
+            visible: true,
+            dimming: Dimming::Linear,
+            casts_shadows: true,
+            glow: None,
+        };
+        assert!(lamp.shape().is_none(), "not a visible light");
+        lamp.glow = Some(Box::default());
+        let ball = lamp.shape().unwrap();
+        assert_eq!(ball.source, Source::Primitive(Primitive::Sphere));
+        assert!(ball.matrix().abs_diff_eq(matrix, 1e-5));
+        lamp.kind = LightKind::Spot { falloff: 1.0 };
+        let cone = lamp.shape().unwrap();
+        assert_eq!(cone.source, Source::Primitive(Primitive::Cone));
+        lamp.visible = false;
+        assert!(lamp.shape().is_none(), "switched off");
+    }
 
     #[test]
     fn a_sun_below_the_horizon_hands_over_to_a_moon_opposite_it() {

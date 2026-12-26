@@ -1,5 +1,6 @@
-//! Cloud volumes: a material in this mode fills its object with matter instead of covering it
-//! with a surface (Bryce @0x5e7ce0, `docs/formats/shading.md` "Volumes").
+//! Volumes: a material in one of these modes fills its object instead of covering it with a
+//! surface. Clouds are matter (Bryce @0x5e7ce0); light beams are whatever the lamps light up
+//! inside (@0x5e9f20). `docs/formats/shading.md` "Volumes".
 
 use glam::Vec3;
 use vybe_core::mesh::Primitive;
@@ -7,10 +8,20 @@ use vybe_formats::material::TextureRef;
 use vybe_materials::Sample;
 
 use crate::scene::{RenderObject, RenderScene};
-use crate::surface::{FLAG_TEXTURED, Surface, Textures};
+use crate::shade::Settings;
+use crate::surface::{FLAG_ADDITIVE, FLAG_TEXTURED, Surface, Textures};
 
 /// Material flag: the object is a cloud volume (clouds, fire, smoke).
 pub const FLAG_VOLUME: u32 = 0x100;
+/// Material flag: a light volume, showing the beams of the lamps and the sun inside it.
+pub const FLAG_BEAMS: u32 = 0x400;
+
+/// A step's brightness in a light volume, per unit of light reaching it: from the sun, and
+/// from a lamp.
+const SUN_BEAM: f32 = 0.02;
+const LAMP_BEAM: f32 = 0.09;
+/// Like [`DENSITY_PER_RADIUS`], for light volumes.
+const BEAM_DENSITY_PER_RADIUS: f32 = 10.0;
 
 /// How the edge setting shapes the fade at the surface: the rate is e^(6·(1−edge)) + 5.
 const EDGE_RATE: f32 = 6.0;
@@ -78,10 +89,11 @@ impl RenderScene {
         entry: Vec3,
         dir: Vec3,
         length: f32,
-        textured: bool,
+        settings: &Settings,
     ) -> Matter {
         let m = &object.material;
-        let textured = textured && m.flags & FLAG_TEXTURED != 0;
+        let beams = m.flags & FLAG_BEAMS != 0;
+        let textured = settings.textures && m.flags & FLAG_TEXTURED != 0;
         let centre = (object.local_min + object.local_max) * 0.5;
         let half = ((object.local_max - object.local_min) * 0.5).max(Vec3::splat(1e-6));
         let inside = |p: Vec3| (object.to_object.transform_point3(p) - centre) / half;
@@ -116,12 +128,18 @@ impl RenderScene {
                 continue;
             }
             a = a.powf(m.volume_sharpness.max(0.0)).min(1.0);
-            let w = (1.0 - alpha) * (1.0 - (1.0 - a).powf(dt * DENSITY_PER_RADIUS));
             let diffuse = if textured {
                 Surface::textured(m, &tex).0.diffuse
             } else {
                 plain
             };
+            let (diffuse, a, rate) = if beams {
+                let (tint, lit) = self.lit(p, settings);
+                (diffuse * tint, (lit * a).min(1.0), BEAM_DENSITY_PER_RADIUS)
+            } else {
+                (diffuse, a, DENSITY_PER_RADIUS)
+            };
+            let w = (1.0 - alpha) * (1.0 - (1.0 - a).powf(dt * rate));
             color += diffuse * w;
             alpha += w;
             if alpha > SOLID {
@@ -130,6 +148,73 @@ impl RenderScene {
             }
         }
         Matter { color, alpha }
+    }
+
+    /// What the sun and the visible lamps bring to a point in a light volume: the colour they tint it
+    /// (one after another, as Bryce does) and how brightly it shows.
+    fn lit(&self, p: Vec3, settings: &Settings) -> (Vec3, f32) {
+        let l = &self.lighting;
+        let sun = (
+            l.sun_dir,
+            l.sun_color,
+            l.sun_intensity,
+            f32::MAX,
+            true,
+            SUN_BEAM,
+        );
+        let lamps = self.lights.iter().filter_map(|light| {
+            let (dir, color, intensity, distance) = light.beam_at(p)?;
+            Some((
+                dir,
+                color,
+                intensity,
+                distance,
+                light.casts_shadows,
+                LAMP_BEAM,
+            ))
+        });
+        let (mut tint, mut lit) = (Vec3::ONE, 0.0);
+        for (dir, color, intensity, distance, shadows, share) in std::iter::once(sun).chain(lamps) {
+            if intensity.abs() < 1e-4 {
+                continue;
+            }
+            tint *= color;
+            // What gets through counts in full here, whatever the sky's shadow strength.
+            let mut amount = 1.0;
+            if settings.shadows && shadows {
+                let (shade, through) = self.shadow(p, dir, distance, settings);
+                amount = through;
+                if through > 0.0 {
+                    tint *= shade;
+                }
+            }
+            lit += intensity * amount * share;
+        }
+        (tint, lit.clamp(0.0, 1.0))
+    }
+
+    /// The volumes `origin` is inside, laid over `seen`: what a camera in a volume sees of it.
+    pub(crate) fn around(&self, origin: Vec3, dir: Vec3, settings: &Settings, seen: Vec3) -> Vec3 {
+        let mut c = seen;
+        for object in &self.objects {
+            let m = &object.material;
+            if m.flags & (FLAG_VOLUME | FLAG_BEAMS) == 0 {
+                continue;
+            }
+            let centre = (object.local_min + object.local_max) * 0.5;
+            let half = ((object.local_max - object.local_min) * 0.5).max(Vec3::splat(1e-6));
+            let q = (object.to_object.transform_point3(origin) - centre) / half;
+            if depth(object.shape, q) <= 0.0 {
+                continue;
+            }
+            // As far as the first thing in the way, the volume's own far side included.
+            let Some(length) = self.distance(origin, dir) else {
+                continue;
+            };
+            let matter = self.matter(object, origin, dir, length, settings);
+            c = matter.over(c, m.flags & FLAG_ADDITIVE != 0);
+        }
+        c
     }
 }
 
@@ -180,7 +265,7 @@ mod tests {
         let object = &thick.objects[0];
         let through = |x: f32, y: f32| {
             let entry = Vec3::new(x, y, (100.0 - x * x - y * y).max(0.0).sqrt());
-            thick.matter(object, entry, -Vec3::Z, 2.0 * entry.z, true)
+            thick.matter(object, entry, -Vec3::Z, 2.0 * entry.z, &Settings::default())
         };
         let (middle, rim) = (through(0.0, 0.0).alpha, through(9.8, 0.0).alpha);
         assert!(middle > 0.9 && rim < middle * 0.8, "{middle} {rim}");
@@ -191,7 +276,7 @@ mod tests {
             Vec3::new(0.0, 0.0, 10.0),
             -Vec3::Z,
             20.0,
-            true,
+            &Settings::default(),
         );
         assert_eq!(m.alpha, 0.0);
     }
@@ -209,10 +294,71 @@ mod tests {
         // The march hands on the weighted colour: white matter's is its opacity.
         let thin = cloud(0.5);
         let entry = Vec3::new(9.0, 0.0, 19.0f32.sqrt());
-        let m = thin.matter(&thin.objects[0], entry, -Vec3::Z, 2.0 * entry.z, false);
+        let m = thin.matter(
+            &thin.objects[0],
+            entry,
+            -Vec3::Z,
+            2.0 * entry.z,
+            &Settings {
+                textures: false,
+                ..Default::default()
+            },
+        );
         assert!(m.alpha > 0.0 && m.alpha < 1.0, "{}", m.alpha);
         let white = Surface::from_material(&thin.objects[0].material).diffuse;
         assert!((m.color - white * m.alpha).length() < 1e-4, "{}", m.color);
+    }
+
+    #[test]
+    fn light_volumes_show_the_lamps_and_cast_no_shadow() {
+        use glam::Mat4;
+        use vybe_core::scene::{Dimming, Light, LightKind};
+        let scene = |beams: bool| {
+            let mut o = Object::new("haze", Primitive::Sphere.mesh(), 10.0);
+            o.source = Source::Primitive(Primitive::Sphere);
+            o.position = Vec3::ZERO;
+            let m = &mut o.material.material;
+            m.flags |= FLAG_BEAMS;
+            m.volume_density.value = 0.0;
+            let mut scene = Scene::default();
+            scene.add(o);
+            scene.default_ground = false;
+            scene.lights.push(Light {
+                name: "lamp".into(),
+                kind: LightKind::Point,
+                color: [1.0, 0.0, 0.0],
+                intensity: 20.0,
+                matrix: Mat4::IDENTITY,
+                visible: true,
+                dimming: Dimming::Linear,
+                casts_shadows: true,
+                glow: beams.then(Box::default),
+            });
+            RenderScene::new(
+                &scene,
+                &|_, _| None,
+                std::sync::Arc::new(vybe_materials::Tables::fallback()),
+            )
+        };
+        let settings = Settings::default();
+        let march = |s: &RenderScene| {
+            let entry = Vec3::new(0.0, 0.0, 10.0);
+            s.matter(&s.objects[0], entry, -Vec3::Z, 20.0, &settings)
+        };
+        let (lit, unlit) = (march(&scene(true)), march(&scene(false)));
+        // The red lamp tints and brightens the haze; a lamp that isn't visible doesn't.
+        assert!(lit.color.x > unlit.color.x + 0.1, "{}", lit.color);
+        assert_eq!((lit.color.y, lit.color.z), (0.0, 0.0));
+        assert!(lit.alpha > unlit.alpha, "{} {}", lit.alpha, unlit.alpha);
+        let s = scene(true);
+        let from = Vec3::new(0.0, -30.0, 0.0);
+        assert_eq!(s.shadow(from, Vec3::Y, f32::MAX, &settings).1, 1.0);
+        // A camera inside sees the haze it's in; one outside gets nothing added.
+        let black = Vec3::ZERO;
+        let inside = s.around(Vec3::new(0.0, 0.0, 5.0), -Vec3::Z, &settings, black);
+        assert!(inside.x > 0.0, "{inside}");
+        let outside = s.around(Vec3::new(0.0, 0.0, 50.0), -Vec3::Z, &settings, black);
+        assert_eq!(outside, black);
     }
 
     #[test]

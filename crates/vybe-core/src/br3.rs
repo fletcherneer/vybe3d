@@ -20,7 +20,7 @@ use crate::material::ObjectMaterial;
 use crate::mesh::{Mesh, Primitive};
 use crate::plane::PlaneKind;
 use crate::scene::{
-    DEFAULT_OBJECT_SCALE, Light, LightKind, Object, ObjectId, Scene, SceneSky, Source,
+    DEFAULT_OBJECT_SCALE, Dimming, Light, LightKind, Object, ObjectId, Scene, SceneSky, Source,
 };
 
 /// vybe3d units per Bryce unit: Bryce's new objects are unit-sized (a sphere of radius 1), and
@@ -114,10 +114,19 @@ pub fn read_geometry(
     cutter: Option<u32>,
 ) -> crate::Result<Arc<Mesh>> {
     let scene = decode_file(path)?;
-    let found = parts(&scene.objects)
-        .into_iter()
+    let all = parts(&scene.objects);
+    // A negative object that opens the ground is only listed as its group's cutter.
+    let hole = || {
+        let (_, p) = all
+            .iter()
+            .flat_map(|p| &p.cuts)
+            .find(|(_, c)| c.object.id == id)?;
+        cutter.is_none().then(|| p.solid()).flatten()
+    };
+    let found = all
+        .iter()
         .find(|p| p.object.id == id)
-        .and_then(|p| {
+        .map_or_else(hole, |p| {
             let (base, faces) = p.cut_apart(&|c| wears_its_own(&scene, p.object, c));
             match cutter {
                 None => base,
@@ -141,6 +150,17 @@ fn wears_its_own(b: &bryce::Scene, base: &bryce::Object, cutter: &bryce::Object)
 /// Bryce's cube spans ±0.5 in its own space, where its other primitives (and vybe3d's cube)
 /// span ±1.
 const CUBE_SIZE: f32 = 0.5;
+
+fn dimming(flags2: u32) -> Dimming {
+    use vybe_formats::sky::{LIGHT_NO_DIMMING, LIGHT_SQUARED_DIMMING};
+    if flags2 & LIGHT_NO_DIMMING != 0 {
+        Dimming::None
+    } else if flags2 & LIGHT_SQUARED_DIMMING != 0 {
+        Dimming::Squared
+    } else {
+        Dimming::Linear
+    }
+}
 
 /// Object attribute bits (the flags word at 0x110) that make booleans within a group.
 const POSITIVE: u32 = 0x08;
@@ -404,6 +424,26 @@ fn convert(b: &bryce::Scene, parts: Vec<Part>, mut scene: Scene) -> Opened {
                     p.material = mat;
                 }
                 scene.add(p);
+                // Negative objects can't be cut out of a plane with no end: they come along,
+                // and open the ground where they are.
+                if kind == PlaneKind::Ground {
+                    for (op, cutter) in &part.cuts {
+                        let (Op::Subtract, Some(mut hole)) = (op, cutter.solid()) else {
+                            continue;
+                        };
+                        let source = cutter.object;
+                        hole.cuts_ground = true;
+                        // Not drawn in the live view, so not to be picked by accident there.
+                        hole.locked = true;
+                        if let Some(mat) = material(b, source) {
+                            hole.material = mat;
+                        }
+                        let id = scene.add(hole);
+                        if matches!(source.kind, Kind::Terrain | Kind::Mesh) {
+                            linked.push((id, (source.id, None)));
+                        }
+                    }
+                }
                 continue;
             }
             // Containers and helpers: their members are already in the walk.
@@ -445,6 +485,12 @@ fn convert(b: &bryce::Scene, parts: Vec<Part>, mut scene: Scene) -> Opened {
                     intensity: l.intensity as f32,
                     matrix: world_matrix(&m),
                     visible: o.flags2 & vybe_formats::sky::LIGHT_ON != 0,
+                    dimming: dimming(o.flags2),
+                    casts_shadows: o.flags2 & vybe_formats::sky::LIGHT_NO_SHADOWS == 0,
+                    glow: (o.flags2 & vybe_formats::sky::LIGHT_VISIBLE != 0)
+                        .then(|| b.material(o.material.unwrap_or(0)))
+                        .flatten()
+                        .map(|m| Box::new(m.clone())),
                 });
                 continue;
             }
@@ -1048,9 +1094,21 @@ mod tests {
         assert_eq!(o.scene.lights.len(), 1);
         let l = &o.scene.lights[0];
         assert_eq!(l.kind, LightKind::Spot { falloff: 1.5 });
+        assert_eq!((l.dimming, l.casts_shadows), (Dimming::Linear, true));
         assert_eq!((l.color, l.intensity), ([0.5, 1.0, 0.5], 20.0));
         assert!((l.position() - Vec3::new(10.0, 40.0, -20.0)).length() < 1e-4);
         assert_eq!(o.skipped.len(), 1, "the square light");
+    }
+
+    #[test]
+    fn a_lights_flags_say_how_it_dims() {
+        use vybe_formats::sky::{LIGHT_NO_DIMMING, LIGHT_ON, LIGHT_SQUARED_DIMMING};
+        assert_eq!(dimming(LIGHT_ON), Dimming::Linear);
+        assert_eq!(dimming(LIGHT_ON | LIGHT_SQUARED_DIMMING), Dimming::Squared);
+        assert_eq!(
+            dimming(LIGHT_SQUARED_DIMMING | LIGHT_NO_DIMMING),
+            Dimming::None
+        );
     }
 
     #[test]

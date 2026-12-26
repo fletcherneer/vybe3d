@@ -10,7 +10,7 @@ use vybe_formats::texture::Texture;
 use vybe_render::Settings;
 use vybe_render::preview::PreviewScene;
 use vybe_render::surface::{FLAG_ADDITIVE, FLAG_BLEND_TRANSPARENCY, FLAG_GLOW, FLAG_NO_REFRACTION};
-use vybe_render::volume::FLAG_VOLUME;
+use vybe_render::volume::{FLAG_BEAMS, FLAG_VOLUME};
 
 use super::texture::TextureEditor;
 use super::{color_edit, section, theme};
@@ -383,13 +383,18 @@ fn controls(ui: &mut egui::Ui, m: &mut Material, textures: &[(TextureRef, String
                 "Volume",
                 "A cloud, fire or smoke filling the object",
             ),
+            (
+                FLAG_BEAMS,
+                "Light beams",
+                "Shows the beams of the sun and visible lamps inside the object",
+            ),
         ] {
             ui.label("");
             flag(ui, &mut m.flags, bit, label).on_hover_text(hint);
             ui.end_row();
         }
     });
-    if m.flags & FLAG_VOLUME != 0 {
+    if m.flags & (FLAG_VOLUME | FLAG_BEAMS) != 0 {
         section(ui, "Volume", |ui| {
             ui.label("Colour");
             color_edit(ui, &mut m.volume_color.0);

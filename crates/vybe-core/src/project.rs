@@ -36,7 +36,7 @@ use zip::write::SimpleFileOptions;
 use crate::material::ObjectMaterial;
 use crate::mesh::{Mesh, Primitive};
 use crate::plane::PlaneKind;
-use crate::scene::{Group, Light, LightKind, Object, ObjectId, Scene, SceneSky, Source};
+use crate::scene::{Dimming, Group, Light, LightKind, Object, ObjectId, Scene, SceneSky, Source};
 
 pub const EXTENSION: &str = "vybe";
 const FORMAT: &str = "vybe3d project";
@@ -96,6 +96,14 @@ struct LightDoc {
     matrix: [[f32; 4]; 4],
     #[serde(default = "yes")]
     visible: bool,
+    /// How it weakens with distance: `linear` (when absent), `squared` or `none`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dimming: Option<String>,
+    #[serde(default = "yes")]
+    shadows: bool,
+    /// A "visible light": the material the lamp's ball wears.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    glow: Option<Box<Material>>,
 }
 
 impl From<&Light> for LightDoc {
@@ -112,6 +120,13 @@ impl From<&Light> for LightDoc {
             intensity: l.intensity,
             matrix: l.matrix.to_cols_array_2d(),
             visible: l.visible,
+            dimming: match l.dimming {
+                Dimming::Linear => None,
+                Dimming::Squared => Some("squared".into()),
+                Dimming::None => Some("none".into()),
+            },
+            shadows: l.casts_shadows,
+            glow: l.glow.clone(),
         }
     }
 }
@@ -124,6 +139,12 @@ impl LightDoc {
                 falloff: self.falloff,
             },
             other => bail!("light \"{}\": unknown kind {other:?}", self.name),
+        };
+        let dimming = match self.dimming.as_deref() {
+            None | Some("linear") => Dimming::Linear,
+            Some("squared") => Dimming::Squared,
+            Some("none") => Dimming::None,
+            Some(other) => bail!("light \"{}\": unknown dimming {other:?}", self.name),
         };
         let finite = self
             .color
@@ -139,6 +160,9 @@ impl LightDoc {
             intensity: self.intensity,
             matrix: glam::Mat4::from_cols_array_2d(&self.matrix),
             visible: self.visible,
+            dimming,
+            casts_shadows: self.shadows,
+            glow: self.glow,
         })
     }
 }
@@ -172,6 +196,9 @@ struct ObjectDoc {
     /// Version 7: the model this is a part of.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     group: Option<GroupDoc>,
+    /// The object opens a hole in the ground.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    cuts_ground: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -537,6 +564,7 @@ fn write_zip<W: Write + Seek>(w: W, project: &Project<'_>) -> Result<W> {
             color: None,
             visible: o.visible,
             locked: o.locked,
+            cuts_ground: o.cuts_ground,
             group: o.group.as_ref().map(|g| GroupDoc {
                 id: g.id,
                 name: g.name.clone(),
@@ -700,6 +728,7 @@ fn read_zip<R: Read + Seek>(r: R, assets: &mut dyn Assets) -> Result<Loaded> {
         o.material.pictures.extend(stored);
         o.visible = d.visible;
         o.locked = d.locked;
+        o.cuts_ground = d.cuts_ground;
         o.group = d.group.map(|g| Group {
             id: g.id,
             name: g.name,
@@ -1133,6 +1162,7 @@ mod tests {
             Some(vybe_formats::material::TextureRef::Picture(44));
         a.material.preview_color = Some([0.8, 0.6, 0.1]);
         a.locked = true;
+        a.cuts_ground = true;
         let mut b = Object::new("Tree", Primitive::Cone.mesh(), 10.0);
         b.id = ObjectId(8);
         b.source = Source::Library("cd/OBJ Models/oldtree.obj".into());
@@ -1239,8 +1269,8 @@ mod tests {
                 (b.position, b.rotation, b.scale)
             );
             assert_eq!(
-                (&a.material, a.visible, a.locked),
-                (&b.material, b.visible, b.locked)
+                (&a.material, a.visible, a.locked, a.cuts_ground),
+                (&b.material, b.visible, b.locked, b.cuts_ground)
             );
         }
         // Embedded geometry survives exactly, and one stored mesh serves both users.
@@ -1303,11 +1333,20 @@ mod tests {
             intensity: 20.0,
             matrix: glam::Mat4::from_translation(Vec3::new(1.0, 2.0, 3.0)),
             visible: true,
+            dimming: Dimming::Linear,
+            casts_shadows: true,
+            glow: Some(Box::new(Material {
+                flags: 0x2004,
+                ..Default::default()
+            })),
         };
         let point = Light {
             name: "Radial".into(),
             kind: LightKind::Point,
             visible: false,
+            dimming: Dimming::Squared,
+            casts_shadows: false,
+            glow: None,
             ..spot.clone()
         };
         sc.lights = vec![spot, point];
@@ -1358,6 +1397,15 @@ mod tests {
             l.scene.lights[0].visible,
             "visible unless it says otherwise"
         );
+        let first = &l.scene.lights[0];
+        assert_eq!(
+            (first.dimming, first.casts_shadows),
+            (Dimming::Linear, true)
+        );
+        let odd = with_light(&format!(
+            r#"{{"name":"a","kind":"point","color":[1,1,1],"intensity":5,"matrix":{m},"dimming":"cubed"}}"#
+        ));
+        assert!(read_zip(Cursor::new(&odd), &mut TestAssets { known: vec![] }).is_err());
         let odd = with_light(&format!(
             r#"{{"name":"a","kind":"laser","color":[1,1,1],"intensity":5,"matrix":{m}}}"#
         ));

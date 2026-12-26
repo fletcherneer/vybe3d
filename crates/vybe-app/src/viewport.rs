@@ -314,7 +314,7 @@ impl App {
             .scene
             .objects
             .iter()
-            .filter(|o| o.visible)
+            .filter(|o| drawn(o, selection.contains(&o.id)))
             .map(|o| renderer::Draw {
                 mesh: o.mesh.clone(),
                 model: o.matrix(),
@@ -550,10 +550,28 @@ fn mouse_pan(camera: &mut Camera, delta: egui::Vec2, lift: bool) {
     }
 }
 
+/// Whether the live view draws `o`. An object that cuts the ground is all hole in a render, and
+/// mostly above ground: it only shows while selected.
+fn drawn(o: &vybe_core::scene::Object, selected: bool) -> bool {
+    o.visible && (!o.cuts_ground || selected)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use egui::PointerButton::*;
+
+    #[test]
+    fn ground_cutting_objects_only_show_when_selected() {
+        use vybe_core::mesh::Primitive;
+        use vybe_core::scene::Object;
+        let mut o = Object::new("pit", Primitive::Cube.mesh(), 1.0);
+        assert!(drawn(&o, false));
+        o.cuts_ground = true;
+        assert!(!drawn(&o, false) && drawn(&o, true));
+        o.visible = false;
+        assert!(!drawn(&o, true));
+    }
 
     #[test]
     fn a_switched_off_sun_still_lights_the_viewport() {

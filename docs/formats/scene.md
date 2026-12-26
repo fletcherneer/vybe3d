@@ -113,7 +113,11 @@ Bits of the flags word at 0x110 say what an object does within its group: 0x08 p
 0x10 negative, 0x20 intersect, none of them neutral. A negative member's volume is taken from
 the group's positive members, and intersect members limit them to what's inside any one of them
 (Et eggs' shell pieces are a terrain intersected with seven scattered spheres); neutral
-members are left alone, and negative and intersect members aren't drawn. Members may be
+members are left alone, and negative and intersect members aren't drawn. A ground plane in
+such a group can't be cut as a mesh: vybe3d brings the negative member along marked as cutting
+the ground, leaves the ground open inside it and draws only what of it lies underground (the
+walls of the hole). `Et eggs` has such cracks in its sand; vybe3d's come out wider than Bryce's
+and their walls lighter, for reasons not found. Members may be
 groups, which are evaluated the same way first. A cut face wears its cutter's material
 (`Et eggs`: plain green terrain cut by marbled spheres renders in Bryce as marbled eggs among
 green shell pieces). vybe3d makes such a surface an object of its own where the two materials
@@ -197,7 +201,9 @@ How they light a point (the light's vtable slot +0x1b4, used by the lighting rou
   even light to the edge, 1 = linear).
 - Then the lighting routine divides by (*d* + 1), *d* the distance in Bryce units (the
   constant −1.0 @0x62c920 is subtracted from the distance), or by (*d* + 1)² with light flag
-  0x80000000; flag 0x400 (the sun) has no falloff.
+  0x80000000; flag 0x400 (the sun) has no falloff. Flag 0x200 marks a visible light (the light editor's surface or volume visible light).
+  Flag 0x800 turns the light's shadows off (the
+tests of bits 0x400, 0x800 and 0x80000000 in the lighting loops, e.g. @0x5e9f20).
 
 vybe3d renders radial lights and spotlights this way (gels, visible lights and square lights
 not yet).

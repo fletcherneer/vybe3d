@@ -56,7 +56,7 @@ What works today:
 - **Ray-traced rendering:** Render → Render (Ctrl+R) ray traces the view on the CPU using
   Bryce's shading, appearing in tiles from the middle outwards: highlights, reflections, glass that bends light, see-through shadows and
   textured channels. Cloud, fire and smoke materials fill their object (the live view shows
-  it solid). Esc goes back to the live view. Tested against Bryce's own material previews
+  it solid), and light-beam materials show shafts of light from the sun and visible lamps. Esc goes back to the live view. Tested against Bryce's own material previews
   and close to most of them. Radial lights and spotlights from Bryce scenes light the render
   (vybe3d can't add lights itself yet). Cloud layers use the sky's own cloud textures, and cast shadows where the sky says to. The sky, haze
   and fog follow Bryce's formulas; its moon and sun rings, soft
@@ -81,7 +81,8 @@ What works today:
 - **Bryce scenes (early):** File → Open reads Bryce's `.br3` scene files: shapes, groups,
   terrains, water slabs, radial lights and spotlights, materials and their procedural
   textures, picture textures (how they wrap a shape is close but not exact), imported meshes,
-  the sky and the camera Bryce renders from. The status line says if anything was left out. A
+  the sky and the camera Bryce renders from. Objects that cut cracks into the ground show as
+  holes in ray-traced renders; the live view only shows such an object while it's selected. The status line says if anything was left out. A
   project saved from a scene in your library links to its terrains, meshes, textures and
   pictures there; from a scene anywhere else it keeps copies
 
@@ -89,7 +90,7 @@ Still to come, roughly in this order:
 
 - Saving your own materials to the library, and the rest of the texture editor (every noise
   type, mode and colour map)
-- The other volume materials (shapes cut from solid textures, visible light beams)
+- The other volume material (shapes cut from solid textures)
 - The rest of the Terrain Editor: zooming into part of a map, colour mapping and animation
 - The rest of the renderer: the moon and sun rings, lights, soft shadows, anti-aliasing options
 - Animation and video export
