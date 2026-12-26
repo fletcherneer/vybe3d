@@ -9,7 +9,7 @@ use vybe_formats::material::{Material, TextureRef};
 use vybe_formats::texture::Texture;
 use vybe_render::Settings;
 use vybe_render::preview::PreviewScene;
-use vybe_render::surface::{FLAG_ADDITIVE, FLAG_GLOW, FLAG_NO_REFRACTION};
+use vybe_render::surface::{FLAG_ADDITIVE, FLAG_BLEND_TRANSPARENCY, FLAG_GLOW, FLAG_NO_REFRACTION};
 use vybe_render::volume::FLAG_VOLUME;
 
 use super::texture::TextureEditor;
@@ -368,6 +368,11 @@ fn controls(ui: &mut egui::Ui, m: &mut Material, textures: &[(TextureRef, String
                 "No bending as light crosses the surface",
             ),
             (FLAG_GLOW, "Flat glow", "Lit by itself, without shading"),
+            (
+                FLAG_BLEND_TRANSPARENCY,
+                "Blend transparency",
+                "The more see-through, the less the surface itself shows",
+            ),
             (
                 FLAG_ADDITIVE,
                 "Additive",

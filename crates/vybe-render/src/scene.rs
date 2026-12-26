@@ -58,7 +58,7 @@ pub(crate) struct RenderObject {
     /// The object's scale, for world mappings of pictures.
     scale: Vec3,
     /// An infinite plane, which tiles pictures.
-    plane: bool,
+    pub(crate) plane: bool,
     /// The object's own bounds (object space), for texture altitude.
     pub local_min: Vec3,
     pub local_max: Vec3,

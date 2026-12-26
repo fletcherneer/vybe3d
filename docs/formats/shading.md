@@ -30,6 +30,13 @@ reflection and bump become 0, the ambient colour becomes the diffuse colour, amb
 0.3·(1 − transparency) and transparency becomes 0.7 − 0.3·transparency. Flag 0x8 turns
 refraction off (index 1).
 
+Material flag 0x2 (blend transparency): the surface's own light doesn't simply add to what
+comes through it. Bryce traces straight through the surface before lighting (@0x5e3f40, the
+tests of bit 2). The exact combination there isn't decoded; vybe3d scales the surface's own
+light by 1 − transparency and leaves reflection and transmission as they are. Evidence: with
+it `random spheres` (a nearly clear ground plane with this flag) goes from a render error of
+40.5 to 4.6, and three other CD scenes improve.
+
 ## Surface record
 Filled from the material (in-memory channel offsets in brackets):
 

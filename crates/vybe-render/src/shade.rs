@@ -7,7 +7,7 @@ use vybe_materials::Sample;
 
 use crate::bvh::Hit;
 use crate::scene::{RenderObject, RenderScene};
-use crate::surface::{FLAG_ADDITIVE, Surface, Textures};
+use crate::surface::{FLAG_ADDITIVE, FLAG_BLEND_TRANSPARENCY, Surface, Textures};
 use crate::volume::FLAG_VOLUME;
 
 /// What to compute, like Bryce's render options.
@@ -60,6 +60,17 @@ struct SurfaceHit<'a> {
 
 fn offset(p: Vec3) -> f32 {
     OFFSET * p.abs().max_element().max(1.0)
+}
+
+/// How far to step off the hit point for a ray that carries on to the other side. A plane needs
+/// more: within [`plane_hit`]'s margin below a ground plane, the ray would meet it again.
+fn clearance(h: &SurfaceHit) -> f32 {
+    let eps = offset(h.point);
+    if h.object.is_some_and(|o| o.plane) {
+        3.0 * eps
+    } else {
+        eps
+    }
 }
 
 /// Where the ray meets the level plane at `height`, if nearer than `limit`.
@@ -220,7 +231,7 @@ impl RenderScene {
         // An additive surface starts from what's straight behind it (@0x5e3f40).
         let mut c = if h.material.flags & FLAG_ADDITIVE != 0 && depth < settings.max_depth {
             self.trace(
-                h.point - outward * eps,
+                h.point - outward * clearance(&h),
                 dir,
                 settings,
                 depth + 1,
@@ -230,7 +241,11 @@ impl RenderScene {
         } else {
             Vec3::ZERO
         };
-        c += self.light(&s, h.point + outward * eps, n, view, settings);
+        let mut lit = self.light(&s, h.point + outward * eps, n, view, settings);
+        if h.material.flags & FLAG_BLEND_TRANSPARENCY != 0 && settings.transparency {
+            lit *= 1.0 - s.transparency.clamp(0.0, 1.0);
+        }
+        c += lit;
         let u = n.dot(view).abs();
         if depth < settings.max_depth {
             if settings.reflections {
@@ -265,7 +280,8 @@ impl RenderScene {
                     } else {
                         -1.0
                     };
-                    let from = h.point + outward * (eps * side);
+                    let step = if side < 0.0 { clearance(&h) } else { eps };
+                    let from = h.point + outward * (step * side);
                     let medium = if side < 0.0 { next } else { medium };
                     c += w * self.trace(from, through, settings, depth + 1, w * weight, medium);
                 }
@@ -398,7 +414,13 @@ impl RenderScene {
             if amount <= 0.0 {
                 return (Vec3::ZERO, 0.0);
             }
-            origin = h.point + dir * offset(h.point);
+            // Straight up or down off the surface, however shallow the ray.
+            let across = if h.geometric.dot(dir) < 0.0 {
+                -h.geometric
+            } else {
+                h.geometric
+            };
+            origin = h.point + across * clearance(&h);
         }
         (color, amount)
     }
@@ -424,6 +446,60 @@ fn refract(d: Vec3, n: Vec3, ratio: f32) -> Vec3 {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn blend_transparency_fades_the_surfaces_own_light() {
+        use vybe_core::plane::PlaneKind;
+        use vybe_core::scene::Object;
+        let seen = |flags: u32, transparency: f32| {
+            let mut glass = Object::plane(PlaneKind::Ground);
+            let m = &mut glass.material.material;
+            m.flags = flags;
+            m.diffusion.value = 0.0;
+            m.ambience.value = 1.0;
+            m.specularity.value = 0.0;
+            m.reflection.value = 0.0;
+            m.transparency.value = transparency;
+            m.refraction = 1.0;
+            m.transparent_color.color = vybe_formats::Rgb([0.0; 3]);
+            let dir = Vec3::new(0.6, -0.8, 0.0);
+            let rs = with(vec![glass]);
+            let from = Vec3::new(3.0, 4.0, 2.0);
+            rs.trace(from, dir, &Settings::default(), 0, Vec3::ONE, 1.0)
+        };
+        // Tinted black, so only the surface's own light shows.
+        let solid = seen(0, 0.0);
+        assert!(solid.min_element() > 0.0, "{solid}");
+        assert!((seen(0, 0.75) - solid).length() < 1e-4, "adds in full");
+        let blended = seen(FLAG_BLEND_TRANSPARENCY, 0.75);
+        assert!(blended.length() < solid.length() * 0.5, "{blended} {solid}");
+    }
+
+    #[test]
+    fn a_see_through_ground_plane_is_crossed_only_once() {
+        use vybe_core::plane::PlaneKind;
+        use vybe_core::scene::Object;
+        let mut glass = Object::plane(PlaneKind::Ground);
+        let m = &mut glass.material.material;
+        m.diffusion.value = 0.0;
+        m.ambience.value = 0.0;
+        m.specularity.value = 0.0;
+        m.reflection.value = 0.0;
+        m.transparency.value = 0.5;
+        m.refraction = 1.0;
+        m.transparent_color.color = vybe_formats::Rgb([1.0; 3]);
+        let rs = with(vec![glass]);
+        let settings = Settings::default();
+        let dir = Vec3::new(0.6, -0.8, 0.0);
+        let from = Vec3::new(30.0, 40.0, 20.0);
+        // Half of what's below shows through: meeting the plane again would halve it again.
+        let seen = rs.trace(from, dir, &settings, 0, Vec3::ONE, 1.0);
+        let below = rs.background.color(Vec3::new(60.0, 0.0, 20.0), dir);
+        assert!((seen - below * 0.5).length() < 0.02, "{seen} {below}");
+        // Likewise for the light from a lamp under the ground.
+        let (_, amount) = rs.shadow(Vec3::new(0.0, 20.0, 0.0), -Vec3::Y, 50.0, &settings);
+        assert!((amount - 0.5).abs() < 1e-5, "{amount}");
+    }
 
     #[test]
     fn a_ray_starting_just_under_the_ground_still_meets_it() {
