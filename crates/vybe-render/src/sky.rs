@@ -156,6 +156,8 @@ pub struct Clouds {
     glow: Vec3,
     /// How much daylight there is, 0..1.
     light: f32,
+    /// Whether the sheets shade what's under them.
+    shadows: bool,
 }
 
 impl std::fmt::Debug for Clouds {
@@ -192,6 +194,7 @@ impl Clouds {
             amplitude: s.cloud_amplitude,
             glow: v(Sky::sun_horizon_color(f64::from(sun_dir.y))),
             light,
+            shadows: s.has(flag::CLOUD_SHADOWS) && s.has(flag::ATMOSPHERE),
         };
         (out.cumulus.is_some() || out.stratus.is_some()).then_some(out)
     }
@@ -214,24 +217,48 @@ impl Clouds {
         layer.texture.sample(&self.tables, p, &Env::default()).value
     }
 
+    /// How thick each sheet is where the ray from `eye` along `d` meets it, 0 clear to 1
+    /// solid: the cumulus sheet, then the stratus.
+    fn densities(&self, eye: Vec3, d: Vec3) -> [Option<f32>; 2] {
+        let density = |d: f64| d.clamp(0.0, 1.0) as f32;
+        [
+            self.cumulus.as_ref().map(|l| {
+                let [u, w] = self.meet(eye, d, CUMULUS_LIFT);
+                let value = self.value(l, [u + 0.5 * w, w, CUMULUS_SLICE]);
+                density(self.cover + (value - 0.5) * self.amplitude)
+            }),
+            self.stratus.as_ref().map(|l| {
+                let [u, w] = self.meet(eye, d, 0.0);
+                let value = self.value(l, [u + STRATUS_SHIFT, w + STRATUS_SHIFT, STRATUS_SLICE]);
+                density(self.cover + (2.0 * value - 1.0) * self.amplitude)
+            }),
+        ]
+    }
+
+    /// How much of the sun's light gets down through the sheets to `from`, towards the sun
+    /// along `d` (@0x594130): each sheet leaves (1 − density) × the sun's height.
+    fn sunlight(&self, from: Vec3, d: Vec3) -> f32 {
+        if !self.shadows || d.y <= 0.0 {
+            return 1.0;
+        }
+        self.densities(from, d)
+            .into_iter()
+            .flatten()
+            .map(|density| (1.0 - density) * d.y)
+            .product()
+    }
+
     /// `sky` seen through the sheets, looking up along `d` from `eye`.
     fn over(&self, sky: Vec3, eye: Vec3, d: Vec3) -> Vec3 {
         let mut c = sky;
         let low = (1.0 - d.y).clamp(0.0, 1.0);
-        if let Some(l) = &self.cumulus {
-            let [u, w] = self.meet(eye, d, CUMULUS_LIFT);
-            let value = self.value(l, [u + 0.5 * w, w, CUMULUS_SLICE]);
-            let density = self.cover + (value - 0.5) * self.amplitude;
-            let thick = density.clamp(0.0, 1.0) as f32;
+        let [cumulus, stratus] = self.densities(eye, d);
+        if let (Some(l), Some(thick)) = (&self.cumulus, cumulus) {
             let color = l.thin.lerp(l.color, thick).lerp(self.glow, low * low) * self.light;
-            c = c.lerp(color, density.clamp(0.0, 1.0) as f32);
+            c = c.lerp(color, thick);
         }
-        if let Some(l) = &self.stratus {
-            let [u, w] = self.meet(eye, d, 0.0);
-            let value = self.value(l, [u + STRATUS_SHIFT, w + STRATUS_SHIFT, STRATUS_SLICE]);
-            let density = self.cover + (2.0 * value - 1.0) * self.amplitude;
+        if let (Some(l), Some(thick)) = (&self.stratus, stratus) {
             // Thin cloud is white with the light through it; thick cloud shows its colour.
-            let thick = density.clamp(0.0, 1.0) as f32;
             let color = l.thin.lerp(l.color, thick) * self.light;
             c = c.lerp(color, thick);
         }
@@ -312,6 +339,11 @@ impl Background {
             glow,
             clouds: None,
         }
+    }
+
+    /// How much of the sun's light the cloud sheets let through to `from`, towards `d`.
+    pub fn cloud_sunlight(&self, from: Vec3, d: Vec3) -> f32 {
+        self.clouds.as_ref().map_or(1.0, |c| c.sunlight(from, d))
     }
 
     /// Adds the sky's cloud sheets, evaluating their textures with `tables`.
@@ -597,6 +629,22 @@ mod tests {
             cloudy.color(Vec3::ZERO, down),
             clear.color(Vec3::ZERO, down)
         );
+        // Clouds only shade when the sky says so.
+        assert_eq!(cloudy.cloud_sunlight(Vec3::ZERO, up), 1.0);
+        sky.sky.set(flag::CLOUD_SHADOWS, true);
+        let shaded = |sky: &SceneSky, d: Vec3| {
+            Background::new(sky)
+                .with_clouds(sky, &tables)
+                .cloud_sunlight(Vec3::ZERO, d)
+        };
+        // Solid cloud lets nothing through; a sun below the horizon isn't behind any.
+        assert_eq!(shaded(&sky, up), 0.0);
+        assert_eq!(shaded(&sky, down), 1.0);
+        // A clear patch of sheet still takes the sun's height off.
+        sky.sky.cloud_cover = 0.0;
+        sky.sky.cloud_amplitude = 0.0;
+        assert!((shaded(&sky, up) - up.y).abs() < 1e-6);
+        assert_eq!(clear.cloud_sunlight(Vec3::ZERO, up), 1.0, "no sheets");
         // Switched off, the sheet isn't drawn.
         sky.sky.set(flag::CUMULUS, false);
         assert!(

@@ -370,6 +370,10 @@ impl RenderScene {
         for _ in 0..MAX_SHADOW_LAYERS {
             let left = distance - (origin - p).length();
             let Some(h) = self.hit_within(origin, dir, left) else {
+                // A ray that gets away to the sun still has the clouds to cross.
+                if distance == f32::MAX {
+                    amount *= self.background.cloud_sunlight(p, dir);
+                }
                 return (color, amount);
             };
             if let Some(object) = h.object.filter(|_| is_volume(h.material)) {

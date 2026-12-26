@@ -57,6 +57,7 @@ The sky block starts at 0x108 with `u32 version = 2` and `u32 flags`. Offsets be
 | 0x100000 | the sun disc grows as the sun gets low | @0x5913c0 |
 | 0x100 | adds a sky light to object lighting (see *The light on objects*) | @0x5e2680 (object lighting) |
 | 0x200 | sun linked to the camera view | @0x58ef90 |
+| 0x1000 | the clouds cast shadows (see *Cloud shadows*) | @0x594130 |
 | 0x8000, 0x10000, 0x20000, 0x40000, 0x400000, 0x2000000 | tested by the sky code (0x40000 involves the wind direction) but not identified yet | |
 | 17, 26, 28, 29 | occasionally set in CD files, never seen tested | |
 
@@ -98,6 +99,16 @@ h = clamp(0.2·haze amount, 0, 1) (0 when haze is off):
 
 Clouds go over this, then haze and fog. Not implemented: the moon (0x8000) and the rings
 around the sun and moon (0x10000, 0x2000000).
+
+## Cloud shadows (@0x594130)
+With flags 0x1, 0x10 and 0x1000 set and 0x800 clear, a shadow ray that escapes upwards (called
+from @0x5e3f40 in place of the sky colour) crosses the cloud sheets. Each sheet that is on
+scales the light by (1 − density) × the ray's upward component, with the density the sheet is
+drawn with. So solid cloud puts the sun out altogether, and even a clear patch dims a low sun.
+vybe3d applies it to the sun only, and only in ray-traced renders.
+
+Evidence: `beaut desert2` (cover 2.1, so solid cloud) shows no sunlight at all in Bryce; with
+this rule its render error goes from 39.6 to 9.1, and no other CD scene changes.
 
 ## Haze and fog (@0x594620)
 One routine serves every ray, in Bryce units. A ray that hits something uses the distance to

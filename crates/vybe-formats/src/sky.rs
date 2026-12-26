@@ -116,6 +116,8 @@ pub mod flag {
     /// Haze and fog are drawn (and neither of the two bits below is set).
     pub const HAZE: u32 = 0x80;
     pub const HAZE_OFF: u32 = 0x400 | 0x800;
+    /// The cloud layers shade whatever is under them.
+    pub const CLOUD_SHADOWS: u32 = 0x1000;
     /// Haze / fog take the sun's colour looking towards it.
     pub const HAZE_SUN_TINT: u32 = 0x2000;
     pub const FOG_SUN_TINT: u32 = 0x20_0000;
