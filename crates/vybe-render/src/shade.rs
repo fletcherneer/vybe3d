@@ -212,7 +212,7 @@ impl RenderScene {
             }
             let length = self.hit(beyond, dir).map_or(0.0, |exit| exit.t);
             let matter = self.matter(object, h.point, dir, length, settings.textures);
-            let c = behind.lerp(matter.color, matter.alpha);
+            let c = matter.over(behind, object.material.flags & FLAG_ADDITIVE != 0);
             return self.background.atmosphere(c, origin, dir, h.t);
         }
         let (s, normal) = self.surface(&h, settings);

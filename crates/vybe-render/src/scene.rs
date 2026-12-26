@@ -17,7 +17,7 @@ use vybe_formats::texture::Texture;
 use vybe_materials::{Env, Sample, Tables, TextureEval};
 
 use crate::bvh::{Bvh, Triangle};
-use crate::mapping::{MappingSpace, PictureFrame, bounds, texture_point};
+use crate::mapping::{MappingSpace, PictureFrame, bounds, is_world_mapping, texture_point};
 use crate::sky::Background;
 use crate::volume::FLAG_VOLUME;
 
@@ -43,6 +43,33 @@ struct ObjectTexture {
     reference: TextureRef,
     eval: TextureEval,
     space: MappingSpace,
+    /// Laid out in the world, so the object moves through the pattern.
+    world: bool,
+}
+
+impl ObjectTexture {
+    fn new(
+        reference: TextureRef,
+        texture: &Texture,
+        mapping: u32,
+        bounds: (Vec3, Vec3),
+        scale: Vec3,
+    ) -> Self {
+        let world = is_world_mapping(mapping);
+        let scale = if world { Vec3::ONE } else { scale };
+        Self {
+            reference,
+            space: MappingSpace::new(mapping, bounds, scale),
+            eval: TextureEval::new(texture),
+            world,
+        }
+    }
+
+    /// The texture-space point for a surface point, given in object and in world space.
+    fn point(&self, local: Vec3, world: Vec3) -> [f64; 3] {
+        let p = if self.world { world } else { local };
+        texture_point(p, &self.space, self.eval.texture().scale)
+    }
 }
 
 /// What shading needs to know about a visible object.
@@ -320,8 +347,10 @@ impl RenderScene {
             .textures
             .iter()
             .map(|t| {
-                let q = texture_point(local, &t.space, t.eval.texture().scale);
-                (t.reference, t.eval.sample(&self.tables, q, &env))
+                (
+                    t.reference,
+                    t.eval.sample(&self.tables, t.point(local, p), &env),
+                )
             })
             .chain(pictures)
             .collect()
@@ -395,11 +424,8 @@ fn object_textures(
             continue;
         }
         if let Some(t) = lookup(m, id) {
-            out.push(ObjectTexture {
-                reference: r,
-                space: MappingSpace::new(mapping.unwrap_or(t.mapping), bounds, scale),
-                eval: TextureEval::new(&t),
-            });
+            let mapping = mapping.unwrap_or(t.mapping);
+            out.push(ObjectTexture::new(r, &t, mapping, bounds, scale));
         }
     }
     out
@@ -459,6 +485,34 @@ mod tests {
 
     fn no_textures(_: &ObjectMaterial, _: u32) -> Option<Texture> {
         None
+    }
+
+    #[test]
+    fn world_space_textures_stay_put_while_the_object_moves() {
+        let texture = Texture {
+            scale: [1.0; 3],
+            ..Default::default()
+        };
+        let make = |mapping: u32| {
+            ObjectTexture::new(
+                TextureRef::Procedural(1),
+                &texture,
+                mapping,
+                (Vec3::splat(-1.0), Vec3::ONE),
+                Vec3::splat(10.0),
+            )
+        };
+        let (world, object) = (make(1), make(0));
+        let at = Vec3::new(10.0, 20.0, 30.0);
+        // The same spot in the world, whichever part of the object is there.
+        assert_eq!(world.point(Vec3::ZERO, at), world.point(Vec3::ONE, at));
+        // In Bryce's frame, where z runs the other way.
+        let q = world.point(Vec3::ZERO, at);
+        assert!(q[0] > 0.0 && q[1] > 0.0 && q[2] < 0.0, "{q:?}");
+        assert!((q[0] - 0.5).abs() < 1e-6, "{q:?}");
+        // Object Space goes with the object.
+        assert_eq!(object.point(Vec3::ONE, at), object.point(Vec3::ONE, -at));
+        assert_ne!(object.point(Vec3::ONE, at), object.point(Vec3::ZERO, at));
     }
 
     fn light(kind: LightKind, matrix: Mat4) -> Light {

@@ -162,6 +162,8 @@ Every map takes a **base colour** from its caller and uses it in place of c0 (@5
 ### Mapping scale (measured, not decoded)
 vybe3d draws a texture at a point q = (mapping-space point) · k · (base scale). k was measured against Bryce's material previews (a unit sphere) by matching the pattern size of every exactly reproduced texture there; the medians are Object Space ≈ 0.33 (per unit of the object's own −1..1 box), World Space ≈ 0.5 (measured on the ground instead: `statue`'s checker floor, unprojected from Bryce's render, has 1.34-unit squares where 0.5 gives 1.30; per unit of a default-sized object's half width, so the pattern keeps its world size whatever the object's size) and Parametric ≈ 0.2 (drawn in object space; surface coordinates aren't reproduced yet).
 
+World Space and World Top are laid out from the world's origin, not the object's: moving an object moves it through the pattern. The axes are Bryce's, left-handed, so vybe3d's z is negated. Evidence: rendered that way, the CD scene `Clouds` goes from a render error of 39.9 to 4.9 and `statue` from 36.7 to 7.3. The viewport bakes these textures around the object instead, so its pattern doesn't sit where the render's does.
+
 ### Flat preview (@0x5b0b30, the `.brt` `txtprevcimage`)
 Row r and column c of the n × n preview evaluate p = (0.2·c/n, 0.2·(1 − r/n), 0). The slope is c/n and the altitude is 1 − r/n.
 

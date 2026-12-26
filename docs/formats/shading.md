@@ -125,8 +125,11 @@ the textures are evaluated there, and:
 4. *a* = *a*^*sharpness*, at most 1; the step then adds 1 − (1 − *a*)^(20·step) of what is still
    visible, in the sample's diffuse colour, and the march stops at 0.999.
 
-The march returns that colour and the total opacity, and no lighting is applied to it: it is
-laid straight over what's behind. Inside a volume vybe3d measures the textures' altitude from
+The march returns that colour (the sum of each step's colour times what it added) and the total
+opacity, and no lighting is applied to it. Laying it over what's behind weights the colour by the
+opacity a second time: behind + opacity × (colour − behind), or with material flag 0x2000,
+behind + opacity × colour (@0x5e3f40, after the call). Thin matter is therefore darker than its
+material, which the CD scene `Clouds` confirms. Inside a volume vybe3d measures the textures' altitude from
 the object's middle (−½ to ½), which is what makes the CD's altitude-filtered fire match
 Bryce's render; it isn't confirmed in the code. vybe3d leaves out step 3, and takes at least
 24 samples. The other volume modes (0x200, shapes cut from a solid texture; 0x400, light

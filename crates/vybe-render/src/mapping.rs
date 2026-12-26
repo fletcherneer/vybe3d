@@ -39,7 +39,9 @@ impl MappingSpace {
     /// scale (object to world).
     pub fn new(mapping: u32, (min, max): (Vec3, Vec3), object_scale: Vec3) -> Self {
         if is_world_mapping(mapping) {
-            let s = object_scale.abs().max(Vec3::splat(1e-6));
+            // Bryce's world is left-handed, so its z runs the other way. The ray tracer passes
+            // world points (with a scale of one); the viewport bakes around the object instead.
+            let s = object_scale.abs().max(Vec3::splat(1e-6)) * Vec3::new(1.0, 1.0, -1.0);
             return Self {
                 origin: Vec3::ZERO,
                 units: s / DEFAULT_OBJECT_SCALE * mapping_scale::WORLD as f32,

@@ -26,11 +26,24 @@ const DENSITY_PER_RADIUS: f32 = 20.0;
 /// The march stops once the matter is this opaque.
 const SOLID: f32 = 0.999;
 
-/// What a ray meets on its way through a volume: its colour, and how much it hides. Bryce
-/// doesn't light it.
+/// What a ray meets on its way through a volume: the colour its samples add up to (already
+/// weighted by how much each hides), and how much it hides in all. Bryce doesn't light it.
 pub(crate) struct Matter {
     pub color: Vec3,
     pub alpha: f32,
+}
+
+impl Matter {
+    /// Laid over `behind` as Bryce does it (@0x5e3f40): the opacity counts again on top of the
+    /// weighted colour, so thin matter is darker than its material. An `additive` one only
+    /// brightens what's behind.
+    pub fn over(&self, behind: Vec3, additive: bool) -> Vec3 {
+        if additive {
+            behind + self.color * self.alpha
+        } else {
+            behind.lerp(self.color, self.alpha)
+        }
+    }
 }
 
 fn step(quality: f32) -> f32 {
@@ -116,9 +129,6 @@ impl RenderScene {
                 break;
             }
         }
-        if alpha > 0.0 {
-            color /= alpha;
-        }
         Matter { color, alpha }
     }
 }
@@ -184,6 +194,25 @@ mod tests {
             true,
         );
         assert_eq!(m.alpha, 0.0);
+    }
+
+    #[test]
+    fn a_volumes_opacity_dims_its_colour_as_well() {
+        let half = Matter {
+            color: Vec3::splat(0.5),
+            alpha: 0.5,
+        };
+        // Half-opaque white matter is a quarter bright over black, not half.
+        assert_eq!(half.over(Vec3::ZERO, false), Vec3::splat(0.25));
+        assert_eq!(half.over(Vec3::ONE, false), Vec3::splat(0.75));
+        assert_eq!(half.over(Vec3::splat(0.5), true), Vec3::splat(0.75));
+        // The march hands on the weighted colour: white matter's is its opacity.
+        let thin = cloud(0.5);
+        let entry = Vec3::new(9.0, 0.0, 19.0f32.sqrt());
+        let m = thin.matter(&thin.objects[0], entry, -Vec3::Z, 2.0 * entry.z, false);
+        assert!(m.alpha > 0.0 && m.alpha < 1.0, "{}", m.alpha);
+        let white = Surface::from_material(&thin.objects[0].material).diffuse;
+        assert!((m.color - white * m.alpha).length() < 1e-4, "{}", m.color);
     }
 
     #[test]
