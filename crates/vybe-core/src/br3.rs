@@ -223,7 +223,13 @@ fn parts(objects: &[bryce::Object]) -> Vec<Part<'_>> {
             })
             .collect()
     }
-    group(objects, &bryce::IDENTITY)
+    // Only members of a group cut each other: loose negative and intersect objects are just
+    // not drawn.
+    objects
+        .iter()
+        .filter(|o| role(o).is_none())
+        .flat_map(|o| walk(o, &bryce::IDENTITY))
+        .collect()
 }
 
 impl<'a> Part<'a> {
@@ -786,6 +792,9 @@ fn aspect(size: Option<[u32; 2]>) -> f32 {
 
 /// Bryce's camera as an orbit camera looking the same way from the same place.
 pub fn camera(c: &bryce::Camera, aspect: f32) -> Camera {
+    /// The angle Bryce's picture spans from side to side, per unit of its camera's field of
+    /// view (docs/formats/scene.md: measured).
+    const WIDTH_PER_FOV: f32 = 0.8;
     let eye = point(c.eye()) * UNIT;
     let forward = point(c.forward()).normalize_or(Vec3::NEG_Z);
     // Orbit cameras sit at target + (sin yaw cos pitch, sin pitch, cos yaw cos pitch) · distance.
@@ -799,13 +808,14 @@ pub fn camera(c: &bryce::Camera, aspect: f32) -> Camera {
         Camera::default().distance
     }
     .clamp(Camera::MIN_FRAME_DISTANCE, Camera::MAX_FRAME_DISTANCE);
-    // Bryce's field of view spans the picture's diagonal; vybe3d's is vertical.
+    // Bryce's picture spans `WIDTH_PER_FOV` of its field of view across, whatever its shape;
+    // vybe3d's field of view is vertical.
     // Zoom scales how much the picture spans: above 1 shows more, below 1 magnifies.
     let zoom = Some(c.zoom[0] as f32)
         .filter(|z| z.is_finite() && *z > 0.0)
         .unwrap_or(1.0);
-    let half_diagonal = (c.fov as f32 * 0.5).tan() * zoom;
-    let vertical = 2.0 * (half_diagonal / (1.0 + aspect * aspect).sqrt()).atan();
+    let half_width = (c.fov as f32 * 0.5 * WIDTH_PER_FOV).tan() * zoom;
+    let vertical = 2.0 * (half_width / aspect).atan();
     // Pan moves the picture by that fraction of its width to the right and of its height down.
     let shift = Vec2::new(-2.0 * c.pan[0] as f32, 2.0 * c.pan[1] as f32);
     Camera {
@@ -973,16 +983,15 @@ mod tests {
         let square = camera(&b, aspect(Some([200, 200])));
         let wide = camera(&b, aspect(Some([400, 183])));
         assert!(wide.fov_deg < square.fov_deg);
-        // The diagonal stays the same.
-        let diagonal =
-            |c: &Camera, a: f32| (c.fov_deg.to_radians() * 0.5).tan() * (1.0 + a * a).sqrt();
-        assert!((diagonal(&square, 1.0) - diagonal(&wide, 400.0 / 183.0)).abs() < 1e-5);
+        // The width of the view stays the same.
+        let across = |c: &Camera, a: f32| (c.fov_deg.to_radians() * 0.5).tan() * a;
+        assert!((across(&square, 1.0) - across(&wide, 400.0 / 183.0)).abs() < 1e-5);
         assert_eq!(aspect(None), DEFAULT_ASPECT);
     }
 
     #[test]
     fn a_long_lens_is_kept_as_it_is() {
-        // Techno City's: 60° across the diagonal, zoomed to 0.355.
+        // Techno City's: the default 60°, zoomed to 0.355.
         let mut b = bryce_camera([0.0; 3], Vec3::Z, std::f64::consts::FRAC_PI_3);
         b.zoom = [0.355; 2];
         let c = camera(&b, 640.0 / 192.0);
@@ -1165,8 +1174,8 @@ mod tests {
             c.position()
         );
         assert!(((c.target - c.position()).normalize() - f * FLIP).length() < 1e-4);
-        // 60° across the diagonal of a 4:3 picture is about 38° vertically.
-        assert!((c.fov_deg - 38.2).abs() < 0.2, "{}", c.fov_deg);
+        // Bryce's default 60° is 48° across, so about 37° vertically in a 4:3 picture.
+        assert!((c.fov_deg - 36.9).abs() < 0.2, "{}", c.fov_deg);
     }
 
     #[test]
@@ -1364,8 +1373,14 @@ mod tests {
         assert!((volume(&o.scene.objects[0]) - whole * 0.75).abs() < 1.0);
 
         // With nothing positive to cut, there's nothing to show.
-        group.children = vec![hole];
+        group.children = vec![hole.clone()];
         assert!(open(&document(vec![group])).scene.objects.is_empty());
+
+        // Outside a group nothing cuts: a loose negative object is only left undrawn.
+        let solid = member(Kind::Cube, POSITIVE, [2.0; 3], [0.0; 3]);
+        let o = open(&document(vec![solid, hole]));
+        assert_eq!(o.scene.objects.len(), 1);
+        assert!((volume(&o.scene.objects[0]) - whole).abs() < 1.0);
     }
 
     #[test]

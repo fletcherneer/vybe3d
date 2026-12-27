@@ -135,7 +135,8 @@ The dome colour wash isn't part of either routine.
 
 ## Cloud layers (@0x5913c0, set up at @0x58ef90)
 Only rays going up see them. Positions are in Bryce units and frame; each layer is a flat
-sheet, met at distance *t*, and sampled at
+sheet, met at distance *t* = (height − eye height) / d.y, which is negative for an eye above
+the sheet (the ray still reads it; `TheLight`'s camera is four times its height up), and sampled at
 `(u, w) = (eye + t·d + offset) · frequency · 0.00256` from the horizontal components.
 
 | layer (flag) | height | texture | third coordinate | sample point | density (clamped 0…1) |

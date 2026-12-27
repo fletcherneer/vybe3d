@@ -102,7 +102,12 @@ Each channel with a texture source reads the texture in its column:
   specularity twice: min(1, specularity + value), immediately overwritten by
   max(0, diffusion − value). vybe3d keeps the second, as Bryce does.
 - **Bump** (@0x561540): the normal becomes normalize(n − 20·bump·∇), with ∇ the texture's
-  gradient.
+  gradient. World space runs z the other way in vybe3d, so ∇'s z is mirrored with it. Not
+  reproduced: material flag 0x10 fades the bump with distance (by
+  2^(−1.4427·d·k·f), with k 0.00016 for a procedural texture and 0.0004 for a picture, and f a
+  double at +0x168 of the texture). vybe3d also shrinks bump on large objects, which matches
+  Bryce's material previews better than not doing so, though `Kairock`'s rocks come out flatter
+  than Bryce's.
 
 Sources 2 and 4 (the blends of `material.md`) mix the column-A and column-B results: source 2
 by (point height / scene height)², source 4 by column C's value clamped to 0..1.

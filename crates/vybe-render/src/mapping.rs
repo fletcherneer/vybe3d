@@ -58,6 +58,16 @@ impl MappingSpace {
     }
 }
 
+impl MappingSpace {
+    /// Turns a texture's bump gradient, found along the mapping's axes, to run along the
+    /// points': a mirrored axis mirrors its slope too.
+    pub fn orient(&self, gradient: &mut [f64; 3]) {
+        for (g, units) in gradient.iter_mut().zip(self.units.to_array()) {
+            *g *= f64::from(units.signum());
+        }
+    }
+}
+
 /// The object-space bounding box of some points (a unit box around the origin if empty).
 pub fn bounds(points: &[Vec3]) -> (Vec3, Vec3) {
     let mut it = points.iter().copied().filter(|p| p.is_finite());
@@ -338,6 +348,17 @@ mod tests {
         let none = (Vec3::ZERO, Vec3::ZERO);
         let (u, v) = PictureFrame::new(0, scale, None, none, Vec3::ONE, false).uv(Vec3::ZERO);
         assert!(u.is_finite() && v.is_finite());
+    }
+
+    #[test]
+    fn a_mirrored_axis_mirrors_the_bump_slope() {
+        let cube = (Vec3::splat(-1.0), Vec3::splat(1.0));
+        let mut g = [1.0, 2.0, 3.0];
+        MappingSpace::new(0, cube).orient(&mut g);
+        assert_eq!(g, [1.0, 2.0, 3.0]);
+        let world = (0..16).find(|&m| is_world_mapping(m)).unwrap();
+        MappingSpace::new(world, cube).orient(&mut g);
+        assert_eq!(g, [1.0, 2.0, -3.0]);
     }
 
     #[test]

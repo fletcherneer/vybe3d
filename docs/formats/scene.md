@@ -113,7 +113,10 @@ Bits of the flags word at 0x110 say what an object does within its group: 0x08 p
 0x10 negative, 0x20 intersect, none of them neutral. A negative member's volume is taken from
 the group's positive members, and intersect members limit them to what's inside any one of them
 (Et eggs' shell pieces are a terrain intersected with seven scattered spheres); neutral
-members are left alone, and negative and intersect members aren't drawn. A ground plane in
+members are left alone, and negative and intersect members aren't drawn. Objects outside any
+group never cut each other, and a loose negative or intersect object is just not drawn
+(`Kairock` has a positive cube and a negative terrain side by side; Bryce's render shows the
+cube whole). A ground plane in
 such a group can't be cut as a mesh: vybe3d brings the negative member along marked as cutting
 the ground, leaves the ground open inside it and draws only what of it lies underground (the
 walls of the hole). `Et eggs` has such cracks in its sand; vybe3d's come out wider than Bryce's
@@ -249,8 +252,13 @@ them. Whether zoom also scales the pan is not settled (they differ by a few pixe
 
 **The picture's shape** comes from the document settings: the second entry of the `brycedocset`
 resource (416 bytes) starts with width and height as u32s, big-endian in all 54 CD scenes; their
-ratio equals the shape of Bryce's render of each (4:3, 1:1, 5:3, 1.74 and 2.19 occur). The field
-of view is along the diagonal, so the vertical angle depends on it.
+ratio equals the shape of Bryce's render of each (4:3, 1:1, 5:3, 1.74 and 2.19 occur).
+
+**The angle the picture spans** from side to side is 0.8 × `Cam_eFOV`, whatever its shape (zoom
+then multiplies the tangent of half of that); the vertical angle follows from the shape.
+Measured, by scanning the framing against Bryce's renders: the cleanest 4:3 scenes (`Clouds`,
+heir spinner, Terrain1, Lava lake) all fit best within 0.3% of this, and it also places
+`Techno City` (5:3, zoom 0.355), Calypso SpaceBase (1.74, zoom 1.21) and old canyon (108°).
 
 **Pan** slides the picture without turning the camera: by `panX` of the picture's width to the
 right and `panY` of its height down. Evidence: TheLight's camera has pan (0.256, 0.101), and its
@@ -296,11 +304,8 @@ Storm, Watertest, Clouds, disco rock) match the camera object, and the others (A
 RenderTut, boo lean-waist, torus ballet) the Director. vybe3d picks the flagged camera, else the
 first `director` without flag 0x40, else the first `perspective`, else the first camera.
 
-**Open: Kairock.** Its camera object has the flag, but Bryce's render shows the `top` view: the
-rocky top face of the cube that surrounds the camera object (vybe3d renders black from inside
-it). Nothing in the camera objects or the document size record tells this scene apart, so
-where the saved view is kept is unknown. Rendering through `top` would also need lenses under
-1° (the camera is clamped to 20°), a pitch of 90° and no haze over its long distance.
+`Kairock` looks like a top view in Bryce's render but is the perspective camera, close to the
+front face of a large cube with a rocky bump texture.
 
 ## Not decoded yet
 Mesh picture coordinates, the extra group word, and the document settings other than the picture's size (current time and so on).

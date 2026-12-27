@@ -409,10 +409,9 @@ impl RenderScene {
             .textures
             .iter()
             .map(|t| {
-                (
-                    t.reference,
-                    t.eval.sample(&self.tables, t.point(local, p), &env),
-                )
+                let mut sample = t.eval.sample(&self.tables, t.point(local, p), &env);
+                t.space.orient(&mut sample.gradient);
+                (t.reference, sample)
             })
             .chain(pictures)
             .collect()

@@ -205,7 +205,9 @@ impl Clouds {
         // Bryce's frame: its units, z the other way.
         let unit = f64::from(BRYCE_UNIT);
         let e = [eye.x, eye.y, -eye.z].map(|c| f64::from(c) / unit);
-        let t = (self.height + lift - e[1]).max(0.0) / f64::from(d.y);
+        // Bryce lets this go negative: from above a sheet, a rising ray still reads it, where
+        // the ray's line crosses it behind the eye.
+        let t = (self.height + lift - e[1]) / f64::from(d.y);
         let scale = self.frequency * CLOUD_SCALE;
         [
             (e[0] + t * f64::from(d.x) + self.offset[0]) * scale,
@@ -513,6 +515,27 @@ mod tests {
         let disc = b.color(Vec3::ZERO, b.sun_dir);
         let expected = (b.sun_disc + DISC_LIFT) * (SKY_BRIGHTNESS.0 + SKY_BRIGHTNESS.1);
         assert!((disc - expected).length() < 1e-4, "{disc}");
+    }
+
+    #[test]
+    fn an_eye_above_the_clouds_still_reads_across_them() {
+        let clouds = Clouds {
+            cumulus: None,
+            stratus: None,
+            tables: Arc::new(Tables::fallback()),
+            height: 10.0,
+            offset: [0.0; 2],
+            frequency: 1.0,
+            cover: 0.0,
+            amplitude: 0.0,
+            glow: Vec3::ZERO,
+            light: 1.0,
+            shadows: false,
+        };
+        let eye = Vec3::Y * 100.0 * BRYCE_UNIT;
+        let one = clouds.meet(eye, Vec3::new(0.6, 0.8, 0.0), 0.0);
+        let other = clouds.meet(eye, Vec3::new(-0.6, 0.8, 0.0), 0.0);
+        assert!(one[0] < 0.0 && other[0] > 0.0, "{one:?} {other:?}");
     }
 
     #[test]
