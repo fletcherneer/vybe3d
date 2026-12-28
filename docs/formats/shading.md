@@ -22,13 +22,19 @@ For a ray that hits an object, Bryce:
    same way.
 6. Applies haze and fog along the ray (@0x594620, `sky.md`).
 
+**Fuzzy** (material flag 0x1; TheLight's cones) thins a surface out the more it's seen edge on.
+The original's rule isn't decoded: vybe3d mixes it over what's straight behind with a weight of
+0.6 · |n·v|⁴, fitted to Bryce's render of that scene.
+
 So the three terms simply add: a glass sphere with diffusion still shows its diffuse colour
 under the transmitted light. Bryce clamps the final colour per channel.
 
 Material flag 0x4 replaces the surface record before lighting: diffusion, specularity,
 reflection and bump become 0, the ambient colour becomes the diffuse colour, ambience becomes
-0.3·(1 − transparency) and transparency becomes 0.7 − 0.3·transparency. Flag 0x8 turns
-refraction off (index 1).
+0.3·(1 − transparency) and transparency becomes 0.7 − 0.3·transparency. A glowing surface also
+doesn't refract or reflect what's behind it, whatever its index: measured, not found in the
+code, from the spotlight beams of `Calypso SpaceBase`, through which Bryce shows the towers
+undistorted. Flag 0x8 turns refraction off (index 1).
 
 Material flag 0x2 (blend transparency): the surface's own light doesn't simply add to what
 comes through it. Bryce traces straight through the surface before lighting (@0x5e3f40, the
@@ -36,6 +42,9 @@ tests of bit 2). The exact combination there isn't decoded; vybe3d scales the su
 light by 1 − transparency and leaves reflection and transmission as they are. Evidence: with
 it `random spheres` (a nearly clear ground plane with this flag) goes from a render error of
 40.5 to 4.6, and three other CD scenes improve.
+
+A material whose transparency comes from a texture behaves the same way without the flag
+(measured: in `sulfur planet`, Bryce shows the black sky through the cloud plane's thin parts).
 
 ## Surface record
 Filled from the material (in-memory channel offsets in brackets):
@@ -102,12 +111,16 @@ Each channel with a texture source reads the texture in its column:
   specularity twice: min(1, specularity + value), immediately overwritten by
   max(0, diffusion − value). vybe3d keeps the second, as Bryce does.
 - **Bump** (@0x561540): the normal becomes normalize(n − 20·bump·∇), with ∇ the texture's
-  gradient. World space runs z the other way in vybe3d, so ∇'s z is mirrored with it. Not
-  reproduced: material flag 0x10 fades the bump with distance (by
-  2^(−1.4427·d·k·f), with k 0.00016 for a procedural texture and 0.0004 for a picture, and f a
-  double at +0x168 of the texture). vybe3d also shrinks bump on large objects, which matches
-  Bryce's material previews better than not doing so, though `Kairock`'s rocks come out flatter
-  than Bryce's.
+  gradient. World space runs z the other way in vybe3d, so ∇'s z is mirrored with it.
+  Which side of a surface faces the viewer is judged without the bump (measured: `boo
+  lean-waist` and `disco rock` have no black specks where bumps tip past a grazing view).
+  Material flag 0x10 fades the bump with distance, by 2^(−1.4427·s·d·k): s the bump texture's
+  x scale, d the ray's length to the hit in Bryce units, k 0.00016 for a procedural texture and
+  0.0004 for a picture. For a World Space
+  texture ∇ is applied to the world normal as it is, whatever the object's size (checked
+  against Bryce's renders of `Kairock` and `disco rock`, whose relief vanishes if the object's
+  scale is applied). Object Space textures still shrink their bump with the object's size,
+  which matches Bryce's material previews better.
 
 Sources 2 and 4 (the blends of `material.md`) mix the column-A and column-B results: source 2
 by (point height / scene height)², source 4 by column C's value clamped to 0..1.
@@ -152,8 +165,6 @@ turn. A light volume casts no shadow.
 Two things differ from a plain reading of the code and are measured against the CD scene `VLX`:
 only visible lights (flag 0x200) make beams, and their beams dim as 1/(*d* + 1) even with the
 squared-falloff flag, which the same lamp does obey on surfaces. With them the render error goes
-from 53.9 to about 19; following the flags literally gives 74. Inside a volume vybe3d measures the textures' altitude from
-the object's middle (−½ to ½), which is what makes the CD's altitude-filtered fire match
-Bryce's render; it isn't confirmed in the code. vybe3d leaves out step 3, and takes at least
-24 samples. Light volumes (below) are the 0x400 mode. The 0x200 mode (shapes cut from a solid
+from 53.9 to about 19; following the flags literally gives 74. vybe3d leaves out step 3, and
+takes at least 24 samples. Light volumes (below) are the 0x400 mode. The 0x200 mode (shapes cut from a solid
 texture) isn't implemented: it renders as a surface.

@@ -5,7 +5,9 @@ use eframe::egui::{self, Sense, vec2};
 use super::*;
 use crate::app::Library;
 use crate::document::Command;
-use vybe_core::material::{ObjectMaterial, PICTURE_FLAT, PICTURE_REPEATS_PER_SCALE, PICTURE_WRAP};
+use vybe_core::material::{
+    ObjectMaterial, PICTURE_FLAT, PICTURE_WRAP, picture_repeats, picture_scale,
+};
 use vybe_formats::material::Source;
 
 impl App {
@@ -521,7 +523,7 @@ fn picture_editor(ui: &mut egui::Ui, m: &mut ObjectMaterial, plane: bool) -> boo
         }
         for (axis, label) in [(0, "Across"), (1, "Up")] {
             row(ui, label, |ui| {
-                let mut n = p.texture.scale[axis] * PICTURE_REPEATS_PER_SCALE;
+                let mut n = picture_repeats(p.texture.scale[axis]);
                 let r = ui.add(
                     egui::DragValue::new(&mut n)
                         .speed(PICTURE_REPEAT_SPEED)
@@ -529,7 +531,7 @@ fn picture_editor(ui: &mut egui::Ui, m: &mut ObjectMaterial, plane: bool) -> boo
                         .suffix("×"),
                 );
                 if r.changed() {
-                    p.texture.scale[axis] = n / PICTURE_REPEATS_PER_SCALE;
+                    p.texture.scale[axis] = picture_scale(n);
                 }
                 r.on_hover_text("How many times the picture repeats")
             });

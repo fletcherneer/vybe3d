@@ -148,6 +148,7 @@ fn draw_picture(o: &vybe_core::scene::Object) -> Option<renderer::DrawPicture> {
     let frame = PictureFrame::new(
         t.mapping,
         t.scale,
+        t.offset,
         shape,
         (o.mesh.min, o.mesh.max),
         o.scale,

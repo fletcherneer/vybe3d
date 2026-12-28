@@ -2,12 +2,16 @@
 //! coming through (`docs/formats/shading.md`).
 
 use glam::Vec3;
-use vybe_formats::material::{Material, TextureRef};
+use vybe_core::scene::BRYCE_UNIT;
+use vybe_formats::material::{Material, Source as ChannelSource, TextureRef};
 use vybe_materials::Sample;
 
 use crate::bvh::Hit;
 use crate::scene::{HOLE_DEPTH, RenderObject, RenderScene};
-use crate::surface::{FLAG_ADDITIVE, FLAG_BLEND_TRANSPARENCY, Surface, Textures};
+use crate::surface::{
+    FLAG_ADDITIVE, FLAG_BLEND_TRANSPARENCY, FLAG_FUZZY, FUZZY_COVER, FUZZY_FALLOFF, Surface,
+    Textures,
+};
 use crate::volume::{FLAG_BEAMS, FLAG_VOLUME};
 
 /// What to compute, like Bryce's render options.
@@ -42,6 +46,17 @@ impl Default for Settings {
 const MIN_WEIGHT: f32 = 0.001;
 /// Surfaces a shadow ray passes through, at most.
 const MAX_SHADOW_LAYERS: u32 = 16;
+/// Turns a surface's (bumped) normal to the viewer's side before lighting. The side is
+/// judged by the normal without its bump: at a grazing angle a bump can tip the normal away,
+/// and turning that one over would leave the ground facing down and unlit.
+fn face_viewer(normal: Vec3, unbumped: Vec3, view: Vec3) -> Vec3 {
+    if unbumped.dot(view) < 0.0 {
+        -normal
+    } else {
+        normal
+    }
+}
+
 /// How far a new ray starts off the surface, per unit of distance from the origin (and at
 /// least this much).
 const OFFSET: f32 = 1e-4;
@@ -199,7 +214,8 @@ impl RenderScene {
         let n = if bump == Vec3::ZERO {
             h.shading
         } else {
-            (h.shading - (obj.normal_matrix * bump)).normalize_or(h.shading)
+            let left = obj.bump_left(h.t / BRYCE_UNIT);
+            (h.shading - (obj.normal_matrix * bump) * left).normalize_or(h.shading)
         };
         (s, n)
     }
@@ -238,12 +254,7 @@ impl RenderScene {
             return self.background.atmosphere(c, origin, dir, h.t);
         }
         let (s, normal) = self.surface(&h, settings);
-        // Face the viewer, as Bryce does before lighting.
-        let n = if normal.dot(view) < 0.0 {
-            -normal
-        } else {
-            normal
-        };
+        let n = face_viewer(normal, h.shading, view);
         let outward = if h.geometric.dot(view) < 0.0 {
             -h.geometric
         } else {
@@ -264,7 +275,11 @@ impl RenderScene {
             Vec3::ZERO
         };
         let mut lit = self.light(&s, h.point + outward * eps, n, view, settings);
-        if h.material.flags & FLAG_BLEND_TRANSPARENCY != 0 && settings.transparency {
+        // A transparency that comes from a texture blends too: what lets light through there
+        // shows that much less of itself (measured: sulfur planet's clouds over a black sky).
+        let blends = h.material.flags & FLAG_BLEND_TRANSPARENCY != 0
+            || h.material.transparency.source != ChannelSource::Own;
+        if blends && settings.transparency {
             lit *= 1.0 - s.transparency.clamp(0.0, 1.0);
         }
         c += lit;
@@ -308,6 +323,12 @@ impl RenderScene {
                     c += w * self.trace(from, through, settings, depth + 1, w * weight, medium);
                 }
             }
+        }
+        if h.material.flags & FLAG_FUZZY != 0 && depth < settings.max_depth {
+            let cover = FUZZY_COVER * u.min(1.0).powi(FUZZY_FALLOFF);
+            let from = h.point - outward * clearance(&h);
+            let behind = self.trace(from, dir, settings, depth + 1, weight, medium);
+            c = behind.lerp(c, cover);
         }
         self.background.atmosphere(c, origin, dir, h.t)
     }
@@ -498,10 +519,39 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn a_bump_tipped_past_the_view_still_faces_up() {
+        let view = Vec3::new(1.0, 0.05, 0.0).normalize();
+        let tipped = Vec3::new(-0.3, 1.0, 0.0).normalize();
+        assert_eq!(face_viewer(tipped, Vec3::Y, view), tipped);
+        // Seen from below, the whole surface turns over.
+        assert_eq!(face_viewer(tipped, Vec3::Y, -view - Vec3::Y), -tipped);
+    }
+
+    #[test]
+    fn a_fuzzy_surface_lets_some_of_whats_behind_through() {
+        use vybe_core::plane::PlaneKind;
+        use vybe_core::scene::Object;
+        let seen = |flags: u32| {
+            let mut wall = Object::plane(PlaneKind::Ground);
+            let m = &mut wall.material.material;
+            m.flags = flags;
+            m.diffusion.value = 0.0;
+            m.ambience.value = 1.0;
+            m.specularity.value = 0.0;
+            m.reflection.value = 0.0;
+            m.transparency.value = 0.0;
+            let from = Vec3::new(3.0, 4.0, 2.0);
+            let dir = Vec3::new(0.6, -0.8, 0.0);
+            with(vec![wall]).trace(from, dir, &Settings::default(), 0, Vec3::ONE, 1.0)
+        };
+        assert!((seen(FLAG_FUZZY) - seen(0)).length() > 1e-3);
+    }
+
+    #[test]
     fn blend_transparency_fades_the_surfaces_own_light() {
         use vybe_core::plane::PlaneKind;
         use vybe_core::scene::Object;
-        let seen = |flags: u32, transparency: f32| {
+        let seen = |flags: u32, transparency: f32, source: ChannelSource| {
             let mut glass = Object::plane(PlaneKind::Ground);
             let m = &mut glass.material.material;
             m.flags = flags;
@@ -510,6 +560,7 @@ mod tests {
             m.specularity.value = 0.0;
             m.reflection.value = 0.0;
             m.transparency.value = transparency;
+            m.transparency.source = source;
             m.refraction = 1.0;
             m.transparent_color.color = vybe_formats::Rgb([0.0; 3]);
             let dir = Vec3::new(0.6, -0.8, 0.0);
@@ -518,11 +569,15 @@ mod tests {
             rs.trace(from, dir, &Settings::default(), 0, Vec3::ONE, 1.0)
         };
         // Tinted black, so only the surface's own light shows.
-        let solid = seen(0, 0.0);
+        let own = ChannelSource::Own;
+        let solid = seen(0, 0.0, own);
         assert!(solid.min_element() > 0.0, "{solid}");
-        assert!((seen(0, 0.75) - solid).length() < 1e-4, "adds in full");
-        let blended = seen(FLAG_BLEND_TRANSPARENCY, 0.75);
+        assert!((seen(0, 0.75, own) - solid).length() < 1e-4, "adds in full");
+        let blended = seen(FLAG_BLEND_TRANSPARENCY, 0.75, own);
         assert!(blended.length() < solid.length() * 0.5, "{blended} {solid}");
+        // The same without the flag when the transparency is a texture's.
+        let textured = seen(0, 0.75, ChannelSource::Column(0));
+        assert!((textured - blended).length() < 1e-4, "{textured} {blended}");
     }
 
     #[test]

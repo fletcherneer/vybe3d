@@ -121,6 +121,8 @@ pub mod flag {
     /// Haze / fog take the sun's colour looking towards it.
     pub const HAZE_SUN_TINT: u32 = 0x2000;
     pub const FOG_SUN_TINT: u32 = 0x20_0000;
+    /// The cloud textures are read at fixed depths, not at their sheets' heights.
+    pub const CLOUD_FIXED_SLICES: u32 = 0x40_0000;
 }
 
 impl Sky {
@@ -164,6 +166,18 @@ impl Sky {
     pub fn show_atmosphere(&mut self) {
         self.set(flag::HAZE, true);
         self.set(flag::HAZE_OFF, false);
+    }
+
+    /// How far the cloud layers have drifted. Bryce works this out from the wind as an
+    /// animation plays (@0x597540): without tracks for both the wind's direction and speed
+    /// it's nowhere, whatever offset the sky has stored.
+    pub fn drift(&self) -> [f64; 2] {
+        let animated = |channel: usize| self.channels.get(channel).is_some_and(|id| *id != 0);
+        if animated(WIND_DIRECTION_CHANNEL) && animated(WIND_SPEED_CHANNEL) {
+            self.cloud_offset
+        } else {
+            [0.0; 2]
+        }
     }
 
     /// Whether the cumulus / stratus cloud layers render (both need the master cloud bit).
@@ -252,7 +266,7 @@ impl Sky {
 }
 
 /// HLS to RGB, all components 0..1 (the classic Foley & van Dam formulation).
-fn hls(h: f64, l: f64, s: f64) -> Rgb {
+pub fn hls(h: f64, l: f64, s: f64) -> Rgb {
     let m2 = if l <= 0.5 {
         l * (1.0 + s)
     } else {
@@ -311,6 +325,9 @@ pub struct SkyPreset {
 
 const SKY_BLOCK: usize = OBJECT_HEADER;
 const SKY_LEN: usize = SKY_BLOCK + 0x438;
+/// The animation channels of the wind (`Sky_eWindDir`, `Sky_eWindSpeed`).
+const WIND_DIRECTION_CHANNEL: usize = 40;
+const WIND_SPEED_CHANNEL: usize = 41;
 const SKY_CHANNELS: usize = 43;
 
 impl Sky {
@@ -482,6 +499,20 @@ mod tests {
         put32(&mut d, 0x1f4, 0xabcd);
         put64(&mut d, 0x358, 0.8);
         d
+    }
+
+    #[test]
+    fn clouds_only_drift_with_an_animated_wind() {
+        let mut sky = Sky {
+            cloud_offset: [100.0, -50.0],
+            ..Default::default()
+        };
+        assert_eq!(sky.drift(), [0.0; 2]);
+        sky.channels = vec![0; 43];
+        sky.channels[WIND_SPEED_CHANNEL] = 7;
+        assert_eq!(sky.drift(), [0.0; 2], "speed alone isn't enough");
+        sky.channels[WIND_DIRECTION_CHANNEL] = 8;
+        assert_eq!(sky.drift(), [100.0, -50.0]);
     }
 
     #[test]

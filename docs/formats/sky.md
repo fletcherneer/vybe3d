@@ -137,19 +137,48 @@ The dome colour wash isn't part of either routine.
 Only rays going up see them. Positions are in Bryce units and frame; each layer is a flat
 sheet, met at distance *t* = (height − eye height) / d.y, which is negative for an eye above
 the sheet (the ray still reads it; `TheLight`'s camera is four times its height up), and sampled at
-`(u, w) = (eye + t·d + offset) · frequency · 0.00256` from the horizontal components.
+`(u, w) = (eye + t·d + k·offset) · frequency · 0.00256` from the horizontal components.
 
-| layer (flag) | height | texture | third coordinate | sample point | density (clamped 0…1) |
+The offset is the clouds' drift, which Bryce works out from the wind over time (@0x597540).
+Without animation tracks for both `Sky_eWindDir` (40) and `Sky_eWindSpeed` (41) it is zero,
+and the value stored at 0x130 is left over: `syncro velo` stores 1294 but renders with none.
+With flag 0x80000 the camera's x and z are also subtracted from each layer's offset
+(@0x58ffaa; not implemented).
+
+| layer (flag) | height H | k | texture | sample points | density |
 |---|---|---|---|---|---|
-| "cumulus" (0x20) | cloud height + 24.41 | 0x1f4 | 34.18 | (u + w/2, w) | cover + (v − ½)·amplitude |
-| "stratus" (0x40) | cloud height | 0x1f8 | 9.77 | (u + 360.3, w + 360.3) | cover + (2v − 1)·amplitude |
+| "cumulus" (0x20), drawn first | cloud height + 24.41 | ½ | 0x1f4 | (u + w/2, w, H) | clamp(cover + (v − ½)·amplitude, 0, 1) |
+| "stratus" (0x40), in front | cloud height | 1 | 0x1f8 | (u + 360.3, w + 360.3, H) | d = cover + (2v − 1)·amplitude, drawn if > 0 |
 
-*v* is the texture's value. The first is composited onto the sky and the second in front of
-it. Despite the names, the first takes colours worked out from the sun and fades towards the
-horizon's glow by (1 − up)², and the second is tinted with the cumulus colour, darkened where
-thick and lit at its thin edges towards the sun. vybe3d approximates the colouring: both go
-from the cirrus colour where thin to the cumulus colour where solid, dimmed when the sun is
-low. Not implemented: a further fractal break-up, whose strength isn't stored in the file.
+*v* is the texture's value. With flag 0x400000 the third coordinate is 34.18 and 9.77 instead
+of each sheet's height. Flag 0x80000 (the clouds move with the camera) isn't implemented; no CD
+scene that draws clouds sets it. A fractal break-up multiplies both densities by
+1 − s·(1 − n), where s is the f64 at 0x158 of the file; it is 0 in every CD file and vybe3d
+leaves it out.
+
+**Colours**, with e = sun.y, disc and halo the sun's colours, and
+moon = min((0.5, 0.5, 0.625)·(−e), (0.374, 0.374, 0.438)):
+
+- dusk = HLS(trunc(255 + 150e) mod 255 / 255, 0.51, 1), and w = 2^(−14.427·|e|).
+- body = (cumulus colour + (dusk − cumulus colour)·w) × (1 + 3e if e > −0.125 else 0.625).
+- shade = ambient colour (0x1a8) + (dusk − ambient colour)·0.75w.
+- lit = disc if e ≥ 0 else moon.
+- high = disc blended towards moon by clamp(−4e, 0, 1). (It takes the place of the cirrus
+  colour, which the sky doesn't use.)
+
+**The cumulus sheet** is `lerp(high, horizon, (1 − |d.y|)⁴)` over the sky by its density, where
+*horizon* is the working horizon colour above.
+
+**The stratus sheet**, with f = (d·sun + 1)/2 and d the density (at most 4):
+
+1. v₂ = the texture at (u/2, w/2, H), v₃ = at (u, w, H/2) (without the 360.3 shift).
+2. colour = lerp(shade, lit, clamp(f² + v₂ − ½)), then lerp(body, that, clamp(2v₃ − 0.6)).
+3. colour × (1 − 0.15d − ½f).
+4. Thin cloud near the sun shines: lerp(colour, lit, clamp((1 − d)·f²)).
+5. It goes over what's behind by min(d, 1).
+
+Bryce also dims the colour by the texture's bump slope when the texture has a bump output; not
+implemented.
 
 ## The light on objects (@0x58ef90)
 The same routine that works out the sky's colours leaves on the sun object the light that

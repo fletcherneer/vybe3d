@@ -14,6 +14,7 @@ const LEN: usize = 0x27c;
 const BASE: usize = 0x108;
 const MAPPING: usize = 0x10c;
 const SCALE: usize = 0x114;
+const OFFSET: usize = 0x12c;
 const TAIL: usize = 0x1f4;
 const IMAGE_ID: usize = 0x1f8;
 /// The first word of an image's header entry, and the header's length used here.
@@ -30,6 +31,8 @@ pub struct PictureTexture {
     pub mapping: u32,
     /// Per-axis scale, as in a procedural texture.
     pub scale: [f64; 3],
+    /// Shift in images, after the scale.
+    pub offset: [f64; 3],
     /// Resource id of the `C3dCImage`.
     pub image: u32,
 }
@@ -74,6 +77,7 @@ impl PictureTexture {
             name: p.object_name(),
             mapping: p.u32(MAPPING),
             scale: p.vec3d(SCALE),
+            offset: p.vec3d(OFFSET),
             image: p.u32(IMAGE_ID),
         })
     }
@@ -177,6 +181,7 @@ mod tests {
                 name: String::new(),
                 mapping: 2,
                 scale: [1.0; 3],
+                offset: [0.0; 3],
                 image: 1,
             },
             image: Arc::new(image),

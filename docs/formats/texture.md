@@ -17,11 +17,11 @@ The texture block reader is @0x5a1120. In memory the block lives at object offse
 | Offset | Type | Meaning |
 |---|---|---|
 | 0x108 | u32 | version 1 |
-| 0x10c | u32 | mapping mode (1 on 262 of the 391 material textures). Names, in order, from the editor's `mapm` menu in `prog/Data/materialcomposer.dat`: 0 Object Space, 1 World Space, 2 Parametric, 3 Parametric Scaled, 4 World Top, 5 Spherical, 6 Cylindrical, 7 Reflection Map, 8 Random, 9 Object Top, 10 Object Front. How Bryce scales each space is not decoded yet (see "Mapping scale" below) |
+| 0x10c | u32 | mapping mode (1 on 262 of the 391 material textures). Names, in order, from the editor's `mapm` menu in `prog/Data/materialcomposer.dat`: 0 Object Space, 1 World Space, 2 Parametric, 3 Parametric Scaled, 4 World Top, 5 Spherical, 6 Cylindrical, 7 Reflection Map, 8 Random, 9 Object Top, 10 Object Front. How each makes its point is under "Mapping" below |
 | 0x110 | u32 | flag (almost always 0) |
 | 0x114 | f64×3 | scale per axis (0.125–1 is typical; 0 when unused) |
-| 0x12c | f64×6 | further transform values (all 0 on the CD apart from noise) |
-| 0x15c | f64 | 1.0 on most textures |
+| 0x12c | f64×3 | offset, added to the mapped point after the scale |
+| 0x144 | f64×4 | rotation quaternion x, y, z, w; w = 0 means none (`Asteroid Cloud` and `boo lean-waist` use it) |
 | 0x164–0x170 | u32×4 | runtime channel handles (ignored) |
 
 ### Texture block (offsets are **words** from 0x1f4, so byte = 0x1f4 + 4·w)
@@ -95,24 +95,36 @@ Both use a 256-entry integer permutation `P` (0..255), and `floor(x) = trunc(x) 
 | 0 | Nothing | – | no kernel: the mode returns 0.5 |
 | 1 | Sine | @5aa880 | (1 − sin x)/2; 2D: product of x and y terms /4; 3D: three terms /8 |
 | 2 | Square | @5aa910 | per axis, i = trunc(512·x); phase = i mod 3217 (3216 − (−i mod 3217) for i < 0); the axis is high when phase < 1608 (a square wave of period about 2π). 1D: 1 where x is high. 2D, 3D: 1 where an even number of axes are high, else 0 |
-| 3 | Triangle | @5aabd0 | not decoded yet |
-| 4 | RND Discrete | @5aaaa0 | not decoded yet |
+| 3 | Triangle | @5aabd0 | high(t) = (t mod 2π < π), where a negative t counts down from 2π. 1D: high(x). Otherwise 1 where an odd number of high(x), high(x/2 + 0.866y), high(x/2 − 0.866y) hold |
+| 4 | RND Discrete | @5aaaa0 | one level per cube of side π: the lattice hash of trunc(x/π), then trunc(−y/π) in 2D, or trunc(y/π) and trunc(−z/π) in 3D (the negated ones are subtracted), /255 |
 | 5 | RND Linear | @5ac850 | lattice noise, linear blend |
 | 6, 26 | RND Continuous, Time Random | @5ac460 | lattice noise, smooth blend |
-| 7 | RND Saw | @5ab8b0 | not decoded yet |
+| 7 | RND Saw | @5ab8b0 | m = the sum of the axes dims uses + 8/255·Σn(axis) (n as in 14); with w = m mod 2π (a negative m counting down from 2π), value = w/π, or 2 − w/π when w > π |
 | 8 | Vortex | @5aed40 | not decoded yet |
+| 8 | Vortex | @5aed40, @5aea80 | kernel 9 (Fractal) read at p moved by five grids of whirlpools in (x, y): (cell size, most turn in radians) = (80, 8), (170, 6), (280, 7), (120, −9), (320, 12). A whirlpool: cell (i, j), h = P(P(i) + (i≫8) + j), centre (h mod size/2 + size/4, P(h+1) mod size/2 + size/4), reach r = trunc(size/2 − distance of the centre from the cell's middle); a point at d ≤ r turns about the centre by ((r − d)/r)⁴ × turn. In 3D, first θ = 0.2·√(x² + z²) + 2 gives x += 0.2(x cos θ − z sin θ) and z += 0.2(z cos θ + x sin θ), and the grids (80, 8), (170, 6), (120, 9) run in (z, y + 40), adding to the x and y offsets. 1D uses the first four grids and returns (g(v/2) + 2g(v/4))/765 for v = the moved y and g the smooth 1D lattice table noise |
+| 21 | (name not matched) | @5ab0d0 | a = n + 8·m, b = n + 7·o, where n = 2D noise at (x/2, z/2), m = 3D noise at (z/10, x/10, y/10), o = 3D noise at (x/10, z/10, y/10 + 12.7). g_k(v) = table noise with a value every k units (0 between). best = max(g₄(b + y/2), g₈(a + y/2 + 2.5), g₄(x/2 + b) in 2D/3D, g₄(z/2 + a) in 3D). q = (255 − best)·4/255; value = max(0, 1 − e^(−q²) − 0.2·noise(p) − noise(0.75·(x, z, y))·g₄((a + x)/5)/255) |
+| 22 | (name not matched) | @5ae810 | (b − a)·t + a of lattice noise n. 1D: a = n(p), b = n(1.2x + 77.33), t = n(0.075x + 177.66). Else with R(s) = (x/2 − s·y, s·x + y/2, z) and s = sin 60°: q = 0.0333·R(−s), m = (n(q) + 1)/2, f = (n(q + 123.15) + 2)/2, a = n(f·p), b = n(m·R(s)), t = n(0.33·(x/2 + s·y, x/2 − s·y, z)) |
 | 9 | Fractal | @5acfb0 | four RND Continuous octaves on rotated, scaled axes: n(2p)/15 + 2/15·n(R₁p) + 4/15·n(R₂p, z/2) + 8/15·n(R₃p, z/4). R₁ rotates by −60°; R₂ is ×0.5 and rotated by 120°; R₃ is ×0.25 and rotated by 135° |
 | 10 | Turbulence | @5ace90 | two RND Continuous octaves (1/3 and 2/3 weights, R₁ and R₃ axes), each after a 2D domain warp (@5acc00: x += n·amp/512, then y likewise, scale 1.2, amp 2 then 3) |
 | 11 | Spots | @5ad880 | p × 2.5 is fed to the spot-cell helper (@5ad280, cell size s = 20) twice, the second time moved by (+210.31, −210.35, +210.37); the sum is clipped to ≤ 1. The helper: cell i = floor(x/s) per axis, local f = x − i·s; one spot per cell at a hashed centre in the cell's middle half, `P(h) % (s/2) + s/4` per axis (hashes: 1D h = P(P(i) + (i≫8)); 2D h = P(P(i) + (i≫8) + j) for x and P(h + 1) for y; 3D c = P(P(P(i) + (i≫8) + j) + (j≫8) + k) for x, h_y = P(k + 1 + c) for y, P(h_y + 1) for z); returns exp(−(9.5/(s/2))·d) for the distance d to the cell's spot |
 | 24 | city blocks (name not matched to a menu entry) | @5adee0, @5adc00 | q = (½ + x/4, ½ + y/4, ⅞ + z/4). In the unit cell holding q, hashed like the lattice noise (1D: P(P(i) + (i≫8)); 2D: P(P(i) + (i≫8) + j); 3D: P(that + (j≫8) + k)): a hash above 128 doubles q and tries again, at most twice. Otherwise the value is twice the distance, on the axes dims uses, to the nearest cell face |
-| 12–16, 18, 20–23, 25 | … Distance Origin | – | not decoded yet. Table of kernel functions: @5af120 (a jump table over `mov eax, fn; ret` stubs) |
+| 12 | Fract Stone | @5ad940 | q = (p + 1)/2; v = kernel 4 at q. If v > 0.1, q doubles and v is read again; then likewise if v > 0.6, then v > 0.9. The value is \|sin q.x\|, \|sin q.x · sin q.y\| or the product of all three, by dims |
+| 13 | stripes | @5aaed0 | H(i) = P[(P[i & 255] + (i ≫ 8)) & 255]/255. 1D: H(trunc(x/π)). Otherwise the mean of H(trunc(t/π)) for t = x, x/2 + 0.866y, x/2 − 0.866y |
+| 14 | RND Lines | @5ab5d0 | n(t) = smooth one-dimensional noise over H's table values (0..255), with i = trunc(t) (not floored). m = the least n over x (1D), x, y (2D) or x, y, z (3D); value = 1 − e^(−(3m/255)²) |
+| 15 | Techno | @5ac310 | a = lattice noise at p/4, b at p; v = s³(clamp(1.5a + 0.4b − 0.5)); value = s²(clamp(\|2.3·(v − 0.5)\|)), where sⁿ is s applied n times |
+| 16 | triangular lines | @5abde0 | as 14 with m the least n over x, x/2 ± 0.866y, and in 3D also z, z/2 ± 0.866y. 1D: n(x) |
+| 18 | contours | @5ad120 | v = 12·(lattice noise at p + lattice noise at (−x/4 + 0.433y, −y/4 − 0.433x, z)); value = clamp(n(v)/255) (the turn uses 0.433018 for half of sin 60°) |
+| 20 | blotches | @5aaff0 | s³(clamp(1.5a + 0.5b − 0.5)), with a and b as in 15 |
+| 23 | Leopard | @5ae5d0 | a warp (@5ae4f0): θ = 2π·noise(p/8), x += cos θ, y −= sin θ, then again with θ = 2π·noise(0.06q) at the new point. Then dots (@5adf40): cell = floor(q/2), a shift of P-hash(cell)/256 (0..1); with c = floor(q − shift), only cells whose c is even on every axis hold a dot, d = 4·Σf² (f = distance of frac(q − shift + ½) from 0 or 1), value = √(1 − d) (and (√ + ½)·√ when √ < ½) × (½ + hash(c)/512). The greatest of 2 reads (4 in 3D) shifted by (9, 120, 332), (822.5, 821.5, 441), (321.5, 555.5, 842.5) |
+| 25 | Distance Origin | @5aa7d0 | min(1, length of p over the axes dims uses) |
 | 17 | Waves | @5adac0 | sum of six radial sine waves around the table centres: frequency starts at 0.7 and grows ×1/0.7 per wave; weight starts at 0.2 and shrinks ×0.7; each term is (sin(d·f) − (−1))·w; clamped to ≤ 1. dims picks 1D/2D/3D distance |
 | 19 | Linear Sine | @5aa5c0 | triangle wave of period 2π per axis (x/π folded to 0..2), multiplied over the dims |
 
-Kernels not decoded yet fall back to RND Continuous in vybe3d, so textures that use them have the right structure and colours but not the right pattern.
+Every kernel was checked by running the original's function on the user's own exe (its
+code mapped into a small 32-bit harness) and comparing values at random points.
 
 ### Octave modes (@0x5b05c0 picks the wrapper; d = detail)
-Without a kernel, every mode returns 0.5. With d = 0, every mode returns k(p).
+Without a kernel, every mode returns 0.5. With d = 0, every mode returns k(p), except Difference and Auto-phased, which still do their own thing.
 | # | Name | Function | Behaviour |
 |---|---|---|---|
 | 0 | Standard | @5af190 | d octaves: p ×0.5 and weight ×2 each time; weighted mean |
@@ -125,7 +137,9 @@ Without a kernel, every mode returns 0.5. With d = 0, every mode returns k(p).
 | 7 | Multiply | @5af450 | same map with factor 0.6; returns the product |
 | 8 | Difference | @5afa60 | \|k(p) − k(p + 0.15)\|·(d + 8), clamped to 1, averaged over octaves (p ×0.5, w ×1.8) |
 | 9 | (listed as Minimum90) | @5aff60 | max over p and its 90° rotations (−z, y, x), then (−y, x, z) in 1D or (x, z, y) otherwise. d ≥ 3 averages it with the same at p/2 |
-| 10–12 | Maximum90, Auto-phased, Displaced Max | – | not decoded yet; vybe3d uses Standard |
+| 10 | (listed as Maximum90) | @5afc40 | as 9, keeping the smallest instead of the largest |
+| 11 | Auto-phased | @5b0280 | θ = 2π·(n(A)/3 + 2n(B)/3) for n = 3D lattice noise and (x, y, z) = p/4: A = warp₂(x/2 + s·y, y/2 − s·x), z; B = warp₃(0.17675(x − y), −0.17675(x + y)) read with its two results swapped, z/4 (s = sin 60°, warp_a the domain warp of Turbulence with scale 1.2, amplitude a). The point is then (x + 12cos θ, y + 12 sin θ, z)/2 (unscaled p), and d further octaves halve it with weight ×1.8; weighted mean |
+| 12 | Displaced Max | @5b04f0 | each octave p ← 0.95p + 331.33 per axis; returns the largest k |
 
 ### Filters (@0x5a41d0; X = value; params n (int), a, b (f32); clamp = to 0..1; s(t) = 3t² − 2t³)
 | # | Name | Result |
@@ -148,21 +162,75 @@ Without a kernel, every mode returns 0.5. With d = 0, every mode returns k(p).
 Altitude, slope and orientation come from the surface. In the editor's flat preview they are the row and column position (below).
 
 ### Colour maps (@0x5a4d60; colours c0, c1, c2 = k21–23; t = value)
-Every map takes a **base colour** from its caller and uses it in place of c0 (@5a4d60's fourth argument): components and the final map pass c0 itself; combination mode 1 with colour sub-mode 1 passes the colour so far (A's), so B's map runs from A's colour to c1 and c2 ("colour over": A shows wherever B's value is low). 0 none (c0) · 1/2/3 put t·255 into red, green or blue of c0 · 4 **spline**: smoothstep from c0 to c1 over t in 0..0.5, then c1 to c2 · 5 linear c0 → c1 · 6 linear c0 → c1 → c2 (halves) · 7 randomized · 8 earth map (uses fractal noise and the altitude) · 9 banded: two sine-weighted blends · 10 perturbed (fractal noise moves t) · 11 interferences (per-channel sines) · 12 interpolation + interferences · 13 altitude · 14 spline with snow · 15 slope · 16 orientation. 7–16 are not reproduced yet (vybe3d uses the spline).
+Every map takes a **base colour** from its caller and uses it in place of c0 (@5a4d60's fourth argument): components and the final map pass c0 itself; combination mode 1 with colour sub-mode 1 passes the colour so far (A's), so B's map runs from A's colour to c1 and c2 ("colour over": A shows wherever B's value is low).
+
+Below, *linear* is c0 → c1 → c2 over two halves of t, *spline* the same with each half smoothstepped, both clamped to the end colours; a mix's step is truncated toward zero (@5a4990). *fractal* is kernel 9 at the component A point with y and z swapped. A colour byte made from a number keeps the low byte of the truncated value.
+
+| # | Name | Result (@0x5a4d60) |
+|---|---|---|
+| 0, > 16 | none | the base colour |
+| 1, 2, 3 | red, green, blue | the base with t·255 in that channel |
+| 4 | spline | spline(t) |
+| 5 | linear | base + (c1 − base)·t, unclamped |
+| 6 | linear 3 | linear(t) |
+| 7 | randomized | linear(t), each channel moved by 127·(m − 0.5), clamped, where m = (n(q) + 1.8·n(q/2))/2.8 of lattice noise; q = p, (z, x, y), (y, z, x) for R, G, B (@5a45a0) |
+| 8 | earth | t < 0.2: (16v, 16 + 64v, 64 + 92v) with v = 5t. Else white if 1.25(t − 0.2) + 0.4·fractal + 0.85 − slope > 0.96, else linear(t) |
+| 9 | banded | mix(mix(base, c2, (sin 2πt + 1)/2), c1, (sin 4πt + 1)/2) |
+| 10 | perturbed | linear(clamp(fractal − 0.5 + t)) |
+| 11 | interferences | per channel 127·sin(⌊base/2⌋·t) + 127 |
+| 12 | interpolation + interferences | linear(t) plus 64·sin(4πt), 64·sin(6πt), 64·sin(8πt), clamped |
+| 13 | altitude | white if alt + 0.4·fractal − slope > 0.95; else with h = alt + 0.1·fractal: h ≤ 0 → (224, 224, 64), h < 0.08 and slope < 0.12 → (255, 224, 127), else spline(t) |
+| 14 | spline with snow | white if alt + 0.4·fractal − 2·slope > 0.85, else spline(t) |
+| 15, 16 | slope, orientation | spline(clamp((2·x − 0.25)·t)) with x the slope or orientation |
 
 ### Combination (@0x5a7180; mode m from word 3/4, sub-modes colour C, bump B, alpha A)
 - **Blend factor** for m = 8 Blend v1 (A's value), 9 Blend v2 (B's value), 10 Blend Slope, 11 Blend Altitude, 12 Blend Orientation, 13 Fast Slope (smooth), 14 Blend Random (fractal noise), 15 Blend Min (3·(vA − vB) clamped), 16 Blend Max (3·(vB − vA) clamped).
-- **Colour** (C ≥ 1): B's colour comes from its map; then it is merged into A's colour with @0x5a6ae0 by m: 0/1 keep A (but m = 1 with C = 1 replaces A by B's map run from A's colour, above), 2 average, 3 multiply, 4 the colour with the larger value, 5 the smaller, 6 add (saturating), 7 subtract, 8–16 blend by the factor, 17 overlay, 18 difference. Sub-modes 2–6 first turn A's value into grey or normal colours (not reproduced yet).
+- **Colour** (C = 1…6; others leave A alone): B's colour comes from its map, then what stands for each side is merged into A's by mode m (@0x5a6ae0). C = 1: the two colours (but m = 1 replaces A by B's map run from A's colour). C = 2: A is grey of A's value. C = 3: B is grey of B's value, **and B's value replaces A's** for what follows. C = 4: A is its own gradient drawn as a normal colour. C = 5: B's gradient replaces A's and B is that gradient as a normal colour. C = 6: B's colour outright. Merge by m: 0/1 keep A, 2 average, 3 multiply, 4 the side with the larger value, 5 the smaller, 6 add (saturating), 7 subtract, 8–16 mix by the factor, 17 overlay, 18 difference.
+- A **normal colour** is 128 − trunc(−128·g/√(g·g + 0.005)) per axis, clamped.
 - **Value** (A ≠ 7; A = 6 takes B's value): by m: 0/1 keep A, 2 mean, 3 product, 4 max, 5 min, 6 A + B − 0.5, 7 A − B (both clamped to 0..1), 17 overlay, 18 \|B − A\|, otherwise blend by the factor.
-- **Bump** (B ≥ 1): 6 takes B's gradient; 2 and 3 first set it from a value; then the gradients are merged (@0x5a6ea0, not decoded yet: vybe3d adds them).
+- **Bump** (B ≥ 1): 6 takes B's gradient. Otherwise B = 2 first sets A's gradient to A's value, B = 3 sets B's gradient to B's value, and the two merge by m (@0x5a6ea0): 0/1 keep A, 2 mean, 3 product, 4 the side with the larger value, 5 the smaller, 6 sum clamped to −1…1, 7/18 A − B, 17 overlay, otherwise mix by the factor.
 
 ### Finishing (@0x5a7e50, word 0x106)
 1: colour = final map(value) when the colour bit is set; the gradient becomes the value · 2: value = mean of the colour channels; the gradient comes from the colour (as a normal map) · 3: only that gradient · 4: colour from the gradient; value from the gradient's sum · 5: colour = final map(value). Any other mode with a non-zero final map mixes 25% of the mapped colour into the colour.
 
-### Mapping scale (measured, not decoded)
-vybe3d draws a texture at a point q = (mapping-space point) · k · (base scale). k was measured against Bryce's material previews (a unit sphere) by matching the pattern size of every exactly reproduced texture there; the medians are Object Space ≈ 0.33 (per unit of the object's own −1..1 box), World Space ≈ 0.5 (measured on the ground instead: `statue`'s checker floor, unprojected from Bryce's render, has 1.34-unit squares where 0.5 gives 1.30; per unit of a default-sized object's half width, so the pattern keeps its world size whatever the object's size) and Parametric ≈ 0.2 (drawn in object space; surface coordinates aren't reproduced yet).
+### The point is shared and moved
+The noise modes work on the caller's copy of the point (@0x5a68a0 hands them the component's
+slot), and leave it where their last octave was: Standard, Irregular, More Irregular and
+Difference halve it d times; Maximum and Multiply leave it stepped d times; Displaced Max
+moves only y and z; the others leave it alone. Two things read it afterwards. The phase turns
+the *moved* point one place for its next axis, and the noise colour maps (7, 8, 10, 13, 14)
+read component A's point after its noise (and phase).
 
-World Space and World Top are laid out from the world's origin, not the object's: moving an object moves it through the pattern. The axes are Bryce's, left-handed, so vybe3d's z is negated. Evidence: rendered that way, the CD scene `Clouds` goes from a render error of 39.9 to 4.9 and `statue` from 36.7 to 7.3. The viewport bakes them at the object's placement, so it rebakes them when the object moves.
+### Checked against the original
+The preview evaluator (@0x5a8170) takes a texture block laid out in memory like the file's (one
+padding word after the output colour), so it can be run on the user's own exe in a small
+32-bit harness. On 962 distinct CD textures at 48 points each, vybe3d's values all match,
+colours match on all but 15 and bumps on all but 18. Ten of the colour misses are a quirk:
+converting from HLS with a hue of 255, the original writes nothing, leaving what was there.
+
+### Mapping (@0x55f440)
+How a surface point becomes the point a texture is evaluated at, before the texture's own scale
+and angles. Bryce's z runs opposite to vybe3d's.
+
+| Mode | Point |
+|---|---|
+| 0 Object Space | each axis of the object-space point over the object's extent along it |
+| 1 World Space | world position in Bryce units × 0.5 |
+| 2 Parametric | (u, v, 1) across the shape's surface |
+| 3 Parametric Scaled | the same × the object's size × 0.5 |
+| 4 World Top | World Space as (x, z, z) |
+| 5 Spherical, 6 Cylindrical | (u, v, 1) of a sphere or cylinder around the object |
+| 7 Reflection Map | from the normal: longitude atan(−x/z)/2π (−¼ to ¾), latitude (π − acos y)/π, 1 |
+| 8 Random | Fractal noise at 10 × the object-space point, again with x and y traded and z × −10, 1 |
+
+The mapped point m then becomes scale × (R·m) + offset (@0x5c9360, @0x5c8e20, @0x5c8e80), where
+R is the quaternion's matrix with rows (1−2(y²+z²), 2(xy+zw), 2(xz−yw)),
+(2(xy−zw), 1−2(x²+z²), 2(yz+xw)) and (2(xz+yw), 2(yz−xw), 1−2(x²+y²)).
+
+The **altitude** the texture's filters and colour maps read is this point's y, so a World Space
+texture's altitude is the height in the world and an Object Space one's runs −½ to ½. The
+rendering path passes it that way (@0x5b10c0, with slope = 1 − |normal y|); confirmed by
+`sulfur planet`, whose ground only shows its speckle with the world height.
 
 ### Flat preview (@0x5b0b30, the `.brt` `txtprevcimage`)
 Row r and column c of the n × n preview evaluate p = (0.2·c/n, 0.2·(1 − r/n), 0). The slope is c/n and the altitude is 1 − r/n.
@@ -184,16 +252,14 @@ size, big-endian in every file: the tag `imgeiv32`, then at 0x08 channels (4), 0
 the texture-space point. It repeats every 1, v runs upwards (row = (1 − v) × height), the four
 nearest pixels are blended, and the fourth byte is the texture's value (alpha).
 
-**How the point is made** is not decoded; vybe3d's version (`vybe_render::mapping::PictureFrame`,
-mirrored in `scene.wgsl`) is measured against Bryce's renders of the CD scenes. Parametric modes
-(2, 3) wrap by shape: round spheres, cylinders, cones and the rest once around the y axis,
+**How the point is made** follows the procedural "Mapping" modes above where vybe3d has them
+(`vybe_render::mapping::PictureFrame`, mirrored in `scene.wgsl`). Images repeat 17 × scale + 1
+times each way, moved by the base block's offset at 0x12c. Parametric and the other wrapped modes
+(2, 3, 5, 6) wrap by shape: round spheres, cylinders, cones and the rest once around the y axis,
 starting a quarter turn from atan2(x, z) (Earth's continents), v from bottom to top; flat shapes
-from above. A surface is two half widths, and each half width holds 12.5 × scale repeats
-(AnimateTutor's umbrella; CameraScene's towel, a World Space mapping, gives the same constant).
-A zero scale shows the image once. Other modes project the point along z (from above on flat
-objects). The layout on cube faces, and keeping v just inside the top and bottom edges, are
-vybe3d's own choices, not measured. Still off: where the beach ball's shell sits, and modes 6, 9
-and 10 aren't checked.
+from above. World Space projects along z with v turned over; Object Space from above; Object Top
+and Front span the object once. The layout on cube faces, and keeping v just inside the top and
+bottom edges, are vybe3d's own choices. Still off: where the beach ball's shell sits.
 
 ## Enumerations (from the editor UI resources in `prog/Data/dteditors.dat`, `menu` resources)
 - **Noise type**: as in the kernel table above.

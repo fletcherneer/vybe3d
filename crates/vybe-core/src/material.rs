@@ -177,9 +177,18 @@ impl Channel {
 /// The Material Lab's texture columns, A to D.
 const COLUMNS: u8 = 4;
 
-/// How many times a picture repeats across an object per unit of its texture's scale
-/// (measured against Bryce's renders: docs/formats/texture.md).
-pub const PICTURE_REPEATS_PER_SCALE: f64 = 25.0;
+/// How much each unit of a picture texture's scale adds to how often it repeats (@0x55f440).
+const PICTURE_REPEATS_PER_SCALE: f64 = 17.0;
+
+/// How many images a picture texture of this scale lays across its mapping.
+pub fn picture_repeats(scale: f64) -> f64 {
+    scale * PICTURE_REPEATS_PER_SCALE + 1.0
+}
+
+/// The scale that lays `repeats` images across the mapping.
+pub fn picture_scale(repeats: f64) -> f64 {
+    (repeats - 1.0) / PICTURE_REPEATS_PER_SCALE
+}
 
 /// Mapping mode that wraps a picture around the shape (Bryce's Parametric).
 pub const PICTURE_WRAP: u32 = 2;
@@ -743,6 +752,7 @@ mod tests {
                 name: name.into(),
                 mapping: PICTURE_WRAP,
                 scale: [0.04; 3],
+                offset: [0.0; 3],
                 image: 0,
             },
             image: std::sync::Arc::new(Preview {

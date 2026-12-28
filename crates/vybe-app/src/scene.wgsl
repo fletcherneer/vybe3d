@@ -350,11 +350,11 @@ fn picture_uv(p: vec3<f32>) -> vec2<f32> {
     } else if (kind == 3u) {
         uv = (vec2<f32>(n.x, -n.z) + 1.0) * 0.5;
     } else if (kind == 4u) {
-        uv = n.xy * 0.5 + obj.picture_half.w;
+        uv = n.xy * 0.5;
     } else if (kind == 5u) {
-        uv = vec2<f32>(n.x, -n.z) * 0.5 + obj.picture_half.w;
+        uv = vec2<f32>(n.x, -n.z) * 0.5;
     }
-    return uv * obj.picture.xy;
+    return (uv + vec2<f32>(obj.picture_half.w, obj.picture.w)) * obj.picture.xy;
 }
 
 /// Without multisampling, see-through parts are cut out whole.

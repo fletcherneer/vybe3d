@@ -4,6 +4,11 @@
 //! git-ignored `re/wine/renders/scenes/` (one BMP per scene, the scene's path under the CD with
 //! `/` written `__`). Skips without them. Set `VYBE_SCENE_SHEET=<file.ppm>` to also write each
 //! render next to ours, for looking at by hand.
+//!
+//! `VYBE_SCENE_REPORT=<dir>` instead compares at the references' full size with anti-aliasing,
+//! writes `<scene>.ppm` (the original left, ours right) and `report.txt` there, and lists for
+//! each scene its accuracy and how much of the picture is plainly wrong. `VYBE_SCENE=<part of a
+//! name>` narrows either mode.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -78,6 +83,46 @@ fn error(a: &Image, b: &Image) -> f64 {
     sum as f64 / a.rgb.len() as f64
 }
 
+/// The side of the blocks [`wrong_area`] compares, in pixels.
+const BLOCK: u32 = 16;
+/// A block is wrong when its average colour is off by more than this, in any channel.
+const BLOCK_OFF: f64 = 24.0;
+
+/// Per cent of blocks whose average colour is plainly different: catches something missing or
+/// out of place, which the mean over every pixel hides when it's small. Averaging first lets
+/// noise and grain differ.
+fn wrong_area(a: &Image, b: &Image) -> f64 {
+    let (mut wrong, mut blocks) = (0u32, 0u32);
+    for top in (0..a.height).step_by(BLOCK as usize) {
+        for left in (0..a.width).step_by(BLOCK as usize) {
+            let mut sum = [0i64; 3];
+            let mut n = 0;
+            for y in top..(top + BLOCK).min(a.height) {
+                for x in left..(left + BLOCK).min(a.width) {
+                    let (p, q) = (a.pixel(x, y), b.pixel(x, y));
+                    for c in 0..3 {
+                        sum[c] += i64::from(p[c]) - i64::from(q[c]);
+                    }
+                    n += 1;
+                }
+            }
+            blocks += 1;
+            if sum
+                .iter()
+                .any(|s| (*s as f64 / f64::from(n)).abs() > BLOCK_OFF)
+            {
+                wrong += 1;
+            }
+        }
+    }
+    100.0 * f64::from(wrong) / f64::from(blocks.max(1))
+}
+
+/// Per cent alike, from the mean difference per channel.
+fn accuracy(error: f64) -> f64 {
+    100.0 * (1.0 - error / 255.0)
+}
+
 /// Each reference render beside ours, one pair per row.
 fn write_sheet(path: &Path, pairs: &[(Image, Image)]) {
     let cell_w = pairs.iter().map(|p| p.0.width).max().unwrap_or(0) as usize;
@@ -147,6 +192,23 @@ fn bmp_reader_handles_bad_input() {
 }
 
 #[test]
+fn a_missing_object_counts_however_small() {
+    let picture = |dot: bool| Image {
+        width: 64,
+        height: 64,
+        rgb: (0..64 * 64)
+            .flat_map(|i| {
+                let (x, y) = (i % 64, i / 64);
+                [if dot && x < 16 && y < 16 { 255 } else { 0 }; 3]
+            })
+            .collect(),
+    };
+    assert_eq!(wrong_area(&picture(true), &picture(true)), 0.0);
+    assert_eq!(wrong_area(&picture(true), &picture(false)), 100.0 / 16.0);
+    assert!(accuracy(error(&picture(true), &picture(false))) > 93.0);
+}
+
+#[test]
 fn renders_match_bryces_renders_of_the_cd_scenes() {
     let root = root();
     let cases = cases(&root);
@@ -161,10 +223,12 @@ fn renders_match_bryces_renders_of_the_cd_scenes() {
     let tables = Arc::new(Tables::from_bryce(
         &vybe_formats::pe::bryce_texture_tables(&exe).unwrap(),
     ));
+    let report = std::env::var_os("VYBE_SCENE_REPORT").map(PathBuf::from);
     let settings = Settings {
-        samples: 1,
+        samples: if report.is_some() { 2 } else { 1 },
         ..Default::default()
     };
+    let mut lines = Vec::new();
     let only = std::env::var("VYBE_SCENE").ok();
     let mut pairs = Vec::new();
     let mut errors = Vec::new();
@@ -182,15 +246,51 @@ fn renders_match_bryces_renders_of_the_cd_scenes() {
             continue;
         };
         let (w, h, rgb) = read_bmp(&std::fs::read(render_path).unwrap()).unwrap();
-        let theirs = halve(w, h, &rgb);
+        let theirs = match report {
+            Some(_) => Image {
+                width: w,
+                height: h,
+                rgb,
+            },
+            None => halve(w, h, &rgb),
+        };
         let lookup = |m: &ObjectMaterial, id: u32| m.texture(id).cloned();
         let rs = RenderScene::new(&opened.scene, &lookup, tables.clone());
         let ours = render(&rs, &camera, (theirs.width, theirs.height), &settings);
         let e = error(&ours, &theirs);
         assert!(e.is_finite());
         println!("{e:6.1}  {name}  ({} skipped)", opened.skipped.len());
+        if let Some(dir) = &report {
+            std::fs::create_dir_all(dir).unwrap();
+            let file = name.replace(' ', "_");
+            lines.push(format!(
+                "{:5.1}% {:5.1}% {file}",
+                accuracy(e),
+                wrong_area(&theirs, &ours)
+            ));
+            let pair = [(ours, theirs)];
+            write_sheet(&dir.join(format!("{file}.ppm")), &pair);
+            continue;
+        }
         errors.push(e);
         pairs.push((ours, theirs));
+    }
+    if let Some(dir) = &report {
+        // Worst first, by what's plainly wrong and then by accuracy.
+        let key = |l: &String| {
+            let mut n = l.split('%').map(|v| v.trim().parse::<f64>().unwrap_or(0.0));
+            let (accuracy, wrong) = (n.next().unwrap_or(0.0), n.next().unwrap_or(0.0));
+            (wrong, -accuracy)
+        };
+        lines.sort_by(|a, b| {
+            key(b)
+                .partial_cmp(&key(a))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let text = format!("accuracy  wrong  scene\n{}\n", lines.join("\n"));
+        println!("{text}");
+        std::fs::write(dir.join("report.txt"), text).unwrap();
+        return;
     }
     if let Some(path) = std::env::var_os("VYBE_SCENE_SHEET") {
         write_sheet(Path::new(&path), &pairs);

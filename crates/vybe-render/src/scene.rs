@@ -10,16 +10,19 @@ use vybe_core::mesh::Mesh;
 use vybe_core::mesh::Primitive;
 use vybe_core::scene::Source;
 use vybe_core::scene::{BRYCE_UNIT, Dimming, Light, LightKind, Scene, SceneSky};
-use vybe_formats::material::{Material, TextureRef};
+use vybe_formats::material::{Material, Source as ChannelSource, TextureRef};
 use vybe_formats::picture::Picture;
 use vybe_formats::sky::{Sky, SkyMode};
 use vybe_formats::texture::Texture;
-use vybe_materials::{Env, Sample, Tables, TextureEval};
+use vybe_materials::{Env, Sample, Tables, TextureEval, noise};
 
 use crate::bvh::{Bvh, Triangle};
-use crate::mapping::{MappingSpace, PictureFrame, bounds, is_world_mapping, texture_point};
+use crate::mapping::{
+    MappingSpace, PictureFrame, bounds, is_world_mapping, mode as mapping, normal_point,
+    texture_point,
+};
 use crate::sky::Background;
-use crate::volume::FLAG_VOLUME;
+use crate::surface::{FLAG_BUMP_FADE, bump_fade};
 
 /// Sky flag: the sky's colour also lights surfaces from above (`docs/formats/sky.md`).
 const SKY_LIGHT_FLAG: u32 = 0x100;
@@ -43,6 +46,9 @@ struct ObjectTexture {
     reference: TextureRef,
     eval: TextureEval,
     space: MappingSpace,
+    mapping: u32,
+    /// The object's bounds, which the random mapping measures its points against.
+    bounds: (Vec3, Vec3),
     /// Laid out in the world, so the object moves through the pattern.
     world: bool,
 }
@@ -52,17 +58,45 @@ impl ObjectTexture {
         Self {
             reference,
             space: MappingSpace::new(mapping, bounds),
+            mapping,
+            bounds,
             eval: TextureEval::new(texture),
             world: is_world_mapping(mapping),
         }
     }
 
-    /// The texture-space point for a surface point, given in object and in world space.
-    fn point(&self, local: Vec3, world: Vec3) -> [f64; 3] {
-        let p = if self.world { world } else { local };
-        texture_point(p, &self.space, self.eval.texture().scale)
+    /// The texture-space point for a surface point, given in object and in world space, with
+    /// its object-space normal.
+    fn point(&self, tables: &Tables, local: Vec3, world: Vec3, normal: Vec3) -> [f64; 3] {
+        let texture = self.eval.texture();
+        let place = |m: Vec3| texture.place(m.to_array().map(f64::from));
+        match self.mapping {
+            mapping::NORMAL => place(normal_point(normal)),
+            mapping::RANDOM => place(random_point(tables, self.bounds, local)),
+            _ => {
+                let p = if self.world { world } else { local };
+                texture_point(p, &self.space, texture)
+            }
+        }
     }
 }
+
+/// How finely the random mapping's noise is read across an object.
+const RANDOM_FREQUENCY: f64 = 10.0;
+
+/// Where mapping mode [`mapping::RANDOM`] puts an object-space point: two readings of Fractal
+/// noise at the point, the second with its axes traded (after @0x55f440).
+fn random_point(tables: &Tables, (min, max): (Vec3, Vec3), local: Vec3) -> Vec3 {
+    let half = ((max - min) * 0.5).max(Vec3::splat(1e-6));
+    let p = (local - (min + max) * 0.5) / half * Vec3::new(1.0, 1.0, -1.0);
+    let [x, y, z] = p.to_array().map(|v| f64::from(v) * RANDOM_FREQUENCY);
+    let read = |q: [f64; 3]| noise::kernel(FRACTAL).map_or(0.0, |k| k(tables, q, DIMS_3D) as f32);
+    Vec3::new(read([x, y, z]), read([y, x, -z]), 1.0)
+}
+
+/// Bryce's Fractal noise, and its setting for noise in all three axes.
+const FRACTAL: u8 = 9;
+const DIMS_3D: u8 = 2;
 
 /// What shading needs to know about a visible object.
 pub(crate) struct RenderObject {
@@ -250,6 +284,7 @@ impl RenderScene {
                         &o.material,
                         (local_min, local_max),
                         Some(WORLD_MAPPING),
+                        (Some(Primitive::Square), Vec3::ONE),
                         texture,
                     ),
                     pictures: object_pictures(&o.material),
@@ -296,7 +331,19 @@ impl RenderScene {
                 mesh: o.mesh.clone(),
                 to_object: m.inverse(),
                 normal_matrix: Mat3::from_mat4(m.inverse().transpose()),
-                textures: object_textures(&o.material, (local_min, local_max), None, texture),
+                textures: object_textures(
+                    &o.material,
+                    (local_min, local_max),
+                    None,
+                    (
+                        match o.source {
+                            Source::Primitive(p) => Some(p),
+                            _ => None,
+                        },
+                        o.scale,
+                    ),
+                    texture,
+                ),
                 pictures: object_pictures(&o.material),
                 plane: false,
                 lamp,
@@ -377,8 +424,7 @@ impl RenderScene {
     }
 
     /// Every texture `object`'s material uses, evaluated at world point `p` with normal `n`.
-    /// Inside a volume, the textures' altitude is measured from the object's middle (matched
-    /// against Bryce's render of its fire, which is altitude filtered).
+    /// A texture's altitude is the y of its own mapped point.
     pub(crate) fn sample_textures(
         &self,
         object: &RenderObject,
@@ -390,27 +436,33 @@ impl RenderScene {
         }
         let local = object.to_object.transform_point3(p);
         let env = Env {
-            altitude: f64::from(
-                object.height_at(local)
-                    - if object.material.flags & FLAG_VOLUME != 0 {
-                        0.5
-                    } else {
-                        0.0
-                    },
-            ),
+            altitude: 0.0,
             slope: f64::from((1.0 - n.y.abs()).clamp(0.0, 1.0)),
             orientation: f64::from(n.z.atan2(n.x) / std::f32::consts::TAU + 0.5),
         };
         let pictures = object
             .pictures
             .iter()
-            .map(|(reference, picture)| (*reference, picture_sample(picture, object, local)));
+            .map(|(reference, picture)| (*reference, picture_sample(picture, object, local, p)));
         object
             .textures
             .iter()
             .map(|t| {
-                let mut sample = t.eval.sample(&self.tables, t.point(local, p), &env);
+                // The normal in the object's own space.
+                let own = object.normal_matrix.inverse() * n;
+                let at = t.point(&self.tables, local, p, own);
+                let env = Env {
+                    altitude: at[1],
+                    ..env
+                };
+                let mut sample = t.eval.sample(&self.tables, at, &env);
+                sample.gradient = t.eval.texture().unturn(sample.gradient);
                 t.space.orient(&mut sample.gradient);
+                // A world texture's slope is already the world's: undo what shading does to
+                // an object-space one, or large objects would have next to no bump.
+                if t.world {
+                    sample.gradient = keep_in_world(object.normal_matrix, sample.gradient);
+                }
                 (t.reference, sample)
             })
             .chain(pictures)
@@ -419,6 +471,33 @@ impl RenderScene {
 }
 
 impl RenderObject {
+    /// The share of its bump the material keeps `distance` Bryce units along a ray.
+    pub(crate) fn bump_left(&self, distance: f32) -> f32 {
+        if self.material.flags & FLAG_BUMP_FADE == 0 {
+            return 1.0;
+        }
+        let bump = &self.material.bump;
+        let column = match bump.source {
+            ChannelSource::Column(n) => bump.textures.get(n as usize).copied().flatten(),
+            _ => bump.textures.iter().copied().flatten().next(),
+        };
+        match column {
+            Some(r @ TextureRef::Procedural(_)) => self
+                .textures
+                .iter()
+                .find(|t| t.reference == r)
+                .map_or(1.0, |t| {
+                    bump_fade(t.eval.texture().scale[0], distance, false)
+                }),
+            Some(r @ TextureRef::Picture(_)) => self
+                .pictures
+                .iter()
+                .find(|(p, _)| *p == r)
+                .map_or(1.0, |(_, p)| bump_fade(p.texture.scale[0], distance, true)),
+            _ => 1.0,
+        }
+    }
+
     /// How far up the object the object-space point `p` is, 0 at the bottom to 1 at the top.
     /// Something flat (an infinite plane) has no height: it's all at 0, where dividing by
     /// next to nothing would turn rounding noise into a random altitude.
@@ -432,17 +511,18 @@ impl RenderObject {
 }
 
 /// What a picture texture gives at object-space point `p`. Its alpha is the value channel.
-fn picture_sample(picture: &Picture, object: &RenderObject, p: Vec3) -> Sample {
+fn picture_sample(picture: &Picture, object: &RenderObject, local: Vec3, world: Vec3) -> Sample {
     let t = &picture.texture;
     let frame = PictureFrame::new(
         t.mapping,
         t.scale,
+        t.offset,
         object.shape,
         (object.local_min, object.local_max),
         object.scale,
         object.plane,
     );
-    let (u, v) = frame.uv(p);
+    let (u, v) = frame.uv(local, world);
     let [r, g, b, a] = picture.sample(u, v);
     Sample {
         color: [r, g, b].map(|c| (c * 255.0).round() as u8),
@@ -469,10 +549,22 @@ fn object_pictures(m: &ObjectMaterial) -> Vec<(TextureRef, Picture)> {
 
 /// The procedural textures `m` refers to that can be found, each once. `mapping` overrides
 /// the textures' own mapping modes.
+/// The object-space gradient that `normal_matrix` turns into the world-space `gradient`,
+/// which is left as it is if the matrix can't be undone.
+fn keep_in_world(normal_matrix: Mat3, gradient: [f64; 3]) -> [f64; 3] {
+    let inverse = normal_matrix.inverse();
+    if !inverse.is_finite() {
+        return gradient;
+    }
+    let g = inverse * Vec3::from_array(gradient.map(|v| v as f32));
+    g.to_array().map(f64::from)
+}
+
 fn object_textures(
     m: &ObjectMaterial,
     bounds: (Vec3, Vec3),
     mapping: Option<u32>,
+    (shape, scale): (Option<Primitive>, Vec3),
     lookup: TextureLookup,
 ) -> Vec<ObjectTexture> {
     let mut out: Vec<ObjectTexture> = Vec::new();
@@ -485,7 +577,9 @@ fn object_textures(
         }
         if let Some(t) = lookup(m, id) {
             let mapping = mapping.unwrap_or(t.mapping);
-            out.push(ObjectTexture::new(r, &t, mapping, bounds));
+            let mut texture = ObjectTexture::new(r, &t, mapping, bounds);
+            texture.space = texture.space.on(shape, scale);
+            out.push(texture);
         }
     }
     out
@@ -548,7 +642,27 @@ mod tests {
     }
 
     #[test]
+    fn random_and_normal_mappings_ignore_the_world() {
+        let tables = Tables::fallback();
+        let texture = Texture {
+            scale: [1.0; 3],
+            ..Default::default()
+        };
+        let bounds = (Vec3::splat(-1.0), Vec3::splat(1.0));
+        let at = Vec3::new(5.0, 6.0, 7.0);
+        let p = Vec3::new(0.3, -0.4, 0.55);
+        for mapping in [mapping::RANDOM, mapping::NORMAL] {
+            let t = ObjectTexture::new(TextureRef::Procedural(1), &texture, mapping, bounds);
+            let here = t.point(&tables, p, at, Vec3::X);
+            assert_eq!(here, t.point(&tables, p, -at, Vec3::X));
+            assert_eq!(here[2], 1.0);
+            assert_ne!(here, t.point(&tables, -p * 0.7, at, Vec3::Y), "{mapping}");
+        }
+    }
+
+    #[test]
     fn world_space_textures_stay_put_while_the_object_moves() {
+        let tables = Tables::fallback();
         let texture = Texture {
             scale: [1.0; 3],
             ..Default::default()
@@ -564,14 +678,38 @@ mod tests {
         let (world, object) = (make(1), make(0));
         let at = Vec3::new(10.0, 20.0, 30.0);
         // The same spot in the world, whichever part of the object is there.
-        assert_eq!(world.point(Vec3::ZERO, at), world.point(Vec3::ONE, at));
+        assert_eq!(
+            world.point(&tables, Vec3::ZERO, at, Vec3::Y),
+            world.point(&tables, Vec3::ONE, at, Vec3::Y)
+        );
         // In Bryce's frame, where z runs the other way.
-        let q = world.point(Vec3::ZERO, at);
+        let q = world.point(&tables, Vec3::ZERO, at, Vec3::Y);
         assert!(q[0] > 0.0 && q[1] > 0.0 && q[2] < 0.0, "{q:?}");
         assert!((q[0] - 0.5).abs() < 1e-6, "{q:?}");
         // Object Space goes with the object.
-        assert_eq!(object.point(Vec3::ONE, at), object.point(Vec3::ONE, -at));
-        assert_ne!(object.point(Vec3::ONE, at), object.point(Vec3::ZERO, at));
+        assert_eq!(
+            object.point(&tables, Vec3::ONE, at, Vec3::Y),
+            object.point(&tables, Vec3::ONE, -at, Vec3::Y)
+        );
+        assert_ne!(
+            object.point(&tables, Vec3::ONE, at, Vec3::Y),
+            object.point(&tables, Vec3::ZERO, at, Vec3::Y)
+        );
+    }
+
+    #[test]
+    fn a_world_textures_bump_does_not_shrink_with_the_object() {
+        let normal_matrix =
+            |scale: Vec3| Mat3::from_mat4(Mat4::from_scale(scale).inverse().transpose());
+        for scale in [Vec3::ONE, Vec3::splat(30.0), Vec3::new(2.0, 40.0, -3.0)] {
+            let m = normal_matrix(scale);
+            let g = keep_in_world(m, [0.5, -0.25, 1.0]).map(|v| v as f32);
+            let back = m * Vec3::from_array(g);
+            assert!(back.distance(Vec3::new(0.5, -0.25, 1.0)) < 1e-5, "{back}");
+        }
+        // A flattened object has nothing to undo.
+        let g = [1.0, 2.0, 3.0];
+        assert_eq!(keep_in_world(Mat3::ZERO, g), g);
     }
 
     fn light(kind: LightKind, matrix: Mat4) -> Light {
@@ -717,6 +855,7 @@ mod tests {
                 name: "p".into(),
                 mapping: 2,
                 scale: [0.08; 3],
+                offset: [0.0; 3],
                 image: 1,
             },
             image: Arc::new(Preview {

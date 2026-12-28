@@ -304,11 +304,18 @@ struct MaterialDoc {
     edited: Vec<(u32, Texture)>,
 }
 
+fn is_zero(v: &[f64; 3]) -> bool {
+    *v == [0.0; 3]
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 struct PictureDoc {
     name: String,
     mapping: u32,
     scale: [f64; 3],
+    /// Shift in images; absent when there is none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    offset: [f64; 3],
     /// The entry holding the image, a PNG with alpha.
     image: String,
 }
@@ -497,6 +504,7 @@ fn write_zip<W: Write + Seek>(w: W, project: &Project<'_>) -> Result<W> {
                 name: p.texture.name.clone(),
                 mapping: p.texture.mapping,
                 scale: p.texture.scale,
+                offset: p.texture.offset,
                 image: entry,
             })
         };
@@ -788,7 +796,7 @@ fn read_picture<R: Read + Seek>(
     object: &str,
 ) -> Result<Picture> {
     ensure!(
-        doc.scale.iter().all(|v| v.is_finite()),
+        doc.scale.iter().chain(&doc.offset).all(|v| v.is_finite()),
         "object \"{object}\" has an invalid picture"
     );
     let image = match images.get(&doc.image) {
@@ -805,6 +813,7 @@ fn read_picture<R: Read + Seek>(
             name: doc.name,
             mapping: doc.mapping,
             scale: doc.scale,
+            offset: doc.offset,
             image: 0,
         },
         image,
@@ -1010,6 +1019,7 @@ mod tests {
                 name: "bricks".into(),
                 mapping: 2,
                 scale: [0.04; 3],
+                offset: [0.25, 0.0, 0.0],
                 image: 1,
             },
             image: Arc::new(Preview {
@@ -1429,6 +1439,7 @@ mod tests {
                 name: "label".into(),
                 mapping: 2,
                 scale: [0.08, 0.04, 0.08],
+                offset: [0.25, 0.0, 0.0],
                 image: 0,
             },
             image: image.clone(),

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use vybe_formats::picture::{Picture, PictureTexture};
 use vybe_formats::preview::Preview;
 
-use crate::material::{PICTURE_REPEATS_PER_SCALE, PICTURE_WRAP};
+use crate::material::{PICTURE_WRAP, picture_scale};
 
 use crate::error::{Context, Result, bail, ensure};
 use glam::Vec3;
@@ -193,7 +193,7 @@ pub fn load_picture(path: &Path) -> Result<Picture> {
     let rgba = decoded.into_rgba8();
     let (width, height) = (rgba.width() as usize, rgba.height() as usize);
     ensure!(width > 0 && height > 0, "{} is empty", path.display());
-    let scale = NEW_PICTURE_REPEATS / PICTURE_REPEATS_PER_SCALE;
+    let scale = picture_scale(NEW_PICTURE_REPEATS);
     Ok(Picture {
         texture: PictureTexture {
             name: path
@@ -202,6 +202,7 @@ pub fn load_picture(path: &Path) -> Result<Picture> {
                 .unwrap_or_default(),
             mapping: PICTURE_WRAP,
             scale: [scale; 3],
+            offset: [0.0; 3],
             image: 0,
         },
         image: Arc::new(Preview {

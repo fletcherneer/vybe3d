@@ -94,7 +94,6 @@ fn bake(
     let (min, max) = region.bounds;
     let extent = (max - min).max(Vec3::splat(1e-4));
     let n = size.max(1) as usize;
-    let scale = eval.texture().scale;
     let mut rgba = Vec::with_capacity(n * n * n * 4);
     for z in 0..n {
         if !keep_going() {
@@ -110,7 +109,11 @@ fn bake(
                     slope: 0.5,
                     orientation: 0.5,
                 };
-                let s = eval.sample(tables, texture_point(p, &region.space, scale), &env);
+                let s = eval.sample(
+                    tables,
+                    texture_point(p, &region.space, eval.texture()),
+                    &env,
+                );
                 let alpha = (s.value.clamp(0.0, 1.0) * 255.0).round() as u8;
                 rgba.extend_from_slice(&[s.color[0], s.color[1], s.color[2], alpha]);
             }
@@ -188,10 +191,10 @@ impl TextureBakes {
         self.current.get(&object)
     }
 
-    /// How far the bakes under way are, 0..1, or `None` when nothing is baking.
-    pub fn progress(&self) -> Option<f32> {
+    /// How many bakes are done out of how many are wanted, or `None` when nothing is baking.
+    pub fn progress(&self) -> Option<(usize, usize)> {
         (!self.pending.is_empty())
-            .then(|| self.ready.len() as f32 / (self.ready.len() + self.pending.len()) as f32)
+            .then(|| (self.ready.len(), self.ready.len() + self.pending.len()))
     }
 
     /// Collects finished bakes, starts the ones the scene needs, drops the ones nobody uses.

@@ -28,8 +28,7 @@ What works today:
   planes, or for volumes, says so, and the status line notes when a material is on something it wasn't made for
 - **Textures:** the procedural textures in Bryce's materials are drawn in the viewport (colour,
   ambient glow, highlight colour, bumps and see-through patterns like clouds). Most of the CD's textures match Bryce's
-  own previews closely, and a few of the rarer colour modes and noise types are still
-  approximations. The viewport softens very fine detail
+  own previews closely; the few that convert between colour spaces still differ. The viewport softens very fine detail
 - **Your own pictures:** put a PNG, JPEG or BMP image on any shape, model, terrain or plane, with
   **Add picture…** in Properties. Wrap it around the shape or lay it flat, choose how many times
   it repeats, and cut away its transparent parts. It shows in the viewport and in renders.
@@ -84,12 +83,12 @@ What works today:
   the sky and the camera Bryce renders from. Objects that cut cracks into the ground show as
   holes in ray-traced renders; the live view only shows such an object while it's selected. The status line says if anything was left out. A
   project saved from a scene in your library links to its terrains, meshes, textures and
-  pictures there; from a scene anywhere else it keeps copies
+  pictures there; from a scene anywhere else it keeps copies. Most of the CD's example scenes
+  render close to Bryce's own renders of them; a handful still differ visibly
 
 Still to come, roughly in this order:
 
-- Saving your own materials to the library, and the rest of the texture editor (every noise
-  type, mode and colour map)
+- Saving your own materials to the library, and the rest of the texture editor
 - The other volume material (shapes cut from solid textures)
 - The rest of the Terrain Editor: zooming into part of a map, colour mapping and animation
 - The rest of the renderer: the moon and sun rings, lights, soft shadows, anti-aliasing options

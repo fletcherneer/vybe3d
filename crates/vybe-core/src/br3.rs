@@ -114,7 +114,7 @@ pub fn read_geometry(
     cutter: Option<u32>,
 ) -> crate::Result<Arc<Mesh>> {
     let scene = decode_file(path)?;
-    let all = parts(&scene.objects);
+    let all = parts(&scene);
     // A negative object that opens the ground is only listed as its group's cutter.
     let hole = || {
         let (_, p) = all
@@ -176,11 +176,37 @@ struct Part<'a> {
     object: &'a bryce::Object,
     world: Matrix,
     cuts: Vec<(Op, Part<'a>)>,
+    /// The other positive members of its group that could swallow it, with their places.
+    merged: Vec<(&'a bryce::Object, Matrix)>,
 }
+
+/// Whether all of `obj` is inside `container`, a sphere, cube or cylinder. Only those are
+/// tested: cutting one mesh by another to find the rest takes gigabytes on terrains.
+fn encloses(container: &bryce::Object, place: &Matrix, obj: &Object) -> bool {
+    let Some(outer) = shape(container, place) else {
+        return false;
+    };
+    let crate::scene::Source::Primitive(primitive) = outer.source else {
+        return false;
+    };
+    let inside: fn(Vec3) -> bool = match primitive {
+        Primitive::Sphere => |p| p.length() < INSIDE,
+        Primitive::Cube => |p| p.abs().max_element() < INSIDE,
+        Primitive::Cylinder => |p| p.x.hypot(p.z) < INSIDE && p.y.abs() < INSIDE,
+        _ => return false,
+    };
+    let into = outer.matrix().inverse() * obj.matrix();
+    let points = &obj.mesh.positions;
+    !points.is_empty() && points.iter().all(|p| inside(into.transform_point3(*p)))
+}
+
+/// How far out, of a shape's −1..1, a point still counts as inside it: two shapes in the same
+/// place don't swallow each other.
+const INSIDE: f32 = 0.999;
 
 /// Every object to show or light the scene with. Negative and intersecting objects aren't
 /// listed: they're recorded on the positive parts of their group.
-fn parts(objects: &[bryce::Object]) -> Vec<Part<'_>> {
+fn parts(b: &bryce::Scene) -> Vec<Part<'_>> {
     fn role(o: &bryce::Object) -> Option<Op> {
         if o.flags2 & NEGATIVE != 0 {
             Some(Op::Subtract)
@@ -196,8 +222,9 @@ fn parts(objects: &[bryce::Object]) -> Vec<Part<'_>> {
             object: o,
             world,
             cuts: Vec::new(),
+            merged: Vec::new(),
         }];
-        out.extend(group(&o.children, &world));
+        out.extend(group(&o.children, &bryce::compose(&o.placement, parent)));
         out
     }
     fn group<'a>(members: &'a [bryce::Object], parent: &Matrix) -> Vec<Part<'a>> {
@@ -213,11 +240,20 @@ fn parts(objects: &[bryce::Object]) -> Vec<Part<'_>> {
         }
         // Flat containers have nothing to cut with.
         cutters.retain(|(_, p)| !matches!(p.object.kind, Kind::Group));
+        let containers: Vec<_> = shown
+            .iter()
+            .filter(|(cut, p)| {
+                *cut && matches!(p.object.kind, Kind::Sphere | Kind::Cube | Kind::Cylinder)
+            })
+            .map(|(_, p)| (p.object, p.world))
+            .collect();
         shown
             .into_iter()
             .map(|(cut, mut p)| {
                 if cut {
                     p.cuts.extend(cutters.iter().cloned());
+                    let others = containers.iter().filter(|(o, _)| o.id != p.object.id);
+                    p.merged.extend(others.copied());
                 }
                 p
             })
@@ -225,11 +261,18 @@ fn parts(objects: &[bryce::Object]) -> Vec<Part<'_>> {
     }
     // Only members of a group cut each other: loose negative and intersect objects are just
     // not drawn.
-    objects
+    let mut all: Vec<Part> = b
+        .objects
         .iter()
         .filter(|o| role(o).is_none())
         .flat_map(|o| walk(o, &bryce::IDENTITY))
-        .collect()
+        .collect();
+    // Only a see-through member shows what's inside it, so only those are worth merging with.
+    for part in &mut all {
+        part.merged
+            .retain(|(o, _)| material(b, o).is_some_and(|m| m.material.transparency.value > 0.0));
+    }
+    all
 }
 
 impl<'a> Part<'a> {
@@ -249,6 +292,10 @@ impl<'a> Part<'a> {
         let Some(mut obj) = shape(self.object, &self.world) else {
             return (None, Vec::new());
         };
+        // Positive members merge: one wholly inside another has no surface left.
+        if self.merged.iter().any(|(o, m)| encloses(o, m, &obj)) {
+            return (None, Vec::new());
+        }
         if self.cuts.is_empty() {
             return (Some(obj), Vec::new());
         }
@@ -379,7 +426,7 @@ pub fn open(b: &bryce::Scene) -> Opened {
     let mut scene = Scene::default();
     scene.sky = sky;
     scene.default_ground = false;
-    let mut out = convert(b, parts(&b.objects), scene);
+    let mut out = convert(b, parts(b), scene);
     out.camera = b.camera().map(|c| camera(c, aspect(b.size)));
     if let (Some(sky), Some(camera)) = (&mut out.scene.sky, &out.camera) {
         unlink_sun(sky, camera);
@@ -565,7 +612,7 @@ pub fn read_model(path: &std::path::Path, id: u32, file: &Source) -> crate::Resu
     let mut reference = path.as_os_str().to_owned();
     reference.push(format!("@{id}"));
     let model = decode_file(std::path::Path::new(&reference))?;
-    let mut opened = convert(&model, parts(&model.objects), Scene::default());
+    let mut opened = convert(&model, parts(&model), Scene::default());
     if let Source::Library(rel) = file {
         opened.link(&Source::Library(format!("{rel}@{id}")));
     }
@@ -1018,6 +1065,7 @@ mod tests {
                 name: "p".into(),
                 mapping: 2,
                 scale: [1.0; 3],
+                offset: [0.0; 3],
                 image: 1,
             },
             image: Arc::new(vybe_formats::preview::Preview {
@@ -1467,5 +1515,40 @@ mod tests {
         o.scene.sky = Some(sky);
         o.link(&Source::Library("cd/s.br3".into()));
         assert_eq!(o.scene.sky.unwrap().origin.as_deref(), Some("cd/s.br3"));
+    }
+
+    #[test]
+    fn linked_objects_ignore_their_parents_origin() {
+        let mut parent = member(Kind::Cube, 0, [1.0; 3], [1.0, 0.0, 0.0]);
+        parent.origin[3] = [0.0, 5.0, 0.0];
+        parent.children = vec![member(Kind::Cube, 0, [1.0; 3], [0.0, 2.0, 0.0])];
+        let mut at: Vec<_> = open(&document(vec![parent]))
+            .scene
+            .objects
+            .iter()
+            .map(|o| (o.position / 10.0).to_array())
+            .collect();
+        at.sort_by(|a, b| a[1].total_cmp(&b[1]));
+        assert_eq!(at, [[1.0, 2.0, 0.0], [1.0, 5.0, 0.0]]);
+    }
+
+    #[test]
+    fn positive_members_merge_inside_see_through_ones() {
+        let shapes = |transparency: f32| {
+            let mut glass = member(Kind::Sphere, POSITIVE, [2.0; 3], [0.0; 3]);
+            (glass.id, glass.material) = (1, Some(9));
+            let mut inner = member(Kind::Cube, POSITIVE, [0.5; 3], [0.0; 3]);
+            inner.id = 2;
+            let mut group = member(Kind::Group, 0, [1.0; 3], [0.0; 3]);
+            group.children = vec![glass, inner];
+            let mut doc = document(vec![group]);
+            let mut mat = vybe_formats::material::Material::default();
+            mat.transparency.value = transparency;
+            doc.materials = vec![(9, mat)];
+            open(&doc).scene.objects.len()
+        };
+        // Seen through glass the cube inside is gone; inside something solid it's left be.
+        assert_eq!(shapes(1.0), 1);
+        assert_eq!(shapes(0.0), 2);
     }
 }

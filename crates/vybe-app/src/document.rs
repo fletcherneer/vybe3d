@@ -531,7 +531,7 @@ impl App {
     pub(crate) fn open_in_background(&mut self, ctx: &egui::Context, path: &Path) {
         let path = path.to_path_buf();
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let label = format!("Opening {name}");
+        let label = format!("Reading {name}");
         if br3::is_scene(&path) {
             self.start_job(ctx, label, move || {
                 let read = br3::read_file(&path);

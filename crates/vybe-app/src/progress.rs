@@ -54,6 +54,12 @@ pub fn allowed_while_busy(e: &egui::Event) -> bool {
     }
 }
 
+/// The texture stage's label and how far it is, from how many textures are done.
+fn textures_work((done, total): (usize, usize)) -> (String, Option<f32>) {
+    let label = format!("Preparing textures for the live view ({done} of {total})");
+    (label, Some(done as f32 / total.max(1) as f32))
+}
+
 /// What the bar shows: its label and how full it is, 0..1. `None` hides it.
 ///
 /// `work` is something under way: its name and how far it is, if known. `waited` is how long
@@ -105,17 +111,15 @@ impl App {
         let textures = self.library.textures.progress();
         let realtime = ui.input(|i| i.pointer.any_down());
         let work = if let Some(j) = &self.progress.job {
-            Some((j.label.as_str(), None))
+            Some((j.label.clone(), None))
         } else if let Some(r) = self.ui_state.render.as_ref().filter(|r| r.rendering()) {
             Some(match r.preparing() {
-                true => ("Preparing the scene", None),
-                false => ("Rendering", Some(r.progress())),
+                true => ("Preparing the scene for rendering".to_owned(), None),
+                false => ("Rendering".to_owned(), Some(r.progress())),
             })
         } else {
             // Painting re-bakes every frame: not something to wait for.
-            textures
-                .filter(|_| !realtime)
-                .map(|f| ("Preparing textures", Some(f)))
+            textures.filter(|_| !realtime).map(textures_work)
         };
         if work.is_none() {
             self.progress.since = None;
@@ -128,6 +132,7 @@ impl App {
             .elapsed();
         // Keep looking until the bar is due, then keep it moving.
         ui.ctx().request_repaint();
+        let work = work.as_ref().map(|(label, f)| (label.as_str(), *f));
         let Some((label, fraction)) = bar(work, waited) else {
             return;
         };
@@ -136,7 +141,7 @@ impl App {
                 .desired_width(theme::PROGRESS_WIDTH)
                 .desired_height(theme::PROGRESS_HEIGHT),
         );
-        ui.weak(label);
+        ui.label(label);
     }
 }
 
@@ -158,6 +163,14 @@ mod tests {
         assert_eq!((label.as_str(), f), ("Opening", 0.25));
         let sweep = |t| bar(Some(("x", None)), MS(t)).unwrap().1;
         assert!((sweep(600) - 0.5).abs() < 1e-3 && (sweep(1800) - 0.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn the_texture_stage_says_how_many_are_done() {
+        let (label, f) = textures_work((3, 12));
+        assert_eq!(label, "Preparing textures for the live view (3 of 12)");
+        assert_eq!(f, Some(0.25));
+        assert_eq!(textures_work((0, 0)).1, Some(0.0));
     }
 
     fn key(key: egui::Key, pressed: bool, command: bool) -> egui::Event {

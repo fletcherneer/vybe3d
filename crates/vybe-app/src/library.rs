@@ -400,6 +400,7 @@ mod tests {
                 name: "bricks".into(),
                 mapping: 2,
                 scale: [0.04; 3],
+                offset: [0.0; 3],
                 image: 5,
             },
             image: std::sync::Arc::new(vybe_formats::preview::Preview {

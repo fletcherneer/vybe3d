@@ -7,7 +7,7 @@ use std::sync::Arc;
 use glam::Vec3;
 use vybe_core::scene::{BRYCE_UNIT, SceneSky};
 use vybe_formats::Rgb;
-use vybe_formats::sky::{Sky, SkyMode, flag};
+use vybe_formats::sky::{Sky, SkyMode, flag, hls};
 use vybe_formats::texture::Texture;
 use vybe_materials::{Env, Tables, TextureEval};
 
@@ -83,6 +83,13 @@ const STRATUS_SLICE: f64 = 10_000.0 / 1024.0;
 const CUMULUS_LIFT: f64 = 25_000.0 / 1024.0;
 /// What Bryce adds to the stratus coordinates, so the layers don't line up.
 const STRATUS_SHIFT: f64 = 360.3;
+/// The high sheet moves by this much of the sky's cloud offset.
+const CUMULUS_OFFSET: f64 = 0.5;
+/// The low sheet's colour darkens by this per unit of thickness, up to the thickest counted.
+const STRATUS_DARKENING: f32 = 0.15;
+const STRATUS_THICKEST: f32 = 4.0;
+/// The moon's colour is at most this.
+const MOON_MAX: Vec3 = Vec3::new(0.374, 0.374, 0.438);
 
 /// The sun disc's angular radius when there's no sky to say, in radians: solid within the
 /// first, gone at the second.
@@ -118,44 +125,76 @@ const SKY_BRIGHTNESS: (f32, f32) = (0.7, 0.5);
 /// How quickly the tint opposite the sun fades as the sky itself gets brighter.
 const OPPOSITE_FADE: f32 = 10.0;
 
-/// The sun's elevations (its direction's y) over which clouds go from night to day, and how
-/// much of their colour they keep at night.
-const DUSK: (f32, f32) = (-0.3, 0.25);
-const NIGHT_LIGHT: f32 = 0.1;
-
-/// How much of its colour something lit only by the sky keeps, with the sun at elevation `e`
-/// (its direction's y).
-fn daylight(e: f32) -> f32 {
-    let day = ((e - DUSK.0) / (DUSK.1 - DUSK.0)).clamp(0.0, 1.0);
-    NIGHT_LIGHT + (1.0 - NIGHT_LIGHT) * day * day * (3.0 - 2.0 * day)
+/// The colours of the two cloud sheets, worked out from the sun as Bryce does (@0x58ef90,
+/// docs/formats/sky.md).
+#[derive(Debug, Clone, Copy)]
+struct CloudColors {
+    /// The high sheet overhead, and what it turns into towards the horizon.
+    high: Vec3,
+    horizon: Vec3,
+    /// The low sheet where the sun gets through it, and where it doesn't.
+    lit: Vec3,
+    shade: Vec3,
+    /// The cumulus colour as the sun's height tints it: the low sheet's body.
+    body: Vec3,
 }
 
-/// One cloud sheet: its texture and colour.
-#[derive(Clone)]
-struct Layer {
-    texture: Arc<TextureEval>,
-    /// Its colour where it's thinnest, and where it's solid.
-    thin: Vec3,
-    color: Vec3,
+/// A colour the sun's height pulls towards, at its full strength when the sun is on the
+/// horizon: this lightness, and how fast the pull fades as the sun leaves it.
+const DUSK_LIGHTNESS: f64 = 0.51;
+const DUSK_FALLOFF: f32 = 14.426_95;
+/// How much of that pull the shade colour takes.
+const SHADE_PULL: f32 = 0.75;
+/// The body colour brightens with the sun's elevation, by this much per unit, down to
+/// `NIGHT_BODY` once it is well set.
+const BODY_GAIN: f32 = 3.0;
+const NIGHT_BODY: f32 = 0.625;
+/// The high sheet goes over from the sun's colour to the moon's as the sun sets this far.
+const MOONRISE: f32 = 0.25;
+
+impl CloudColors {
+    fn new(sky: &SceneSky, horizon: Vec3) -> Self {
+        let s = &sky.sky;
+        let e = sky.sun_dir().y;
+        // A hue that turns from red through yellow as the sun rises (and from violet below).
+        let hue = f64::from((255.0 + 150.0 * e) as i32 % 255) / 255.0;
+        let dusk = v(hls(hue, DUSK_LIGHTNESS, 1.0));
+        let pull = (-DUSK_FALLOFF * e.abs()).exp();
+        let gain = if e > -(1.0 - NIGHT_BODY) / BODY_GAIN {
+            1.0 + BODY_GAIN * e
+        } else {
+            NIGHT_BODY
+        };
+        let disc = v(sky.sun.disc_color);
+        let moon = (Vec3::new(0.5, 0.5, 0.625) * -e).min(MOON_MAX);
+        let high = disc.lerp(moon, (-e / MOONRISE).clamp(0.0, 1.0));
+        Self {
+            high,
+            horizon,
+            lit: if e >= 0.0 { disc } else { moon },
+            shade: v(s.ambient_color).lerp(dusk, pull * SHADE_PULL),
+            body: v(s.cumulus_color).lerp(dusk, pull) * gain,
+        }
+    }
 }
 
 /// The sky's flat cloud sheets as Bryce's @0x5913c0 lays them out: the one its flags call
-/// cumulus is high up, fading into the sun's colour towards the horizon, and the stratus one is
-/// in front of it. The colouring is an approximation of Bryce's.
+/// cumulus is high up, fading into the horizon's colour towards it, and the stratus one is in
+/// front of it.
 #[derive(Clone)]
 pub struct Clouds {
-    cumulus: Option<Layer>,
-    stratus: Option<Layer>,
+    cumulus: Option<Arc<TextureEval>>,
+    stratus: Option<Arc<TextureEval>>,
     tables: Arc<Tables>,
     height: f64,
     offset: [f64; 2],
     frequency: f64,
     cover: f64,
     amplitude: f64,
-    /// The sun-lit colour the high sheet has near the horizon.
-    glow: Vec3,
-    /// How much daylight there is, 0..1.
-    light: f32,
+    /// Read the textures at fixed depths rather than at each sheet's height.
+    fixed_slices: bool,
+    colors: CloudColors,
+    sun_dir: Vec3,
     /// Whether the sheets shade what's under them.
     shadows: bool,
 }
@@ -171,70 +210,79 @@ impl std::fmt::Debug for Clouds {
 
 impl Clouds {
     /// The sheets `sky` has textures for, or `None`.
-    fn new(sky: &SceneSky, tables: &Arc<Tables>) -> Option<Self> {
+    fn new(sky: &SceneSky, horizon: Vec3, tables: &Arc<Tables>) -> Option<Self> {
         let s = &sky.sky;
         let (cumulus, stratus) = s.cloud_layers();
-        let sun_dir = sky.sun_dir();
-        let light = daylight(sun_dir.y);
-        let layer = |on: bool, texture: &Option<Texture>, thin: Rgb, color: Rgb| {
-            texture.as_ref().filter(|_| on).map(|t| Layer {
-                texture: Arc::new(TextureEval::new(t)),
-                thin: v(thin),
-                color: v(color),
-            })
+        let layer = |on: bool, texture: &Option<Texture>| {
+            texture
+                .as_ref()
+                .filter(|_| on)
+                .map(|t| Arc::new(TextureEval::new(t)))
         };
         let out = Self {
-            cumulus: layer(cumulus, &sky.clouds[0], s.cirrus_color, s.cumulus_color),
-            stratus: layer(stratus, &sky.clouds[1], s.cirrus_color, s.cumulus_color),
+            cumulus: layer(cumulus, &sky.clouds[0]),
+            stratus: layer(stratus, &sky.clouds[1]),
             tables: tables.clone(),
             height: s.cloud_height,
-            offset: s.cloud_offset,
+            offset: s.drift(),
             frequency: s.cloud_frequency,
             cover: s.cloud_cover,
             amplitude: s.cloud_amplitude,
-            glow: v(Sky::sun_horizon_color(f64::from(sun_dir.y))),
-            light,
+            fixed_slices: s.has(flag::CLOUD_FIXED_SLICES),
+            colors: CloudColors::new(sky, horizon),
+            sun_dir: sky.sun_dir(),
             shadows: s.has(flag::CLOUD_SHADOWS) && s.has(flag::ATMOSPHERE),
         };
         (out.cumulus.is_some() || out.stratus.is_some()).then_some(out)
     }
 
-    /// Where the ray from `eye` along `d` meets the sheet `lift` above the cloud height, in
-    /// Bryce's texture coordinates.
-    fn meet(&self, eye: Vec3, d: Vec3, lift: f64) -> [f64; 2] {
+    /// Where the ray from `eye` along `d` meets the sheet at `height`, in Bryce's texture
+    /// coordinates, with `offset` times the sky's cloud offset.
+    fn meet(&self, eye: Vec3, d: Vec3, height: f64, offset: f64) -> [f64; 2] {
         // Bryce's frame: its units, z the other way.
         let unit = f64::from(BRYCE_UNIT);
         let e = [eye.x, eye.y, -eye.z].map(|c| f64::from(c) / unit);
         // Bryce lets this go negative: from above a sheet, a rising ray still reads it, where
         // the ray's line crosses it behind the eye.
-        let t = (self.height + lift - e[1]) / f64::from(d.y);
+        let t = (height - e[1]) / f64::from(d.y);
         let scale = self.frequency * CLOUD_SCALE;
         [
-            (e[0] + t * f64::from(d.x) + self.offset[0]) * scale,
-            (e[2] - t * f64::from(d.z) + self.offset[1]) * scale,
+            (e[0] + t * f64::from(d.x) + self.offset[0] * offset) * scale,
+            (e[2] - t * f64::from(d.z) + self.offset[1] * offset) * scale,
         ]
     }
 
-    fn value(&self, layer: &Layer, p: [f64; 3]) -> f64 {
-        layer.texture.sample(&self.tables, p, &Env::default()).value
+    fn value(&self, texture: &TextureEval, p: [f64; 3]) -> f64 {
+        texture.sample(&self.tables, p, &Env::default()).value
     }
 
-    /// How thick each sheet is where the ray from `eye` along `d` meets it, 0 clear to 1
-    /// solid: the cumulus sheet, then the stratus.
-    fn densities(&self, eye: Vec3, d: Vec3) -> [Option<f32>; 2] {
-        let density = |d: f64| d.clamp(0.0, 1.0) as f32;
-        [
-            self.cumulus.as_ref().map(|l| {
-                let [u, w] = self.meet(eye, d, CUMULUS_LIFT);
-                let value = self.value(l, [u + 0.5 * w, w, CUMULUS_SLICE]);
-                density(self.cover + (value - 0.5) * self.amplitude)
-            }),
-            self.stratus.as_ref().map(|l| {
-                let [u, w] = self.meet(eye, d, 0.0);
-                let value = self.value(l, [u + STRATUS_SHIFT, w + STRATUS_SHIFT, STRATUS_SLICE]);
-                density(self.cover + (2.0 * value - 1.0) * self.amplitude)
-            }),
-        ]
+    /// The high sheet's thickness (0 clear to 1 solid) along the ray.
+    fn cumulus_density(&self, eye: Vec3, d: Vec3) -> Option<f32> {
+        let texture = self.cumulus.as_ref()?;
+        let height = self.height + CUMULUS_LIFT;
+        let slice = if self.fixed_slices {
+            CUMULUS_SLICE
+        } else {
+            height
+        };
+        let [u, w] = self.meet(eye, d, height, CUMULUS_OFFSET);
+        let value = self.value(texture, [u + 0.5 * w, w, slice]);
+        Some((self.cover + (value - 0.5) * self.amplitude).clamp(0.0, 1.0) as f32)
+    }
+
+    /// The low sheet's thickness along the ray, and where it met it: more than 1 is thick
+    /// cloud, which darkens.
+    fn stratus_density(&self, eye: Vec3, d: Vec3) -> Option<(f32, [f64; 2], f64)> {
+        let texture = self.stratus.as_ref()?;
+        let slice = if self.fixed_slices {
+            STRATUS_SLICE
+        } else {
+            self.height
+        };
+        let at @ [u, w] = self.meet(eye, d, self.height, 1.0);
+        let value = self.value(texture, [u + STRATUS_SHIFT, w + STRATUS_SHIFT, slice]);
+        let density = self.cover + (2.0 * value - 1.0) * self.amplitude;
+        Some((density.max(0.0) as f32, at, slice))
     }
 
     /// How much of the sun's light gets down through the sheets to `from`, towards the sun
@@ -243,7 +291,8 @@ impl Clouds {
         if !self.shadows || d.y <= 0.0 {
             return 1.0;
         }
-        self.densities(from, d)
+        let stratus = self.stratus_density(from, d).map(|s| s.0.min(1.0));
+        [self.cumulus_density(from, d), stratus]
             .into_iter()
             .flatten()
             .map(|density| (1.0 - density) * d.y)
@@ -252,17 +301,31 @@ impl Clouds {
 
     /// `sky` seen through the sheets, looking up along `d` from `eye`.
     fn over(&self, sky: Vec3, eye: Vec3, d: Vec3) -> Vec3 {
+        let colors = &self.colors;
         let mut c = sky;
-        let low = (1.0 - d.y).clamp(0.0, 1.0);
-        let [cumulus, stratus] = self.densities(eye, d);
-        if let (Some(l), Some(thick)) = (&self.cumulus, cumulus) {
-            let color = l.thin.lerp(l.color, thick).lerp(self.glow, low * low) * self.light;
+        if let Some(thick) = self.cumulus_density(eye, d) {
+            let low = (1.0 - d.y.abs()).clamp(0.0, 1.0);
+            let color = colors.high.lerp(colors.horizon, low.powi(4));
             c = c.lerp(color, thick);
         }
-        if let (Some(l), Some(thick)) = (&self.stratus, stratus) {
-            // Thin cloud is white with the light through it; thick cloud shows its colour.
-            let color = l.thin.lerp(l.color, thick) * self.light;
-            c = c.lerp(color, thick);
+        if let (Some(texture), Some((thick, [u, w], slice))) =
+            (self.stratus.as_ref(), self.stratus_density(eye, d))
+            && thick > 0.0
+        {
+            let thick = thick.min(STRATUS_THICKEST);
+            // 1 looking at the sun, 0 looking away from it.
+            let toward = ((d.dot(self.sun_dir) + 1.0) / 2.0).clamp(0.0, 1.0);
+            let glare = toward * toward;
+            // Two more reads of the texture break the colour up.
+            let edge = self.value(texture, [0.5 * u, 0.5 * w, slice]) as f32;
+            let body = self.value(texture, [u, w, 0.5 * slice]) as f32;
+            let lit = (glare + edge - 0.5).clamp(0.0, 1.0);
+            let mut color = colors.shade.lerp(colors.lit, lit);
+            color = colors.body.lerp(color, (2.0 * body - 0.6).clamp(0.0, 1.0));
+            color *= 1.0 - STRATUS_DARKENING * thick - 0.5 * toward;
+            // Thin cloud near the sun shines with it.
+            color = color.lerp(colors.lit, ((1.0 - thick) * glare).clamp(0.0, 1.0));
+            c = c.lerp(color, thick.min(1.0));
         }
         c
     }
@@ -350,7 +413,7 @@ impl Background {
 
     /// Adds the sky's cloud sheets, evaluating their textures with `tables`.
     pub fn with_clouds(mut self, sky: &SceneSky, tables: &Arc<Tables>) -> Self {
-        self.clouds = Clouds::new(sky, tables);
+        self.clouds = Clouds::new(sky, self.horizon, tables);
         self
     }
 
@@ -528,13 +591,14 @@ mod tests {
             frequency: 1.0,
             cover: 0.0,
             amplitude: 0.0,
-            glow: Vec3::ZERO,
-            light: 1.0,
+            fixed_slices: false,
+            colors: CloudColors::new(&SceneSky::new(None, Default::default(), None), Vec3::ZERO),
+            sun_dir: Vec3::Y,
             shadows: false,
         };
         let eye = Vec3::Y * 100.0 * BRYCE_UNIT;
-        let one = clouds.meet(eye, Vec3::new(0.6, 0.8, 0.0), 0.0);
-        let other = clouds.meet(eye, Vec3::new(-0.6, 0.8, 0.0), 0.0);
+        let one = clouds.meet(eye, Vec3::new(0.6, 0.8, 0.0), 10.0, 1.0);
+        let other = clouds.meet(eye, Vec3::new(-0.6, 0.8, 0.0), 10.0, 1.0);
         assert!(one[0] < 0.0 && other[0] > 0.0, "{one:?} {other:?}");
     }
 

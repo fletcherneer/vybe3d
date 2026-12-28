@@ -114,6 +114,10 @@ pub struct Texture {
     pub mapping: u32,
     /// Per-axis scale from the base block.
     pub scale: [f64; 3],
+    /// What the base block adds to the point after scaling it.
+    pub offset: [f64; 3],
+    /// A quaternion (x, y, z, w) the point is turned by first; none when w is 0.
+    pub rotation: [f64; 4],
     /// `OUT_*` bits: what the texture produces.
     pub outputs: u32,
     /// One to three components.
@@ -128,7 +132,55 @@ pub struct Texture {
     pub color_space: u32,
 }
 
+/// The base block's offset and rotation quaternion.
+const OFFSET: usize = 0x12c;
+const ROTATION: usize = 0x144;
+
 impl Texture {
+    /// Where a mapping-space point falls for this texture (@0x55f440): turned by the
+    /// rotation, scaled (a scale of 0 counts as 1), then moved by the offset.
+    pub fn place(&self, m: [f64; 3]) -> [f64; 3] {
+        let r = self.turn();
+        let turned: [f64; 3] = std::array::from_fn(|i| (0..3).map(|j| r[i][j] * m[j]).sum());
+        std::array::from_fn(|i| {
+            let s = self.scale[i];
+            let s = if s.is_finite() && s != 0.0 { s } else { 1.0 };
+            let o = self.offset[i];
+            turned[i] * s + if o.is_finite() { o } else { 0.0 }
+        })
+    }
+
+    /// A slope found along the placed point's axes, turned back to run along the mapping's.
+    pub fn unturn(&self, g: [f64; 3]) -> [f64; 3] {
+        let r = self.turn();
+        std::array::from_fn(|j| (0..3).map(|i| r[i][j] * g[i]).sum())
+    }
+
+    /// The rotation as rows.
+    fn turn(&self) -> [[f64; 3]; 3] {
+        let [a, b, c, d] = self.rotation;
+        if d == 0.0 || self.rotation.iter().any(|v| !v.is_finite()) {
+            return [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        }
+        [
+            [
+                1.0 - 2.0 * (b * b + c * c),
+                2.0 * (a * b + c * d),
+                2.0 * (a * c - b * d),
+            ],
+            [
+                2.0 * (a * b - c * d),
+                1.0 - 2.0 * (a * a + c * c),
+                2.0 * (b * c + a * d),
+            ],
+            [
+                2.0 * (a * c + b * d),
+                2.0 * (b * c - a * d),
+                1.0 - 2.0 * (a * a + b * b),
+            ],
+        ]
+    }
+
     /// Whether it has the shape a decoded texture has, so it's safe to evaluate.
     pub fn is_valid(&self) -> bool {
         (1..=COMPONENTS.len()).contains(&self.components.len())
@@ -283,6 +335,8 @@ impl Texture {
             name: p.object_name(),
             mapping: p.u32(BASE + 4),
             scale: std::array::from_fn(|i| p.f64(BASE + 0xc + 8 * i)),
+            offset: std::array::from_fn(|i| p.f64(OFFSET + 8 * i)),
+            rotation: std::array::from_fn(|i| p.f64(ROTATION + 8 * i)),
             outputs: p.u32(word(2)),
             components: COMPONENTS[..count].iter().map(|&b| component(b)).collect(),
             combine: [combination(0), combination(1)],
@@ -340,6 +394,35 @@ pub fn read_library(file: &CcmfFile) -> Result<Vec<TexturePreset>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placing_a_point_turns_scales_then_moves_it() {
+        let plain = Texture {
+            scale: [2.0, 0.0, 1.0],
+            ..Default::default()
+        };
+        assert_eq!(plain.place([1.0, 2.0, 3.0]), [2.0, 2.0, 3.0]);
+        // Half a turn about y flips x and z.
+        let turned = Texture {
+            rotation: [0.0, 1.0, 0.0, 1e-12],
+            offset: [10.0, 0.0, 0.0],
+            ..plain.clone()
+        };
+        let at = turned.place([1.0, 2.0, 3.0]);
+        for (got, want) in at.iter().zip([8.0, 2.0, -3.0]) {
+            assert!((got - want).abs() < 1e-9, "{at:?}");
+        }
+        // Any rotation is undone for slopes.
+        let tilted = Texture {
+            scale: [1.0; 3],
+            rotation: [-0.365, 0.194, -0.263, 0.8719],
+            ..Default::default()
+        };
+        let back = tilted.unturn(tilted.place([1.0, 2.0, 3.0]));
+        for (got, want) in back.iter().zip([1.0, 2.0, 3.0]) {
+            assert!((got - want).abs() < 1e-3, "{back:?}");
+        }
+    }
 
     #[test]
     fn a_small_change_takes_effect_once_the_matrices_are_rebuilt() {

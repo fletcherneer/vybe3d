@@ -5,6 +5,12 @@ use glam::Vec3;
 use vybe_formats::material::{ColorChannel, Material, Slots, Source, TextureRef, ValueChannel};
 use vybe_materials::Sample;
 
+/// Material flag: fuzzy, a surface that thins out the more it's seen edge on.
+pub const FLAG_FUZZY: u32 = 0x1;
+/// How solid a fuzzy surface is seen head on, and how sharply that falls off with the angle
+/// (measured against Bryce's render of TheLight; its own rule isn't decoded).
+pub const FUZZY_COVER: f32 = 0.6;
+pub const FUZZY_FALLOFF: i32 = 4;
 /// Material flag: the material has textures to evaluate.
 pub const FLAG_TEXTURED: u32 = 0x40;
 /// Material flag: replaces the shading with a flat glow (see [`Surface::from_material`]).
@@ -21,6 +27,30 @@ pub const FLAG_ADDITIVE: u32 = 0x2000;
 const FRESNEL_RATE: f32 = 10.0;
 /// How quickly dense glass takes on its diffuse colour: 1 − e^(−k·(index − 1)).
 const GLASS_TINT_RATE: f32 = 3.0;
+/// Material flag: bumps flatten with distance.
+pub const FLAG_BUMP_FADE: u32 = 0x10;
+/// How fast they do, per Bryce unit of distance and unit of texture scale.
+const FADE_PROCEDURAL: f32 = 0.00016;
+const FADE_PICTURE: f32 = 0.0004;
+/// Bryce's exponent for it (@0x561540).
+const FADE_EXPONENT: f32 = std::f32::consts::LOG2_E;
+
+/// How much of a bump is left `distance` Bryce units along the ray, under
+/// [`FLAG_BUMP_FADE`], for a bump texture of this `scale`.
+pub fn bump_fade(scale: f64, distance: f32, picture: bool) -> f32 {
+    let k = if picture {
+        FADE_PICTURE
+    } else {
+        FADE_PROCEDURAL
+    };
+    let x = (scale as f32 * distance * k).max(0.0);
+    if x.is_finite() {
+        (-x * FADE_EXPONENT).exp2()
+    } else {
+        1.0
+    }
+}
+
 /// The bump gradient's weight per unit of bump height.
 pub const BUMP_SCALE: f32 = 20.0;
 
@@ -164,6 +194,9 @@ impl Surface {
             self.reflection = 0.0;
             self.bump = 0.0;
             self.transparency = 0.7 - self.transparency * 0.3;
+            // Nor does it bend what's seen through it: a lamp's beam doesn't act as a lens
+            // (measured: `Calypso SpaceBase`).
+            self.refraction = 1.0;
         }
         if flags & FLAG_NO_REFRACTION != 0 {
             self.refraction = 1.0;
@@ -274,6 +307,19 @@ mod tests {
     }
 
     #[test]
+    fn bumps_fade_with_distance_and_texture_scale() {
+        assert_eq!(bump_fade(1.0, 0.0, false), 1.0);
+        let near = bump_fade(1.0, 100.0, false);
+        let far = bump_fade(1.0, 10_000.0, false);
+        assert!(near > 0.97 && far < 0.21, "{near} {far}");
+        assert!(bump_fade(0.1, 10_000.0, false) > far);
+        assert!(bump_fade(1.0, 10_000.0, true) < far);
+        // Nonsense leaves the bump alone.
+        assert_eq!(bump_fade(f64::NAN, 10.0, false), 1.0);
+        assert_eq!(bump_fade(-1.0, 10.0, false), 1.0);
+    }
+
+    #[test]
     fn the_defaults_come_from_the_material() {
         let s = Surface::from_material(&Material::default());
         assert_eq!(s.diffuse, Vec3::splat(0.5));
@@ -297,6 +343,17 @@ mod tests {
         assert!((s.ambience - 0.15).abs() < 1e-6);
         assert!((s.transparency - 0.55).abs() < 1e-6);
         assert_eq!(s.reflection, 0.0);
+    }
+
+    #[test]
+    fn a_glowing_surface_bends_nothing() {
+        let mut m = Material {
+            flags: FLAG_GLOW,
+            ..Default::default()
+        };
+        m.refraction = 1.33;
+        let s = Surface::from_material(&m);
+        assert_eq!((s.refraction, s.fresnel()), (1.0, 0.0));
     }
 
     #[test]

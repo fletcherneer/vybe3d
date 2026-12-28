@@ -75,12 +75,14 @@ crates/
                their object), scene (RenderScene from a vybe-core Scene),
                sky (Background with haze, fog, sun and the cloud layers; shared `palette` with the
                viewport, which draws its own simpler clouds), mapping (texture spaces per Bryce
-               mapping mode, `mapping_scale`; `PictureFrame` = how pictures wrap, mirrored by
+               mapping mode, `MappingSpace`; `PictureFrame` = how pictures wrap, mirrored by
                scene.wgsl's `picture_uv`: change both together), preview (Bryce's material preview scene, measured).
                tests/cd_material_previews.rs renders every standard material preset against Bryce's
                thumbnails (`VYBE_MATERIAL_SHEET=<file.ppm>` writes a comparison sheet);
                tests/cd_scenes.rs renders every CD scene against Bryce's own renders of it in
-               re/wine/renders/scenes (`VYBE_SCENE_SHEET=<file.ppm>`, `VYBE_SCENE=<name>`); skips without them
+               re/wine/renders/scenes (`VYBE_SCENE_SHEET=<file.ppm>`, `VYBE_SCENE=<name>`;
+               `VYBE_SCENE_REPORT=<dir>` renders at full size and writes each pair beside Bryce's
+               render plus `report.txt`, worst first: use it to measure accuracy); skips without them
   (planned) vybe-sky, vybe-anim
   vybe-app     the editor (eframe 0.38 + wgpu 30), binary `vybe3d [files…]`. Scene builder: primitives, CD
                models and terrain maps, material presets, picking/drag-move, undo, sky editor.
@@ -100,7 +102,7 @@ crates/
                in egui-wgpu's `prepare` (shadow map → sky/ground → meshes, 4× MSAA, reverse-Z) and blits in
                `paint`; textures.rs bakes each textured object's material into a 64³ volume over its
                bounds (background Task, cached by mesh + texture, + the object's placement for World Space mappings; the
-               scale per Bryce mapping mode is `vybe_render::mapping::mapping_scale`) that the mesh shader samples in
+               points are placed per Bryce mapping mode by `vybe_render::mapping::texture_point`) that the mesh shader samples in
                object space; scene.wgsl is a preview look, not Bryce's renderer. thumbs.rs renders Library
                thumbnails in the background. task.rs: `Task<T>`, the one way to run background work (thread +
                channel + repaint; dropping it tells the worker to stop): use it for any new async job.

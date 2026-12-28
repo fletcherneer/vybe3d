@@ -105,8 +105,8 @@ impl TextureEval {
         let Some(a) = self.components.first() else {
             return out;
         };
-        let pa = mul(&a.matrix, p);
-        eval_component(tables, a, p, env, &mut out);
+        // Component A's point, as its noise leaves it: the noise colour maps read it.
+        let pa = eval_component(tables, a, p, env, &mut out);
         if a.c.outputs & OUT_COLOR != 0 {
             out.color = map_color(&a.c.map, a.c.map.colors[0], out.value, env, tables, pa);
         }
@@ -134,7 +134,13 @@ impl TextureEval {
 }
 
 /// One component's value and gradient (@0x5a68a0).
-fn eval_component(tables: &Tables, pc: &Prepared, p: [f64; 3], env: &Env, out: &mut Sample) {
+fn eval_component(
+    tables: &Tables,
+    pc: &Prepared,
+    p: [f64; 3],
+    env: &Env,
+    out: &mut Sample,
+) -> [f64; 3] {
     let c = &pc.c;
     let (dims, mode, detail) = (c.noise.dims, c.noise.mode, c.noise.detail);
     let value_at = |q: [f64; 3]| {
@@ -142,14 +148,13 @@ fn eval_component(tables: &Tables, pc: &Prepared, p: [f64; 3], env: &Env, out: &
             Some((k, ref m, amp)) => displace(tables, k, m, amp, &c.phase, q),
             None => q,
         };
-        filter(
-            noise::octaves(tables, pc.kernel, q, dims, mode, detail),
-            &c.filter,
-            env,
-        )
+        let value = noise::octaves(tables, pc.kernel, q, dims, mode, detail);
+        let left = noise::left_at(pc.kernel, q, mode, detail);
+        (filter(value, &c.filter, env), left)
     };
     let q = mul(&pc.matrix, p);
-    out.value = value_at(q);
+    let (value, left) = value_at(q);
+    out.value = value;
     if c.bump_setting != 0 && c.outputs & OUT_BUMP != 0 {
         let m = &pc.matrix;
         let g: [f64; 3] = std::array::from_fn(|axis| {
@@ -158,11 +163,12 @@ fn eval_component(tables: &Tables, pc: &Prepared, p: [f64; 3], env: &Env, out: &
                 q[1] - m[3 + axis] * -BUMP_STEP,
                 q[2] - m[6 + axis] * -BUMP_STEP,
             ];
-            value_at(back) - out.value
+            value_at(back).0 - out.value
         });
         let len = (0.5 / f64::from(detail + 1) + g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt();
         out.gradient = g.map(|v| v / len);
     }
+    left
 }
 
 /// The phase: moves each axis by the phase noise of a rotated copy of the point (@0x5a5830).
@@ -177,14 +183,12 @@ fn displace(
     if k.is_none() {
         return q;
     }
-    let r = mul(m, q);
-    let f = |s: [f64; 3]| noise::octaves(tables, k, s, n.dims, n.mode, n.detail);
-    q[0] += f(r) * amp;
-    if n.dims >= 1 {
-        q[1] += f([r[1], r[2], r[0]]) * amp;
-    }
-    if n.dims >= 2 {
-        q[2] += f([r[2], r[0], r[1]]) * amp;
+    let mut r = mul(m, q);
+    // Each axis reads the point as the last reading left it, turned one place on.
+    for q in q.iter_mut().take(usize::from(n.dims.min(2)) + 1) {
+        *q += noise::octaves(tables, k, r, n.dims, n.mode, n.detail) * amp;
+        let [x, y, z] = noise::left_at(k, r, n.mode, n.detail);
+        r = [y, z, x];
     }
     q
 }
@@ -257,7 +261,11 @@ fn blend(a: [u8; 3], b: [u8; 3], t: f64) -> [u8; 3] {
     if t >= 1.0 {
         return b;
     }
-    std::array::from_fn(|i| (f64::from(a[i]) + (f64::from(b[i]) - f64::from(a[i])) * t) as u8)
+    // The step is what Bryce truncates, so a falling channel rounds up.
+    std::array::from_fn(|i| {
+        let step = ((f64::from(b[i]) - f64::from(a[i])) * t) as i32;
+        (i32::from(a[i]) + step) as u8
+    })
 }
 
 /// Three colours across 0..1: c0 → c1 over the first half, c1 → c2 over the second.
@@ -273,12 +281,8 @@ fn gradient3(c: &[[u8; 3]; 3], t: f64, ease: fn(f64) -> f64) -> [u8; 3] {
     }
 }
 
-/// Maps a value to a colour (@0x5a4d60). `p` is component A's noise-space point (for the
-/// noise-driven maps).
-///
-/// Every map starts from a `base` colour in place of the map's first colour: normally that
-/// first colour itself, but "colour over" combinations pass the colour underneath (@0x5a7180),
-/// so B's map runs from A's colour to B's own colours.
+/// Maps a value to a colour (@0x5a4d60), `base` standing for the first colour. `p` is
+/// component A's noise-space point, which the noise-driven maps read.
 fn map_color(
     m: &ColorMap,
     base: [u8; 3],
@@ -288,31 +292,88 @@ fn map_color(
     p: [f64; 3],
 ) -> [u8; 3] {
     let c = &[base, m.colors[1], m.colors[2]];
-    let byte = |v: f64| (v * 255.0).clamp(0.0, 255.0) as u8;
+    // Bryce keeps the low byte of the truncated number, unclamped.
+    let low = |v: f64| v as i64 as u8;
+    let clamped = |v: f64| v.clamp(0.0, 255.0) as u8;
+    // The maps' own fractal noise reads the point with y and z swapped.
+    let fractal = || noise::kernel(9).map_or(0.5, |k| k(tables, [p[0], p[2], p[1]], 2));
+    let spline = |u: f64| gradient3(c, u, smooth);
+    let linear = |u: f64| gradient3(c, u, |v| v);
     match m.mode {
-        0 => c[0],
-        1 => [byte(t), c[0][1], c[0][2]],
-        2 => [c[0][0], byte(t), c[0][2]],
-        3 => [c[0][0], c[0][1], byte(t)],
-        5 => blend(c[0], c[1], t),
-        6 => gradient3(c, t, |u| u),
-        // 13 Altitude and 15 Slope take the surface's value instead of the texture's.
-        13 => gradient3(c, env.altitude, smooth),
-        15 => gradient3(c, env.slope, smooth),
-        16 => gradient3(c, env.orientation, smooth),
-        10 => {
-            // Perturbed: fractal noise moves t before the 3-colour gradient.
-            let n = noise::kernel(9).map_or(0.5, |k| k(tables, p, 2));
-            gradient3(c, clamp01(n - 0.5 + t), |u| u)
+        // A number past the last map leaves the base colour.
+        0 | 17.. => base,
+        1 => [low(t * 255.0), base[1], base[2]],
+        2 => [base[0], low(t * 255.0), base[2]],
+        3 => [base[0], base[1], low(t * 255.0)],
+        5 => std::array::from_fn(|i| {
+            let (a, b) = (f64::from(base[i]), f64::from(c[1][i]));
+            low((b - a) * t + a)
+        }),
+        6 => linear(t),
+        // Randomized: each channel moved by its own noise.
+        7 => {
+            let [r, g, b] = linear(t);
+            let shift = |q: [f64; 3]| {
+                let n = noise::kernel(6)
+                    .map(|k| k(tables, q, 2) + 1.8 * k(tables, q.map(|v| v * 0.5), 2));
+                127.0 * (n.map_or(0.5, |v| v / 2.8) - 0.5)
+            };
+            [
+                clamped(f64::from(r) + shift(p)),
+                clamped(f64::from(g) + shift([p[2], p[0], p[1]])),
+                clamped(f64::from(b) + shift([p[1], p[2], p[0]])),
+            ]
         }
-        // 4 Spline, and the maps not reproduced yet (7–9, 11, 12, 14).
-        _ => gradient3(c, t, smooth),
+        // Earth: sea below 0.2, then the colours with snow where it's high and flat.
+        8 if t < 0.2 => {
+            let v = 5.0 * t;
+            [low(16.0 * v), low(16.0 + 64.0 * v), low(64.0 + 92.0 * v)]
+        }
+        8 if 1.25 * (t - 0.2) + 0.4 * fractal() + 0.85 - env.slope > 0.96 => WHITE,
+        8 => linear(t),
+        // Banded: two sine waves pull towards the other colours.
+        9 => {
+            let a = std::f64::consts::TAU * t;
+            let first = blend(base, c[2], (a.sin() + 1.0) * 0.5);
+            blend(first, c[1], ((2.0 * a).sin() + 1.0) * 0.5)
+        }
+        10 => linear(clamp01(fractal() - 0.5 + t)),
+        // Interferences: a sine per channel, as fast as the base colour is bright.
+        11 => base.map(|v| low((f64::from(v >> 1) * t).sin() * 127.0 + 127.0)),
+        12 => {
+            let g = linear(t);
+            std::array::from_fn(|i| {
+                let turns = (4 + 2 * i) as f64 * std::f64::consts::PI;
+                clamped(f64::from(g[i]) + 64.0 * (turns * t).sin())
+            })
+        }
+        // Altitude: snow, then rock, grass at the foot and sand below.
+        13 => {
+            let n = fractal();
+            let foot = env.altitude + 0.1 * n;
+            if env.altitude + 0.4 * n - env.slope > 0.95 {
+                WHITE
+            } else if foot <= 0.0 {
+                [0xe0, 0xe0, 0x40]
+            } else if foot < 0.08 && env.slope < 0.12 {
+                [0xff, 0xe0, 0x7f]
+            } else {
+                spline(t)
+            }
+        }
+        14 if env.altitude + 0.4 * fractal() - 2.0 * env.slope > 0.85 => WHITE,
+        15 => spline(clamp01((2.0 * env.slope - 0.25) * t)),
+        16 => spline(clamp01((2.0 * env.orientation - 0.25) * t)),
+        // 4 Spline, and 14 below its snow line.
+        _ => spline(t),
     }
 }
 
+const WHITE: [u8; 3] = [255; 3];
+
 /// True when `map_color` reproduces Bryce's colour map `mode`.
 fn map_is_exact(mode: u32) -> bool {
-    mode <= 6
+    mode <= 16
 }
 
 /// Merges two colours by combination mode (@0x5a6ae0).
@@ -351,6 +412,35 @@ fn merge_colors(a: [u8; 3], b: [u8; 3], va: f64, vb: f64, mode: u32, factor: f64
     }
 }
 
+/// Merges B's bump gradient into A's by the combination mode (@0x5a6ea0).
+fn merge_gradients(a: &mut [f64; 3], b: [f64; 3], va: f64, vb: f64, mode: u32, factor: f64) {
+    let per = |f: &dyn Fn(f64, f64) -> f64| std::array::from_fn(|i| f(a[i], b[i]));
+    *a = match mode {
+        0 | 1 => *a,
+        2 => per(&|x, y| (x + y) * 0.5),
+        3 => per(&|x, y| x * y),
+        4 if va < vb => b,
+        5 if vb < va => b,
+        4 | 5 => *a,
+        6 => per(&|x, y| (x + y).clamp(-1.0, 1.0)),
+        7 | 18 => per(&|x, y| x - y),
+        17 => per(&|x, y| {
+            if x >= 0.0 {
+                1.0 - (1.0 - x) * (1.0 - y)
+            } else {
+                x * y
+            }
+        }),
+        _ => per(&|x, y| (y - x) * factor + x),
+    };
+}
+
+/// A slope drawn as a normal map's colour.
+fn normal_color(g: [f64; 3]) -> [u8; 3] {
+    let len = (g[0] * g[0] + g[1] * g[1] + g[2] * g[2] + 0.005).sqrt();
+    g.map(|v| (128 - (-128.0 * v / len) as i32).clamp(0, 255) as u8)
+}
+
 /// Merges the next component into the result (@0x5a7180).
 fn combine(
     acc: &mut Sample,
@@ -378,7 +468,8 @@ fn combine(
         16 => clamp01((vb - va) * 3.0),
         _ => 0.0,
     };
-    if c.color >= 1 {
+    // The colour sub-modes: what stands for each side before the mode merges them.
+    if (1..=6).contains(&c.color) {
         // Mode 1 ("colour over") maps B's value from A's colour; the others from B's first colour.
         let base = if c.mode == 1 && c.color == 1 {
             acc.color
@@ -386,30 +477,43 @@ fn combine(
             map.colors[0]
         };
         let mapped = map_color(map, base, vb, env, tables, pa);
+        let grey = |v: f64| [(v * 255.0).clamp(0.0, 255.0) as u8; 3];
+        let (a, b) = match c.color {
+            2 => (grey(va), mapped),
+            // B as grey, and its value carries on as A's.
+            3 => {
+                acc.value = vb;
+                (acc.color, grey(vb))
+            }
+            // A's colour is its slope, as a normal map draws it.
+            4 => (normal_color(acc.gradient), mapped),
+            // B's slope replaces A's and colours B's side.
+            5 => {
+                acc.gradient = other.gradient;
+                (acc.color, normal_color(other.gradient))
+            }
+            _ => (acc.color, mapped),
+        };
         acc.color = match (c.color, c.mode) {
             (1, 1) | (6, _) => mapped,
-            (2, _) => {
-                let g = (clamp01(va) * 255.0) as u8;
-                merge_colors([g; 3], mapped, va, vb, c.mode, factor)
-            }
-            (3, _) => {
-                let g = (clamp01(vb) * 255.0) as u8;
-                merge_colors(acc.color, [g; 3], va, vb, c.mode, factor)
-            }
-            _ => merge_colors(acc.color, mapped, va, vb, c.mode, factor),
+            _ => merge_colors(a, b, va, vb, c.mode, factor),
         };
     }
-    if c.bump >= 1 {
-        let gb = match c.bump {
-            3 => [vb; 3],
-            _ => other.gradient,
-        };
-        acc.gradient = match c.bump {
-            6 => other.gradient,
-            2 => std::array::from_fn(|i| va + gb[i]),
-            _ => std::array::from_fn(|i| acc.gradient[i] + gb[i]),
-        };
+    match c.bump {
+        0 => {}
+        6 => acc.gradient = other.gradient,
+        _ => {
+            let (value, other_value) = (acc.value, other.value);
+            let mut b = other.gradient;
+            if c.bump == 2 {
+                acc.gradient = [value; 3];
+            } else if c.bump == 3 {
+                b = [other_value; 3];
+            }
+            merge_gradients(&mut acc.gradient, b, value, other_value, c.mode, factor);
+        }
     }
+    let va = acc.value;
     acc.value = match c.alpha {
         7 => va,
         6 => vb,
@@ -466,8 +570,7 @@ fn finish(out: &mut Sample, t: &Texture, env: &Env, tables: &Tables, pa: [f64; 3
         4 => {
             let g = out.gradient;
             if flags & OUT_COLOR != 0 {
-                let len = (g[0] * g[0] + g[1] * g[1] + g[2] * g[2] + 0.005).sqrt();
-                out.color = g.map(|v| (128.0 - 127.0 * v / len).clamp(0.0, 255.0) as u8);
+                out.color = normal_color(g);
             }
             if flags & OUT_ALPHA != 0 {
                 out.value = clamp01((g[0] + g[1] + g[2] + 1.5) / 3.0);
@@ -765,5 +868,78 @@ mod tests {
         assert_eq!((e.altitude, e.slope, e.orientation), (1.0, 0.0, 1.0));
         let (p, _) = preview_point(48, 48, 96);
         assert_eq!(p, [0.1, 0.1, 0.0]);
+    }
+
+    /// A texture whose colour comes straight from a map of its value.
+    fn mapped(mode: u32, t: f64, env: &Env) -> [u8; 3] {
+        let m = ColorMap {
+            mode,
+            word: 0,
+            colors: [[0, 0, 0], [100, 110, 120], [200, 210, 220]],
+        };
+        map_color(
+            &m,
+            m.colors[0],
+            t,
+            env,
+            &Tables::fallback(),
+            [0.3, 0.6, 0.9],
+        )
+    }
+
+    #[test]
+    fn colour_maps_follow_their_shapes() {
+        let env = Env::default();
+        assert_eq!(mapped(0, 0.7, &env), [0, 0, 0]);
+        assert_eq!(mapped(99, 0.7, &env), [0, 0, 0]);
+        // Past 255 the channel keeps the low byte.
+        assert_eq!(mapped(1, 2.0, &env), [254, 0, 0]);
+        assert_eq!(mapped(6, 0.25, &env), [50, 55, 60]);
+        // Banded starts halfway to each of the other colours.
+        assert_eq!(mapped(9, 0.0, &env), [100, 107, 115]);
+        assert_eq!(mapped(11, 0.0, &env), [127, 127, 127]);
+        // A quarter in, green's wave is at its trough and the others at zero.
+        assert_eq!(mapped(12, 0.25, &env), [50, 0, 59]);
+        // Earth's sea, whatever the colours.
+        assert_eq!(mapped(8, 0.1, &env), [8, 48, 110]);
+        let high = Env {
+            altitude: 2.0,
+            ..Default::default()
+        };
+        assert_eq!(mapped(13, 0.5, &high), WHITE);
+        assert_eq!(mapped(14, 0.5, &high), WHITE);
+        for mode in 0..=16 {
+            for t in [-3.0, 0.0, 0.4, 1.0, 7.0, f64::NAN] {
+                mapped(mode, t, &env);
+            }
+        }
+    }
+
+    #[test]
+    fn a_falling_channel_rounds_towards_its_start() {
+        assert_eq!(blend([10, 10, 10], [0, 0, 20], 0.55), [5, 5, 15]);
+    }
+
+    #[test]
+    fn bumps_merge_by_the_combination_mode() {
+        let merge = |mode, va, vb| {
+            let mut a = [0.5, -0.5, 0.75];
+            merge_gradients(&mut a, [0.25, -0.75, 0.75], va, vb, mode, 0.5);
+            a
+        };
+        assert_eq!(merge(0, 0.0, 1.0), [0.5, -0.5, 0.75]);
+        assert_eq!(merge(2, 0.0, 1.0), [0.375, -0.625, 0.75]);
+        assert_eq!(merge(4, 0.0, 1.0), [0.25, -0.75, 0.75]);
+        assert_eq!(merge(5, 0.0, 1.0), [0.5, -0.5, 0.75]);
+        assert_eq!(merge(6, 0.0, 1.0), [0.75, -1.0, 1.0]);
+        assert_eq!(merge(7, 0.0, 1.0), [0.25, 0.25, 0.0]);
+        assert_eq!(merge(8, 0.0, 1.0), [0.375, -0.625, 0.75]);
+    }
+
+    #[test]
+    fn a_slope_draws_as_a_normal_colour() {
+        assert_eq!(normal_color([0.0; 3]), [128; 3]);
+        let [r, g, b] = normal_color([1.0, -1.0, 0.0]);
+        assert!(r > 200 && g < 60 && b == 128, "{r} {g} {b}");
     }
 }

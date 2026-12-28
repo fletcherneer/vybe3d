@@ -81,8 +81,11 @@ A point `p` in the object's own space maps to `p.x·row0 + p.y·row1 + p.z·row2
   value): the offset of the object's own space from its pivot. Terrains also carry their grid
   scaling here.
 
-So an object's space maps to its parent's by the origin matrix, then the placement matrix, and to
-the world through each enclosing group's matrices in turn. Evidence: in *random spheres* all 20
+So an object's space maps to its parent's by the origin matrix, then the placement matrix. Its
+children (group members and linked objects) hang off its placement matrix only: the origin shifts
+the object, not what it carries. In *torus ballet* the second torus, linked to the first (origin
+4 up its own z), is only where Bryce draws it when that origin is left out. A path's points are
+different: they're in the path's own space, so its origin applies to whatever rides it. Evidence: in *random spheres* all 20
 spheres have position keys (0, 1, 0) at time 0 and an identity placement translated by 1 in y,
 and Bryce's render at time 0 shows them all in one place; the scene's camera has origin
 (0, 3, −14.142), which this rule turns into an eye at (10, 3, −10) facing the spheres, as in
@@ -113,7 +116,10 @@ Bits of the flags word at 0x110 say what an object does within its group: 0x08 p
 0x10 negative, 0x20 intersect, none of them neutral. A negative member's volume is taken from
 the group's positive members, and intersect members limit them to what's inside any one of them
 (Et eggs' shell pieces are a terrain intersected with seven scattered spheres); neutral
-members are left alone, and negative and intersect members aren't drawn. Objects outside any
+members are left alone, and negative and intersect members aren't drawn. Positive members
+merge: a surface inside a fellow positive member isn't there (vybe3d drops only members that are
+wholly inside a sphere, cube or cylinder; partly overlapping ones are left as they are; the cones inside *syncro velo*'s
+glass sphere don't show in Bryce's render). Objects outside any
 group never cut each other, and a loose negative or intersect object is just not drawn
 (`Kairock` has a positive cube and a negative terrain side by side; Bryce's render shows the
 cube whole). A ground plane in
@@ -285,6 +291,9 @@ saved at the end of its animation, and its camera's place is the path's last poi
 Bryce renders it. vybe3d places such a camera at the first point (time 0) or the last (time =
 length); in between it leaves the camera out, as the curve and the `Obj_ePathT` track (100-byte
 keys) aren't decoded.
+
+Any other object with flag 0x800 is placed the same way: `bouncing bal`'s sphere is stored below
+the ground, and Bryce draws it at the last point of its path (the document was saved at the end).
 
 ### Paths (`C3dPath`)
 After the object block: u32 version (1) at 0x280, u32 2 at 0x284, u32 point count at 0x288,

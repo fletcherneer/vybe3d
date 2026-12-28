@@ -299,9 +299,8 @@ impl Scene {
     pub fn flatten(&self) -> Vec<(&Object, Matrix)> {
         fn walk<'a>(objs: &'a [Object], parent: &Matrix, out: &mut Vec<(&'a Object, Matrix)>) {
             for o in objs {
-                let m = compose(&o.local(), parent);
-                out.push((o, m));
-                walk(&o.children, &m, out);
+                out.push((o, compose(&o.local(), parent)));
+                walk(&o.children, &compose(&o.placement, parent), out);
             }
         }
         let mut out = Vec::new();
@@ -672,24 +671,29 @@ fn place_linked_cameras(
         times: Option<[f32; 2]>,
     ) {
         for o in objects {
-            let world = compose(&o.local(), parent);
+            // Children hang off the placement: the origin only shifts the object itself.
+            let world = compose(&o.placement, parent);
             for c in &mut o.children {
-                let Some(camera) = cameras.iter_mut().find(|k| k.body.id == c.id) else {
-                    continue;
-                };
-                if camera.body.flags & Camera::ON_PATH != 0 {
-                    let point = o
+                // Cameras and objects alike ride a path at the saved time.
+                if c.flags & Camera::ON_PATH != 0
+                    && let Some(point) = o
                         .path
                         .as_deref()
                         .zip(times)
-                        .and_then(|(p, t)| path_point(p, t));
-                    let Some(point) = point else {
-                        continue;
-                    };
+                        .and_then(|(p, t)| path_point(p, t))
+                {
                     let mut local = c.local();
-                    local[3] = point;
+                    // The path's points are in its own space, origin and all.
+                    local[3] = transform_point(&o.origin, point);
                     (c.origin, c.placement) = (IDENTITY, local);
                     placed.push(c.id);
+                }
+                let Some(camera) = cameras.iter_mut().find(|k| k.body.id == c.id) else {
+                    continue;
+                };
+                // A path camera that couldn't be placed is left as it is, and dropped below.
+                if camera.body.flags & Camera::ON_PATH != 0 && !placed.contains(&c.id) {
+                    continue;
                 }
                 camera.body.origin = IDENTITY;
                 camera.body.placement = compose(&c.local(), &world);
@@ -1024,6 +1028,27 @@ mod tests {
     }
 
     #[test]
+    fn an_object_on_a_path_is_placed_on_it() {
+        let decoded = |id: u32, flags: u32| {
+            let data = object(false, "s", IDENTITY, translate([9.0, -9.0, 0.0]), flags);
+            decode_object("C3dSphere", id, &data).unwrap()
+        };
+        let mut path = decoded(1, 0);
+        path.placement = IDENTITY;
+        path.path = Some(vec![[0.0, 4.0, 0.0], [5.0, 1.0, 5.0]]);
+        for (times, at) in [
+            (Some([10.0, 10.0]), [5.0, 1.0, 5.0]),
+            // Between the ends the place isn't known, so it stays as stored.
+            (Some([4.0, 10.0]), [9.0, -9.0, 0.0]),
+        ] {
+            path.children = vec![decoded(2, Camera::ON_PATH)];
+            let mut tree = [path.clone()];
+            place_linked_cameras(&mut Vec::new(), &mut tree, times);
+            assert_eq!(tree[0].children[0].local()[3], at, "{times:?}");
+        }
+    }
+
+    #[test]
     fn a_linked_camera_is_placed_from_its_parent() {
         let decoded = |id: u32, flags: u32| {
             let mut data = object(false, "c", IDENTITY, translate([1.0, 0.0, 0.0]), flags);
@@ -1056,7 +1081,7 @@ mod tests {
             assert_eq!(cameras.first().map(Camera::eye), eye, "{times:?}");
             if let Some(eye) = eye {
                 // The object in the tree moved with it.
-                let moved = compose(&tree[0].children[0].local(), &tree[0].local());
+                let moved = compose(&tree[0].children[0].local(), &tree[0].placement);
                 assert_eq!(moved[3], eye);
             }
         }

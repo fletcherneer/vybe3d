@@ -78,7 +78,7 @@ struct ObjectUniform {
     shine: [f32; 4],
     /// The picture's frame: centre (w = wrap code), see `PictureFrame`.
     picture_center: [f32; 4],
-    /// Its inverse half size; w = offset.
+    /// Its inverse half size; w = the offset in u (v's is in `picture.w`).
     picture_half: [f32; 4],
     /// x, y = repeats across and up; z = the channels it supplies (`TEX_*`, 0 = no picture).
     picture: [f32; 4],
@@ -166,7 +166,7 @@ fn object_uniform(d: &Draw) -> ObjectUniform {
         }),
         picture_half: d.picture.as_ref().map_or([0.0; 4], |p| {
             let h = p.frame.inverse_half;
-            [h.x, h.y, h.z, p.frame.offset]
+            [h.x, h.y, h.z, p.frame.offset[0]]
         }),
         picture: d.picture.as_ref().map_or([0.0; 4], |p| {
             let bit = |on: bool, b: u32| if on { b } else { 0 };
@@ -174,7 +174,7 @@ fn object_uniform(d: &Draw) -> ObjectUniform {
                 | bit(p.ambient, TEX_AMBIENT)
                 | bit(p.transparency, TEX_TRANSPARENCY);
             let [u, v] = p.frame.repeats;
-            [u, v, flags as f32, 0.0]
+            [u, v, flags as f32, p.frame.offset[1]]
         }),
     }
 }
@@ -1217,6 +1217,7 @@ mod tests {
         let frame = PictureFrame::new(
             2,
             [0.08; 3],
+            [0.0; 3],
             Some(vybe_core::mesh::Primitive::Sphere),
             (-glam::Vec3::ONE, glam::Vec3::ONE),
             glam::Vec3::ONE,
@@ -1241,10 +1242,16 @@ mod tests {
             pictured.picture_center, [0.0; 4],
             "centred, wrapped as a sphere"
         );
-        assert_eq!(pictured.picture_half, [1.0, 1.0, 1.0, 0.5]);
+        assert_eq!(pictured.picture_half, [1.0, 1.0, 1.0, 0.0]);
+        let repeats = vybe_core::material::picture_repeats(0.08) as f32;
         assert_eq!(
             pictured.picture,
-            [2.0, 2.0, (TEX_DIFFUSE | TEX_TRANSPARENCY) as f32, 0.0]
+            [
+                repeats,
+                repeats,
+                (TEX_DIFFUSE | TEX_TRANSPARENCY) as f32,
+                0.0
+            ]
         );
     }
 

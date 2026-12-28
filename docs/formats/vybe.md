@@ -91,7 +91,8 @@ the target, so a crash never leaves a half-written project.
   never stored in the project.
 - `material.picture` (optional, version 5) is the picture the user put on the object:
   `{"name": "label", "mapping": 2, "scale": [0.04, 0.04, 0.04], "image": "pictures/0.png"}`.
-  `mapping` is 2 (around the shape) or 0 (flat), and `scale` × 25 is the number of repeats
+  `mapping` is 2 (around the shape) or 0 (flat), `scale` × 17 + 1 is the number of repeats (`offset`,
+  optional, shifts it in images)
   across and up. The channels that show it are in `material.material`, as texture references
   with id 4294967295. Objects showing the same image share one entry. Pictures of a library
   preset are read from the library again after opening.

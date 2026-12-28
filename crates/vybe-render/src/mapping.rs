@@ -1,69 +1,111 @@
 //! How a point on an object becomes a point in a texture's space, by Bryce's mapping modes
-//! (`docs/formats/texture.md`, "Mapping scale"). Shared by the viewport's baked textures and
-//! the ray tracer.
+//! (`docs/formats/texture.md`, "Mapping", after @0x55f440). Shared by the viewport's baked
+//! textures and the ray tracer.
 
 use glam::Vec3;
-use vybe_core::material::PICTURE_REPEATS_PER_SCALE;
+use vybe_core::material::picture_repeats;
 use vybe_core::mesh::Primitive;
 use vybe_core::scene::DEFAULT_OBJECT_SCALE;
+use vybe_formats::texture::Texture;
 
-/// Texture-space units per unit of mapping space, before the texture's own scale, by Bryce's
-/// mapping mode. Measured by matching the pattern size of every exactly reproduced texture in
-/// the CD's material previews (a unit sphere); the medians per mode, rounded.
-pub mod mapping_scale {
-    /// Object Space and the modes vybe3d draws like it: per unit of the object's normalised
-    /// coordinates (−1..1 across its widest side).
-    pub const OBJECT: f64 = 0.33;
-    /// World Space and World Top: per unit of a default-sized object's half width, so the
-    /// pattern keeps its size and place in the world whatever the object does.
-    /// Checked against `statue`'s checkered floor: its squares are within 3% of this.
-    pub const WORLD: f64 = 0.5;
-    /// Parametric, drawn in object space (a volume has no surface coordinates).
-    pub const PARAMETRIC: f64 = 0.2;
+/// Bryce's mapping modes (the texture's base block).
+pub mod mode {
+    pub const OBJECT: u32 = 0;
+    pub const WORLD: u32 = 1;
+    pub const PARAMETRIC: u32 = 2;
+    pub const PARAMETRIC_SCALED: u32 = 3;
+    pub const WORLD_TOP: u32 = 4;
+    pub const SPHERICAL: u32 = 5;
+    pub const CYLINDRICAL: u32 = 6;
+    /// Longitude and latitude of the surface normal.
+    pub const NORMAL: u32 = 7;
+    /// A point thrown about by noise.
+    pub const RANDOM: u32 = 8;
+    pub const OBJECT_TOP: u32 = 9;
+    pub const OBJECT_FRONT: u32 = 10;
 }
 
-/// Bryce's mapping modes (the texture's base block) that are measured in world units.
+/// What Bryce halves object extents and world units by.
+const HALF: f32 = 0.5;
+
+/// Whether a mapping mode is measured in world units.
 pub fn is_world_mapping(mapping: u32) -> bool {
-    matches!(mapping, 1 | 4)
+    matches!(mapping, mode::WORLD | mode::WORLD_TOP)
 }
 
-/// How an object-space point turns into mapping space: `(point − origin) · units`.
+/// How an object-space point (a world point for world mappings) turns into mapping space.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MappingSpace {
-    pub origin: Vec3,
-    pub units: Vec3,
+    mapping: u32,
+    bounds: (Vec3, Vec3),
+    /// The basic shape, whose surface Parametric follows.
+    shape: Option<Primitive>,
+    /// The object's size in Bryce units, for Parametric Scaled.
+    size: Vec3,
 }
 
 impl MappingSpace {
     /// The space for Bryce `mapping` mode on an object with these object-space bounds. World
     /// mappings ignore the object: give them world points.
-    pub fn new(mapping: u32, (min, max): (Vec3, Vec3)) -> Self {
-        if is_world_mapping(mapping) {
-            // Bryce's world is left-handed, so its z runs the other way.
-            let k = mapping_scale::WORLD as f32 / DEFAULT_OBJECT_SCALE;
-            return Self {
-                origin: Vec3::ZERO,
-                units: Vec3::new(k, k, -k),
-            };
-        }
-        let k = match mapping {
-            2 | 3 => mapping_scale::PARAMETRIC,
-            _ => mapping_scale::OBJECT,
-        };
-        let half = ((max - min).max_element() * 0.5).max(1e-6);
+    pub fn new(mapping: u32, bounds: (Vec3, Vec3)) -> Self {
         Self {
-            origin: (min + max) * 0.5,
-            units: Vec3::splat(k as f32 / half),
+            mapping,
+            bounds,
+            shape: None,
+            size: Vec3::ONE,
         }
     }
-}
 
-impl MappingSpace {
+    /// The same space on an object of this `shape` and object scale.
+    pub fn on(mut self, shape: Option<Primitive>, object_scale: Vec3) -> Self {
+        self.shape = shape;
+        self.size = object_scale.abs() / DEFAULT_OBJECT_SCALE;
+        self
+    }
+
+    /// Where `p` is in mapping space, before the texture's own scale.
+    fn map(&self, p: Vec3) -> Vec3 {
+        let (min, max) = self.bounds;
+        // Bryce's world is left-handed, so its z runs the other way.
+        let bryce = Vec3::new(p.x, p.y, -p.z);
+        let world = bryce / DEFAULT_OBJECT_SCALE * HALF;
+        match self.mapping {
+            mode::WORLD => world,
+            mode::WORLD_TOP => Vec3::new(world.x, world.z, world.z),
+            mode::PARAMETRIC | mode::PARAMETRIC_SCALED | mode::SPHERICAL | mode::CYLINDRICAL => {
+                let kind = match self.mapping {
+                    mode::SPHERICAL => PictureWrap::Sphere,
+                    mode::CYLINDRICAL => PictureWrap::Cylinder,
+                    _ => PictureWrap::around(self.shape),
+                };
+                let center = (min + max) * 0.5;
+                let half = ((max - min) * 0.5).max(Vec3::splat(1e-6));
+                let (u, v) = surface_uv(kind, (p - center) / half);
+                let uv = Vec3::new(u, v, 1.0);
+                if self.mapping == mode::PARAMETRIC_SCALED {
+                    uv * self.size * HALF
+                } else {
+                    uv
+                }
+            }
+            // Object Space, and the modes vybe3d draws like it: each axis over the object's
+            // extent along it, from the object's origin.
+            _ => {
+                let extent = max - min;
+                bryce / Vec3::from_array(extent.to_array().map(|e| if e > 0.0 { e } else { 1.0 }))
+            }
+        }
+    }
+
     /// Turns a texture's bump gradient, found along the mapping's axes, to run along the
     /// points': a mirrored axis mirrors its slope too.
     pub fn orient(&self, gradient: &mut [f64; 3]) {
-        for (g, units) in gradient.iter_mut().zip(self.units.to_array()) {
-            *g *= f64::from(units.signum());
+        match self.mapping {
+            mode::WORLD_TOP => {
+                *gradient = [gradient[0], 0.0, -(gradient[1] + gradient[2])];
+            }
+            mode::PARAMETRIC | mode::PARAMETRIC_SCALED | mode::SPHERICAL | mode::CYLINDRICAL => {}
+            _ => gradient[2] = -gradient[2],
         }
     }
 }
@@ -83,13 +125,15 @@ pub fn bounds(points: &[Vec3]) -> (Vec3, Vec3) {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PictureFrame {
     pub kind: PictureWrap,
-    /// An object-space point becomes `n = (p − center) · inverse_half`.
+    /// A point becomes `n = (p − center) · inverse_half`.
     pub center: Vec3,
     pub inverse_half: Vec3,
-    /// For projections: the image coordinate is `n · 0.5 + offset`.
-    pub offset: f32,
+    /// For projections: the image coordinate is `(n · 0.5 + offset) · repeats`.
+    pub offset: [f32; 2],
     /// Images across (u) and up (v).
     pub repeats: [f32; 2],
+    /// Laid out in the world: the ray tracer gives it world points.
+    pub world: bool,
 }
 
 /// Parametric pictures wrap the shape's surface; other mappings project from one side. The
@@ -106,111 +150,118 @@ pub enum PictureWrap {
     Flat = 3,
     /// Projected along z.
     Front = 4,
-    /// Projected from above, for flat objects.
+    /// Projected from above.
     Top = 5,
 }
 
-/// An object flatter than this (height over width) is projected on from above.
-const FLAT_OBJECT: f32 = 1e-3;
+impl PictureWrap {
+    /// The way a shape's surface is wrapped.
+    fn around(shape: Option<Primitive>) -> Self {
+        match shape {
+            Some(Primitive::Sphere) => Self::Sphere,
+            Some(Primitive::Cube) => Self::Cube,
+            Some(Primitive::Disc | Primitive::Square) => Self::Flat,
+            _ => Self::Cylinder,
+        }
+    }
+}
 
 impl PictureFrame {
-    /// For a picture with Bryce `mapping` mode and `scale` on an object of this `shape` (`None`:
-    /// not a basic shape) with these object-space bounds and object scale. `plane` marks an
-    /// infinite plane, which tiles the picture over the world.
+    /// For a picture with Bryce `mapping` mode, `scale` and `shift` on an object of this
+    /// `shape` (`None`: not a basic shape) with these object-space bounds and object scale.
+    /// `plane` marks an infinite plane, which tiles the picture over the world.
     pub fn new(
         mapping: u32,
         scale: [f64; 3],
+        shift: [f64; 3],
         shape: Option<Primitive>,
         (min, max): (Vec3, Vec3),
         object_scale: Vec3,
         plane: bool,
     ) -> Self {
-        let center = (min + max) * 0.5;
+        let finite = |v: f64| if v.is_finite() { v } else { 0.0 };
+        let repeats = [scale[0], scale[1]].map(|s| picture_repeats(finite(s)) as f32);
+        let shift = [shift[0], shift[1]].map(|s| finite(s) as f32);
         let half = ((max - min) * 0.5).max(Vec3::splat(1e-6));
-        // A zero scale shows the image once.
-        let repeats = [scale[0], scale[1]].map(|s| match s {
-            s if s.is_finite() && s != 0.0 => (s * PICTURE_REPEATS_PER_SCALE) as f32,
-            _ => 1.0,
-        });
+        let size = object_scale.abs().max(Vec3::splat(1e-6)) / DEFAULT_OBJECT_SCALE;
+        // `offset` is applied before the repeats.
+        let offset = |base: [f32; 2]| {
+            [0, 1].map(|i| {
+                if repeats[i] == 0.0 {
+                    0.0
+                } else {
+                    (base[i] + shift[i]) / repeats[i]
+                }
+            })
+        };
+        let projected = |kind, inverse_half: Vec3, base: [f32; 2], world| Self {
+            kind,
+            center: Vec3::ZERO,
+            inverse_half,
+            offset: offset(base),
+            repeats,
+            world,
+        };
         if plane || is_world_mapping(mapping) {
-            // In the world's units: half a default-sized object's width each way per repeat.
-            let units = object_scale.abs().max(Vec3::splat(1e-6)) / DEFAULT_OBJECT_SCALE
-                * mapping_scale::WORLD as f32;
-            return Self {
-                kind: if plane {
-                    PictureWrap::Top
-                } else {
-                    PictureWrap::Front
-                },
-                center: Vec3::ZERO,
-                inverse_half: if plane {
-                    Vec3::splat(1.0 / DEFAULT_OBJECT_SCALE)
-                } else {
-                    units
-                },
-                offset: 0.0,
-                repeats,
-            };
-        }
-        if matches!(mapping, 2 | 3) {
-            let kind = match shape {
-                Some(Primitive::Sphere) => PictureWrap::Sphere,
-                Some(Primitive::Cube) => PictureWrap::Cube,
-                Some(Primitive::Disc | Primitive::Square) => PictureWrap::Flat,
-                _ => PictureWrap::Cylinder,
-            };
-            return Self {
-                kind,
-                center,
-                inverse_half: half.recip(),
-                offset: 0.5,
-                repeats,
-            };
-        }
-        Self {
-            kind: if half.y < half.x.max(half.z) * FLAT_OBJECT {
+            let kind = if plane || mapping == mode::WORLD_TOP {
                 PictureWrap::Top
             } else {
                 PictureWrap::Front
-            },
-            center,
-            inverse_half: Vec3::splat(1.0 / half.max_element()),
-            offset: 0.5,
-            repeats,
+            };
+            // Without a world point (the viewport) the object's size stands in for it.
+            let units = if plane { Vec3::ONE } else { size };
+            // Bryce turns a World Space picture's v over.
+            let flip = if kind == PictureWrap::Front {
+                -1.0
+            } else {
+                1.0
+            };
+            return projected(kind, units * Vec3::new(1.0, flip, 1.0), [0.0; 2], true);
+        }
+        match mapping {
+            mode::PARAMETRIC | mode::PARAMETRIC_SCALED | mode::SPHERICAL | mode::CYLINDRICAL => {
+                let kind = match mapping {
+                    mode::SPHERICAL => PictureWrap::Sphere,
+                    mode::CYLINDRICAL => PictureWrap::Cylinder,
+                    _ => PictureWrap::around(shape),
+                };
+                let repeats = if mapping == mode::PARAMETRIC_SCALED {
+                    [repeats[0] * size.x * HALF, repeats[1] * size.y * HALF]
+                } else {
+                    repeats
+                };
+                Self {
+                    kind,
+                    center: (min + max) * 0.5,
+                    inverse_half: half.recip(),
+                    offset: offset([0.0; 2]),
+                    repeats,
+                    world: false,
+                }
+            }
+            mode::OBJECT_TOP => projected(PictureWrap::Top, half.recip(), [0.5; 2], false),
+            mode::OBJECT_FRONT => projected(PictureWrap::Front, half.recip(), [0.5; 2], false),
+            // Object Space lays pictures on from above.
+            _ => projected(PictureWrap::Top, half.recip(), [0.0; 2], false),
         }
     }
 
-    /// Where object-space point `p` falls, in images: `u` to the right, `v` upwards.
-    pub fn uv(&self, p: Vec3) -> (f64, f64) {
-        let n = (p - self.center) * self.inverse_half;
-        // Starts a quarter turn round, which puts the Earth scene's continents where Bryce has
-        // them.
-        let around = (n.x.atan2(n.z) / std::f32::consts::TAU + 0.75).fract();
-        let unit = |v: f32| (v + 1.0) * 0.5;
-        // Caps and the top of a torus sit exactly on the image's edge, where filtering would
-        // blend it with the opposite edge.
-        let inside = |v: f32| v.clamp(PICTURE_EDGE, 1.0 - PICTURE_EDGE);
+    /// Where a surface point falls, in images: `u` to the right, `v` upwards. The point is
+    /// given in object and in world space.
+    pub fn uv(&self, local: Vec3, world: Vec3) -> (f64, f64) {
+        let n = if self.world {
+            // One unit of `n` is half a default-sized object.
+            world / DEFAULT_OBJECT_SCALE * Vec3::new(1.0, self.inverse_half.y.signum(), 1.0)
+        } else {
+            (local - self.center) * self.inverse_half
+        };
         let (u, v) = match self.kind {
-            PictureWrap::Sphere => (
-                around,
-                inside(n.y.atan2(n.x.hypot(n.z)) / std::f32::consts::PI + 0.5),
-            ),
-            PictureWrap::Cylinder => (around, inside(unit(n.y))),
-            // Each face reads the right way round seen from outside; the top with its back
-            // edge (−z) up.
-            PictureWrap::Cube => {
-                let a = n.abs();
-                if a.y >= a.x && a.y >= a.z {
-                    (unit(n.x), unit(-n.z * n.y.signum()))
-                } else if a.x >= a.z {
-                    (unit(-n.z * n.x.signum()), unit(n.y))
-                } else {
-                    (unit(n.x * n.z.signum()), unit(n.y))
-                }
+            PictureWrap::Front => (n.x * 0.5 + self.offset[0], n.y * 0.5 + self.offset[1]),
+            PictureWrap::Top => (n.x * 0.5 + self.offset[0], -n.z * 0.5 + self.offset[1]),
+            wrap => {
+                let (u, v) = surface_uv(wrap, n);
+                (u + self.offset[0], v + self.offset[1])
             }
-            PictureWrap::Flat => (unit(n.x), unit(-n.z)),
-            PictureWrap::Front => (n.x * 0.5 + self.offset, n.y * 0.5 + self.offset),
-            PictureWrap::Top => (n.x * 0.5 + self.offset, -n.z * 0.5 + self.offset),
         };
         (
             f64::from(u * self.repeats[0]),
@@ -219,19 +270,58 @@ impl PictureFrame {
     }
 }
 
+/// The surface coordinates (0..1 each way) of a point `n` of a shape spanning −1..1.
+fn surface_uv(wrap: PictureWrap, n: Vec3) -> (f32, f32) {
+    // Starts a quarter turn round, which puts the Earth scene's continents where Bryce has
+    // them.
+    let around = (n.x.atan2(n.z) / std::f32::consts::TAU + 0.75).fract();
+    let unit = |v: f32| (v + 1.0) * 0.5;
+    // Caps and the top of a torus sit exactly on the image's edge, where filtering would
+    // blend it with the opposite edge.
+    let inside = |v: f32| v.clamp(PICTURE_EDGE, 1.0 - PICTURE_EDGE);
+    match wrap {
+        PictureWrap::Sphere => (
+            around,
+            inside(n.y.atan2(n.x.hypot(n.z)) / std::f32::consts::PI + 0.5),
+        ),
+        PictureWrap::Cylinder => (around, inside(unit(n.y))),
+        // Each face reads the right way round seen from outside; the top with its back
+        // edge (−z) up.
+        PictureWrap::Cube => {
+            let a = n.abs();
+            if a.y >= a.x && a.y >= a.z {
+                (unit(n.x), unit(-n.z * n.y.signum()))
+            } else if a.x >= a.z {
+                (unit(-n.z * n.x.signum()), unit(n.y))
+            } else {
+                (unit(n.x * n.z.signum()), unit(n.y))
+            }
+        }
+        PictureWrap::Flat => (unit(n.x), unit(-n.z)),
+        PictureWrap::Front => (unit(n.x), unit(n.y)),
+        PictureWrap::Top => (unit(n.x), unit(-n.z)),
+    }
+}
+
 /// How far inside the image's top and bottom edges wrapped pictures stay.
 const PICTURE_EDGE: f32 = 1.0 / 512.0;
 
-/// Where an object-space point falls in texture space: into mapping space, then scaled by the
-/// texture's base-block scale.
-pub fn texture_point(p: Vec3, space: &MappingSpace, scale: [f64; 3]) -> [f64; 3] {
-    let m = (p - space.origin) * space.units;
-    let s = scale.map(|v| if v.is_finite() && v != 0.0 { v } else { 1.0 });
-    [
-        f64::from(m.x) * s[0],
-        f64::from(m.y) * s[1],
-        f64::from(m.z) * s[2],
-    ]
+/// Where an object-space point falls in texture space: into mapping space, then placed by the
+/// texture's base block ([`Texture::place`]).
+pub fn texture_point(p: Vec3, space: &MappingSpace, texture: &Texture) -> [f64; 3] {
+    texture.place(space.map(p).to_array().map(f64::from))
+}
+
+/// Where the mapping of mode [`mode::NORMAL`] puts an object-space normal: its longitude
+/// (−¼ to ¾ of a turn) and latitude (0 pointing down, 1 up), in Bryce's left-handed axes.
+pub fn normal_point(normal: Vec3) -> Vec3 {
+    let n = normal.normalize_or(Vec3::Y);
+    let mut turn = (-n.x).atan2(-n.z) / std::f32::consts::TAU;
+    if turn < -0.25 {
+        turn += 1.0;
+    }
+    let up = 1.0 - n.y.clamp(-1.0, 1.0).acos() / std::f32::consts::PI;
+    Vec3::new(turn, up, 1.0)
 }
 
 #[cfg(test)]
@@ -253,21 +343,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn object_space_is_normalised_by_the_widest_side() {
-        let b = (Vec3::new(-10.0, 0.0, -1.0), Vec3::new(10.0, 2.0, 1.0));
-        let space = MappingSpace::new(0, b);
-        let p = texture_point(Vec3::new(10.0, 1.0, 0.0), &space, [2.0, 1.0, 0.0]);
-        assert!((p[0] - 2.0 * mapping_scale::OBJECT).abs() < 1e-6);
-        assert_eq!(&p[1..], &[0.0, 0.0], "centred; a zero scale counts as 1");
-        // The same shape at another size gets the same pattern.
-        let small = MappingSpace::new(0, (b.0 / 10.0, b.1 / 10.0));
-        let q = texture_point(Vec3::new(1.0, 0.1, 0.0), &small, [2.0, 1.0, 0.0]);
-        assert!((q[0] - p[0]).abs() < 1e-6);
-        // Parametric is drawn the same way at its own scale; unknown modes like Object Space.
-        let par = MappingSpace::new(2, b);
-        assert!((par.units.x * 10.0 - mapping_scale::PARAMETRIC as f32).abs() < 1e-6);
-        assert_eq!(MappingSpace::new(99, b), space);
+    fn by(scale: [f64; 3]) -> Texture {
+        Texture {
+            scale,
+            ..Default::default()
+        }
+    }
+
+    fn near(got: [f64; 3], want: [f64; 3]) -> bool {
+        got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-5)
     }
 
     fn close(a: (f64, f64), b: (f64, f64)) -> bool {
@@ -275,11 +359,84 @@ mod tests {
     }
 
     #[test]
-    fn parametric_pictures_wrap_by_shape() {
+    fn object_space_divides_each_axis_by_the_extent() {
+        let b = (Vec3::new(-10.0, 0.0, -1.0), Vec3::new(10.0, 2.0, 1.0));
+        let space = MappingSpace::new(mode::OBJECT, b);
+        let p = texture_point(Vec3::new(10.0, 1.0, 1.0), &space, &by([2.0, 1.0, 0.0]));
+        // z runs the other way, and a zero scale counts as 1.
+        assert!(near(p, [1.0, 0.5, -0.5]), "{p:?}");
+        // The same shape at another size gets the same pattern.
+        let small = MappingSpace::new(mode::OBJECT, (b.0 / 10.0, b.1 / 10.0));
+        let q = texture_point(Vec3::new(1.0, 0.1, 0.1), &small, &by([2.0, 1.0, 0.0]));
+        assert!(near(q, p), "{q:?}");
+        // A flat shape doesn't divide by nothing; unknown modes are Object Space.
+        let flat = (Vec3::new(-1.0, 0.0, -1.0), Vec3::new(1.0, 0.0, 1.0));
+        let f = texture_point(Vec3::X, &MappingSpace::new(99, flat), &by([1.0; 3]));
+        assert!(near(f, [0.5, 0.0, 0.0]), "{f:?}");
+    }
+
+    #[test]
+    fn parametric_follows_the_surface() {
         let b = (Vec3::splat(-1.0), Vec3::splat(1.0));
-        // One image across the surface.
-        let one = [1.0 / PICTURE_REPEATS_PER_SCALE; 3];
-        let at = |shape, p| PictureFrame::new(2, one, Some(shape), b, Vec3::ONE, false).uv(p);
+        let space = MappingSpace::new(mode::PARAMETRIC, b).on(Some(Primitive::Sphere), Vec3::ONE);
+        let p = texture_point(Vec3::Z, &space, &by([2.0, 4.0, 3.0]));
+        assert!(near(p, [1.5, 2.0, 3.0]), "{p:?}");
+        // Scaled grows the pattern's count with the object.
+        let size = Vec3::splat(DEFAULT_OBJECT_SCALE * 4.0);
+        let scaled =
+            MappingSpace::new(mode::PARAMETRIC_SCALED, b).on(Some(Primitive::Sphere), size);
+        let q = texture_point(Vec3::Z, &scaled, &by([2.0, 4.0, 3.0]));
+        assert!(near(q, [3.0, 4.0, 6.0]), "{q:?}");
+    }
+
+    #[test]
+    fn normal_mapping_is_the_normals_longitude_and_latitude() {
+        let at = |n: Vec3| normal_point(n);
+        assert!((at(Vec3::Y).y - 1.0).abs() < 1e-6);
+        assert!(at(Vec3::NEG_Y).y.abs() < 1e-6);
+        // Bryce's z runs the other way from ours.
+        assert!((at(Vec3::NEG_Z) - Vec3::new(0.0, 0.5, 1.0)).length() < 1e-6);
+        assert!((at(Vec3::NEG_X).x - 0.25).abs() < 1e-6);
+        assert!((at(Vec3::Z).x - 0.5).abs() < 1e-6);
+        assert_eq!(at(Vec3::ZERO), at(Vec3::Y));
+    }
+
+    #[test]
+    fn world_mappings_take_world_points_whatever_the_object() {
+        let b = (Vec3::splat(-1.0), Vec3::splat(1.0));
+        let p = Vec3::new(1.0, 2.0, 3.0) * DEFAULT_OBJECT_SCALE;
+        let world = texture_point(p, &MappingSpace::new(mode::WORLD, b), &by([1.0; 3]));
+        assert!(near(world, [0.5, 1.0, -1.5]), "{world:?}");
+        // From above, height plays no part.
+        let top = texture_point(p, &MappingSpace::new(mode::WORLD_TOP, b), &by([1.0; 3]));
+        assert!(near(top, [0.5, -1.5, -1.5]), "{top:?}");
+    }
+
+    #[test]
+    fn a_mirrored_axis_mirrors_the_bump_slope() {
+        let cube = (Vec3::splat(-1.0), Vec3::splat(1.0));
+        let slope = |mapping| {
+            let mut g = [1.0, 2.0, 3.0];
+            MappingSpace::new(mapping, cube).orient(&mut g);
+            g
+        };
+        assert_eq!(slope(mode::OBJECT), [1.0, 2.0, -3.0]);
+        assert_eq!(slope(mode::WORLD), [1.0, 2.0, -3.0]);
+        assert_eq!(slope(mode::WORLD_TOP), [1.0, 0.0, -5.0]);
+        assert_eq!(slope(mode::PARAMETRIC), [1.0, 2.0, 3.0]);
+    }
+
+    /// The picture frame on a shape spanning −1..1, `repeats` images across.
+    fn frame(mapping: u32, shape: Option<Primitive>, repeats: f64) -> PictureFrame {
+        let b = (Vec3::splat(-1.0), Vec3::splat(1.0));
+        let s = vybe_core::material::picture_scale(repeats);
+        let size = Vec3::splat(DEFAULT_OBJECT_SCALE);
+        PictureFrame::new(mapping, [s; 3], [0.0; 3], shape, b, size, false)
+    }
+
+    #[test]
+    fn parametric_pictures_wrap_by_shape() {
+        let at = |shape, p| frame(mode::PARAMETRIC, Some(shape), 1.0).uv(p, p);
         // Around a sphere or cone, a quarter turn in at +x; up from the bottom.
         assert!(close(at(Primitive::Sphere, Vec3::Z), (0.75, 0.5)));
         let edge = f64::from(PICTURE_EDGE);
@@ -306,72 +463,36 @@ mod tests {
     #[test]
     fn wrapped_pictures_stay_off_the_top_and_bottom_edges() {
         for shape in [Primitive::Sphere, Primitive::Cylinder] {
-            let frame = PictureFrame::new(
-                2,
-                [0.04; 3],
-                Some(shape),
-                (-Vec3::ONE, Vec3::ONE),
-                Vec3::ONE,
-                false,
-            );
+            let frame = frame(mode::PARAMETRIC, Some(shape), 1.0);
             for y in [-1.0, 1.0] {
-                let v = frame.uv(Vec3::new(0.0, y, 0.0)).1;
+                let p = Vec3::new(0.0, y, 0.0);
+                let v = frame.uv(p, p).1;
                 assert!(v > 0.0 && v < 1.0, "{shape:?} at {y}: {v}");
             }
         }
     }
 
     #[test]
-    fn projected_pictures_fill_the_object_once_or_more() {
+    fn projected_pictures_follow_the_mapping() {
+        let at = |mapping, p: Vec3, world| frame(mapping, None, 2.0).uv(p, world);
+        let p = Vec3::new(1.0, 0.5, -1.0);
+        // Object Space: from above, from the object's origin.
+        assert!(close(at(mode::OBJECT, p, Vec3::ZERO), (1.0, 1.0)));
+        // Object Top and Front span the object from edge to edge.
+        assert!(close(at(mode::OBJECT_TOP, p, Vec3::ZERO), (1.5, 1.5)));
+        assert!(close(at(mode::OBJECT_FRONT, p, Vec3::ZERO), (1.5, 1.0)));
+        // World mappings go by the world point, whatever the object.
+        let w = Vec3::new(10.0, 20.0, -30.0);
+        assert!(close(at(mode::WORLD, Vec3::ZERO, w), (1.0, -2.0)));
+        assert!(close(at(mode::WORLD_TOP, Vec3::ZERO, w), (1.0, 3.0)));
+        // The base block's shift is in images.
         let b = (Vec3::splat(-1.0), Vec3::splat(1.0));
-        let scale = [2.0 / PICTURE_REPEATS_PER_SCALE, 0.0, 0.0];
-        let front = PictureFrame::new(0, scale, None, b, Vec3::ONE, false);
-        assert_eq!(
-            (front.kind, front.repeats),
-            (PictureWrap::Front, [2.0, 1.0])
-        );
-        assert!(close(front.uv(Vec3::new(-1.0, -1.0, 0.3)), (0.0, 0.0)));
-        assert!(close(front.uv(Vec3::new(1.0, 1.0, -0.3)), (2.0, 1.0)));
-        // A flat object is covered from above.
-        let flat = (Vec3::new(-1.0, 0.0, -1.0), Vec3::new(1.0, 0.0, 1.0));
-        let top = PictureFrame::new(0, scale, None, flat, Vec3::ONE, false);
-        assert_eq!(top.kind, PictureWrap::Top);
-        assert!(close(top.uv(Vec3::new(1.0, 0.0, -1.0)), (2.0, 1.0)));
-        // World mappings and planes keep their size in the world.
-        let small = PictureFrame::new(1, scale, None, b, Vec3::splat(10.0), false);
-        let big = PictureFrame::new(1, scale, None, b, Vec3::splat(20.0), false);
-        assert!(close(big.uv(Vec3::X), (2.0 * small.uv(Vec3::X).0, 0.0)));
-        let plane = PictureFrame::new(2, scale, None, b, Vec3::ONE, true);
-        assert_eq!(plane.kind, PictureWrap::Top);
-        assert!(close(plane.uv(Vec3::new(10.0, 0.0, -20.0)), (1.0, 1.0)));
+        let moved = PictureFrame::new(0, [0.0; 3], [0.25, 0.0, 0.0], None, b, Vec3::ONE, false);
+        assert!(close(moved.uv(Vec3::ZERO, Vec3::ZERO), (0.25, 0.0)));
         // A box with no size doesn't divide by zero.
         let none = (Vec3::ZERO, Vec3::ZERO);
-        let (u, v) = PictureFrame::new(0, scale, None, none, Vec3::ONE, false).uv(Vec3::ZERO);
+        let (u, v) = PictureFrame::new(0, [f64::NAN; 3], [0.0; 3], None, none, Vec3::ZERO, false)
+            .uv(Vec3::ZERO, Vec3::ZERO);
         assert!(u.is_finite() && v.is_finite());
-    }
-
-    #[test]
-    fn a_mirrored_axis_mirrors_the_bump_slope() {
-        let cube = (Vec3::splat(-1.0), Vec3::splat(1.0));
-        let mut g = [1.0, 2.0, 3.0];
-        MappingSpace::new(0, cube).orient(&mut g);
-        assert_eq!(g, [1.0, 2.0, 3.0]);
-        let world = (0..16).find(|&m| is_world_mapping(m)).unwrap();
-        MappingSpace::new(world, cube).orient(&mut g);
-        assert_eq!(g, [1.0, 2.0, -3.0]);
-    }
-
-    #[test]
-    fn world_space_takes_world_points_whatever_the_object() {
-        let b = (Vec3::splat(-1.0), Vec3::splat(1.0));
-        let space = MappingSpace::new(1, b);
-        // One default object's width from the origin, and z the other way, as in Bryce.
-        let p = texture_point(Vec3::splat(DEFAULT_OBJECT_SCALE), &space, [1.0; 3]);
-        let k = mapping_scale::WORLD;
-        for (got, want) in p.into_iter().zip([k, k, -k]) {
-            assert!((got - want).abs() < 1e-6, "{p:?}");
-        }
-        let elsewhere = (Vec3::splat(5.0), Vec3::splat(9.0));
-        assert_eq!(MappingSpace::new(4, elsewhere), space);
     }
 }
