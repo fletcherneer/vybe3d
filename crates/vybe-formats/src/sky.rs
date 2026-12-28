@@ -113,6 +113,12 @@ pub mod flag {
     pub const SUN_LINKED_TO_VIEW: u32 = 0x200;
     /// The sun looks bigger the lower it is.
     pub const SUN_GROWS_LOW: u32 = 0x10_0000;
+    /// Coloured rings around the sun and moon; the second, wider one on top of the first.
+    pub const RINGS: u32 = 0x1_0000;
+    pub const SECOND_RING: u32 = 0x200_0000;
+    /// The moon shows its picture, and a phase.
+    pub const MOON_PICTURE: u32 = 0x2_0000;
+    pub const MOON_PHASE: u32 = 0x4_0000;
     /// Haze and fog are drawn (and neither of the two bits below is set).
     pub const HAZE: u32 = 0x80;
     pub const HAZE_OFF: u32 = 0x400 | 0x800;

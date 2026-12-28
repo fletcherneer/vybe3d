@@ -2,6 +2,7 @@
 //! (`.mat`).
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use vybe_ccmf::CcmfFile;
 use vybe_core::plane::PlaneKind;
@@ -190,6 +191,16 @@ pub fn load_texture_tables(dir: &Path) -> Option<vybe_materials::Tables> {
     vybe_formats::pe::bryce_texture_tables(&exe)
         .ok()
         .map(|t| vybe_materials::Tables::from_bryce(&t))
+}
+
+/// Where the imported program files keep the moon's picture.
+const MOON_FILE: &str = "prog/Data/moonimage.dat";
+
+/// Bryce's picture of the moon, from the user's own copy in the library.
+pub fn load_moon(dir: &Path) -> Option<Arc<vybe_formats::preview::Preview>> {
+    let data = std::fs::read(dir.join(MOON_FILE)).ok()?;
+    let file = vybe_ccmf::CcmfFile::parse(data).ok()?;
+    vybe_formats::picture::moon_image(&file).ok().map(Arc::new)
 }
 
 /// The value of a `--flag value` command-line option.
@@ -655,6 +666,16 @@ mod tests {
         names.dedup();
         assert_eq!(names.len(), libs.len(), "library names are unique");
         assert!(libs.iter().map(|l| l.presets.len()).sum::<usize>() >= 748);
+    }
+
+    #[test]
+    fn a_missing_or_damaged_moon_picture_is_left_out() {
+        let dir = std::env::temp_dir().join(format!("vybe-moon-{}", std::process::id()));
+        assert!(load_moon(&dir).is_none(), "no library");
+        std::fs::create_dir_all(dir.join("prog/Data")).unwrap();
+        std::fs::write(dir.join(MOON_FILE), b"not a picture").unwrap();
+        assert!(load_moon(&dir).is_none());
+        std::fs::remove_file(dir.join(MOON_FILE)).unwrap();
     }
 
     #[test]

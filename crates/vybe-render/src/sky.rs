@@ -11,6 +11,8 @@ use vybe_formats::sky::{Sky, SkyMode, flag, hls};
 use vybe_formats::texture::Texture;
 use vybe_materials::{Env, Tables, TextureEval};
 
+use crate::moon::{Moon, Rings};
+
 /// A rough zenith and horizon colour for the sky's mode, for the light surfaces get from the
 /// sky. (The sky itself is drawn by [`Background`].) Darker mode differs mainly near the
 /// horizon.
@@ -72,6 +74,10 @@ pub struct Background {
     /// to `zenith`.
     pub glow: Option<Glow>,
     pub clouds: Option<Clouds>,
+    /// Up once the sun is down.
+    pub moon: Option<Moon>,
+    /// Around the sun.
+    pub rings: Option<Rings>,
 }
 
 /// Texture-space units per Bryce unit of a cloud sheet, for a cloud frequency of 1.
@@ -353,6 +359,8 @@ impl Default for Background {
             sun_halo: Vec3::new(1.0, 0.9, 0.7),
             glow: None,
             clouds: None,
+            moon: None,
+            rings: None,
         }
     }
 }
@@ -401,6 +409,8 @@ impl Background {
             tint: (s.link_color_blend * s.link_value_blend) as f32,
             sun_disc: v(sky.sun.disc_color),
             sun_halo: v(sky.sun.halo_color),
+            moon: glow.and_then(|_| Moon::new(sky, v(zenith), v(horizon))),
+            rings: glow.and_then(|_| Rings::new(sky)),
             glow,
             clouds: None,
         }
@@ -461,6 +471,9 @@ impl Background {
         let low = (1.0 - d.y.abs()).clamp(0.0, 1.0);
         let mut c = self.zenith.lerp(self.horizon, (hazy * low * low).min(1.0));
         c = c.lerp(glow.color, toward.powf(glow.exponent));
+        if let Some(rings) = &self.rings {
+            c = rings.over(c, d.dot(self.sun_dir), self.sun_disc, 1.0);
+        }
         if d.dot(self.sun_dir) < glow.sun_radius.cos().min(DISC_MIN_COS) {
             c = c.lerp(self.sun_disc, (toward * toward).powf(HALO_EXPONENT));
         } else {
@@ -471,7 +484,11 @@ impl Background {
         let e = self.sun_dir.y;
         let weight = (1.0 - toward).powf(2.0 * glow.exponent)
             * (-OPPOSITE_FADE * self.zenith.max_element()).exp();
-        c.lerp(Vec3::new(-0.5 * e, -0.5 * e, -0.625 * e), weight)
+        c = c.lerp(Vec3::new(-0.5 * e, -0.5 * e, -0.625 * e), weight);
+        match &self.moon {
+            Some(moon) => moon.over(c, d),
+            None => c,
+        }
     }
 
     /// The sky seen from `eye` along the unit direction `d`.

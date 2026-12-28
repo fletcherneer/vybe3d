@@ -58,8 +58,9 @@ What works today:
   it solid), and light-beam materials show shafts of light from the sun and visible lamps. Esc goes back to the live view. Tested against Bryce's own material previews
   and close to most of them. Radial lights and spotlights from Bryce scenes light the render
   (vybe3d can't add lights itself yet). Cloud layers use the sky's own cloud textures, and cast shadows where the sky says to. The sky, haze
-  and fog follow Bryce's formulas; its moon and sun rings, soft
-  shadows and blurred reflections aren't done yet
+  and fog follow Bryce's formulas, with its moon (using the
+  picture from your CD) and the rings around the sun and moon. Stars, soft shadows and blurred
+  reflections aren't done yet
 - **Material Lab:** edit every channel of an object's material (colours, shine, reflection,
   transparency, bumps, volume settings), choose which channels a texture drives, and watch a
   ray traced preview. Your changes are saved in the project
@@ -91,7 +92,7 @@ Still to come, roughly in this order:
 - Saving your own materials to the library, and the rest of the texture editor
 - The other volume material (shapes cut from solid textures)
 - The rest of the Terrain Editor: zooming into part of a map, colour mapping and animation
-- The rest of the renderer: the moon and sun rings, lights, soft shadows, anti-aliasing options
+- The rest of the renderer: stars, lights, soft shadows, anti-aliasing options
 - Animation and video export
 - macOS and Windows builds
 

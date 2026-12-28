@@ -75,6 +75,8 @@ pub struct Library {
     pub terrain_thumbs: thumbs::AssetThumbs,
     /// Material textures baked for the viewport.
     pub textures: textures::TextureBakes,
+    /// Bryce's picture of the moon, for renders.
+    pub moon: Option<std::sync::Arc<vybe_formats::preview::Preview>>,
 }
 
 impl Library {
@@ -334,6 +336,7 @@ impl App {
         let tables = dir.as_deref().and_then(library::load_texture_tables);
         // The scene's sky refers to its preset by name, so it stays linked across reloads.
         self.library = Library {
+            moon: dir.as_deref().and_then(library::load_moon),
             textures: textures::TextureBakes::new(
                 tables.unwrap_or_else(vybe_materials::Tables::fallback),
             ),

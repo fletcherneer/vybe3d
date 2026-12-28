@@ -104,6 +104,20 @@ pub(crate) fn load(
     }))
 }
 
+/// The resource id of the moon's picture in `moonimage.dat` (the file's other picture is a
+/// joke one).
+const MOON_IMAGE: u32 = 0x44c;
+
+/// The picture Bryce shows on the moon, from its `moonimage.dat`.
+pub fn moon_image(file: &CcmfFile) -> Result<Preview> {
+    let missing = Error::Preview("no moon picture");
+    let resources = file.resources()?;
+    let Some(r) = resources.iter().find(|r| r.id == MOON_IMAGE) else {
+        return Err(missing);
+    };
+    decode_image(&file.resource_data(r)?, &file.entry(r.aux_entry)?)
+}
+
 /// Decodes a `C3dCImage`: `header` is the resource's second entry (always big-endian), `data`
 /// its payload, an `rle2` stream like the previews'. The preview's mask is the alpha channel.
 pub fn decode_image(data: &[u8], header: &[u8]) -> Result<Preview> {

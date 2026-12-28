@@ -223,6 +223,11 @@ fn renders_match_bryces_renders_of_the_cd_scenes() {
     let tables = Arc::new(Tables::from_bryce(
         &vybe_formats::pe::bryce_texture_tables(&exe).unwrap(),
     ));
+    let moon = std::fs::read(root.join("re/extracted/prog/Data/moonimage.dat"))
+        .ok()
+        .and_then(|d| vybe_ccmf::CcmfFile::parse(d).ok())
+        .and_then(|f| vybe_formats::picture::moon_image(&f).ok())
+        .map(Arc::new);
     let report = std::env::var_os("VYBE_SCENE_REPORT").map(PathBuf::from);
     let settings = Settings {
         samples: if report.is_some() { 2 } else { 1 },
@@ -255,7 +260,7 @@ fn renders_match_bryces_renders_of_the_cd_scenes() {
             None => halve(w, h, &rgb),
         };
         let lookup = |m: &ObjectMaterial, id: u32| m.texture(id).cloned();
-        let rs = RenderScene::new(&opened.scene, &lookup, tables.clone());
+        let rs = RenderScene::new(&opened.scene, &lookup, tables.clone()).with_moon(moon.clone());
         let ours = render(&rs, &camera, (theirs.width, theirs.height), &settings);
         let e = error(&ours, &theirs);
         assert!(e.is_finite());

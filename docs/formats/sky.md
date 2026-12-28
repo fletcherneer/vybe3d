@@ -58,7 +58,9 @@ The sky block starts at 0x108 with `u32 version = 2` and `u32 flags`. Offsets be
 | 0x100 | adds a sky light to object lighting (see *The light on objects*) | @0x5e2680 (object lighting) |
 | 0x200 | sun linked to the camera view | @0x58ef90 |
 | 0x1000 | the clouds cast shadows (see *Cloud shadows*) | @0x594130 |
-| 0x8000, 0x10000, 0x20000, 0x40000, 0x400000, 0x2000000 | tested by the sky code (0x40000 involves the wind direction) but not identified yet | |
+| 0x8000 | stars, when their textures are there (not drawn yet) | @0x5913c0 |
+| 0x10000 / 0x2000000 | rings around the sun and moon; the second, wider one too | @0x5913c0 |
+| 0x20000 / 0x40000 | the moon shows its picture / a phase | @0x5913c0 |
 | 17, 26, 28, 29 | occasionally set in CD files, never seen tested | |
 
 **Colour roles.** Here is what the UI controls map to (user guide ch. 6):
@@ -97,8 +99,31 @@ h = clamp(0.2·haze amount, 0, 1) (0 when haze is off):
 5. Opposite the sun, blend towards (−½e, −½e, −0.625e) by
    (1 − f)^2p · e^(−10·brightest sky colour channel).
 
-Clouds go over this, then haze and fog. Not implemented: the moon (0x8000) and the rings
-around the sun and moon (0x10000, 0x2000000).
+Clouds go over this, then haze and fog.
+
+**Rings** (flag 0x10000) are drawn around the sun before its disc, and around the moon. With
+*c* the cosine of the angle from the light, θ the ring's angle and *R* its width (f64 0x2f0 at
+22°, f64 0x2f8 at 46° with flag 0x2000000 too), a ring covers cos(θ + 0.8R) < c < cos(θ − 0.2R).
+Its colour is HLS(h, ½, ½), h going from 0 to 1 across it, blended 0.95 of the way to the
+light's colour; it shows by (1 − distance from cos θ, as a share of that side) ×
+RingInt (f64 0x2e8) × 0.9 (46°: 0.06), and for the moon × its strength below.
+
+**The moon** is opposite a sun below the horizon, coloured (0.5, 0.5, 0.625) × −e. Its
+strength is e^(−10·brightest sky colour channel). After the opposite-the-sun blend:
+
+1. Its rings.
+2. A halo adds (moon colour + (0.055, 0.066, 0.125)) × ((d·m + 1)/2)^120 × strength.
+3. The disc's angular radius *r* is 1.8° × *b* (as for the sun). Inside it, with flag 0x20000
+   the disc is (sky + 0.305·T) × ((texel − 28) × 0.55 + 148.3)/255, T going from white towards
+   the horizon glow by |d.y|^1.5; without the flag it's sky + 0.305. The picture is image
+   0x44c of `prog/Data/moonimage.dat` (a `C3dCImage`; 0x44d is a joke one). Its coordinates
+   are the direction over d·m, turned into the moon's frame, over tan *r*, taking the middle
+   0.98 of the picture.
+4. With flag 0x40000 the disc blends from the sky to that by
+   (1 − es) · max(0, n·L)^hardness + es: n the normal of a ball, (x, y, −cos(90°·√(x²+y²)))
+   normalised, L = (−cos ta · sin a, −sin ta · sin a, −cos a), a, es, ta and hardness the
+   f64s at 0x2a8, 0x2b0, 0x2b8 and 0x2c0. The strength is then also multiplied by
+   2^(−5.77·a′/180), a′ = min(a, 360 − a), but by no less than es.
 
 ## Cloud shadows (@0x594130)
 With flags 0x1, 0x10 and 0x1000 set and 0x800 clear, a shadow ray that escapes upwards (called

@@ -12,6 +12,7 @@ use vybe_core::scene::Source;
 use vybe_core::scene::{BRYCE_UNIT, Dimming, Light, LightKind, Scene, SceneSky};
 use vybe_formats::material::{Material, Source as ChannelSource, TextureRef};
 use vybe_formats::picture::Picture;
+use vybe_formats::preview::Preview;
 use vybe_formats::sky::{Sky, SkyMode};
 use vybe_formats::texture::Texture;
 use vybe_materials::{Env, Sample, Tables, TextureEval, noise};
@@ -391,6 +392,15 @@ impl RenderScene {
                 .unwrap_or_default(),
             tables,
         }
+    }
+
+    /// Bryce's picture of the moon, from the user's library; without it the moon is a plain
+    /// disc.
+    pub fn with_moon(mut self, picture: Option<Arc<Preview>>) -> Self {
+        if let Some(moon) = self.background.moon.as_mut() {
+            moon.picture = picture;
+        }
+        self
     }
 
     /// Removes the ground plane.

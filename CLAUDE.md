@@ -76,7 +76,8 @@ crates/
                sky (Background with haze, fog, sun and the cloud layers; shared `palette` with the
                viewport, which draws its own simpler clouds), mapping (texture spaces per Bryce
                mapping mode, `MappingSpace`; `PictureFrame` = how pictures wrap, mirrored by
-               scene.wgsl's `picture_uv`: change both together), preview (Bryce's material preview scene, measured).
+               scene.wgsl's `picture_uv`: change both together), preview (Bryce's material preview scene, measured), moon (the moon once the sun is down, and the
+               rings around sun and moon; its picture comes from the user's `prog/Data/moonimage.dat`).
                tests/cd_material_previews.rs renders every standard material preset against Bryce's
                thumbnails (`VYBE_MATERIAL_SHEET=<file.ppm>` writes a comparison sheet);
                tests/cd_scenes.rs renders every CD scene against Bryce's own renders of it in

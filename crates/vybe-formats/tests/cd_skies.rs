@@ -130,3 +130,20 @@ fn atmosphere_off_thumbnails_match_decoded_colour() {
         );
     }
 }
+
+#[test]
+fn the_moon_picture_decodes() {
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../re/extracted/prog/Data");
+    let parse = |name: &str| {
+        let bytes = std::fs::read(data.join(name)).ok()?;
+        Some(vybe_ccmf::CcmfFile::parse(bytes).unwrap())
+    };
+    let (Some(moon), Some(other)) = (parse("moonimage.dat"), parse("menus.dat")) else {
+        eprintln!("skipping: no extracted CD");
+        return;
+    };
+    let picture = vybe_formats::picture::moon_image(&moon).unwrap();
+    assert_eq!((picture.width, picture.height), (256, 256));
+    assert_eq!(picture.rgb.len(), 256 * 256);
+    assert!(vybe_formats::picture::moon_image(&other).is_err());
+}

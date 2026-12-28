@@ -8,6 +8,7 @@
 
 pub mod bvh;
 pub mod mapping;
+pub mod moon;
 pub mod preview;
 pub mod scene;
 pub mod shade;

@@ -152,9 +152,10 @@ impl App {
     pub(crate) fn render_scene(&self) -> impl FnOnce() -> RenderScene + Send + 'static {
         let scene = with_textures(&self.doc.scene, &self.library.materials);
         let tables = self.library.textures.tables();
+        let moon = self.library.moon.clone();
         move || {
             let lookup = |m: &ObjectMaterial, id: u32| m.texture(id).cloned();
-            RenderScene::new(&scene, &lookup, tables)
+            RenderScene::new(&scene, &lookup, tables).with_moon(moon)
         }
     }
 
