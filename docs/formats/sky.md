@@ -194,6 +194,19 @@ moon = min((0.5, 0.5, 0.625)·(−e), (0.374, 0.374, 0.438)):
 **The cumulus sheet** is `lerp(high, horizon, (1 − |d.y|)⁴)` over the sky by its density, where
 *horizon* is the working horizon colour above.
 
+**Animated values.** Bryce renders an animated sky value from its `Sky_e*` track, not from the
+sky record. In copies of `Storm`, changing cover or amplitude in the record changed nothing;
+changing the track keys did. Colour changes in the record did take effect. A track is its own
+resource: byte-order marker, key count at 0x8, keys from 0x94 (scalar keys 0x34 bytes, colour keys
+0x38), each with its time (f64) at +0 and its value at +0x2c. vybe3d reads the record; the two
+agree for `Storm` at its saved time (other scenes not checked).
+
+**Open: the stratus darkening.** Measured in Bryce with copies of `Storm` at one density
+everywhere, step 3 below doesn't hold: brightness relative to d = 1 is 0.72 at 1.5, 0.47 at 2.35,
+0.40 at 3, 0.27 at 4 and 0.05 at 6. A cloud-shaped multiplier, the same at every density, shows too
+(perhaps the bump dimming below). Steps 1 and 2 do match, pattern for pattern. vybe3d still
+implements the steps as read from the code.
+
 **The stratus sheet**, with f = (d·sun + 1)/2 and d the density (at most 4):
 
 1. v₂ = the texture at (u/2, w/2, H), v₃ = at (u, w, H/2) (without the 360.3 shift).

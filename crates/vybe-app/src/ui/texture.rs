@@ -522,9 +522,10 @@ mod tests {
         for i in 0..2 {
             let mut selected = i;
             for _ in 0..3 {
-                let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                     controls(ui, &mut t, &mut selected)
                 });
+                out.textures_delta.clear();
             }
         }
         assert_eq!(t, before);

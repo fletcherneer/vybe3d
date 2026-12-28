@@ -17,3 +17,7 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# The noise kernels wrap 32-bit integers the way the original does.
+[profile.dev.package.vybe-materials]
+overflow-checks = false

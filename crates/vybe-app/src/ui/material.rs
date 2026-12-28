@@ -477,9 +477,10 @@ mod tests {
         let ctx = egui::Context::default();
         let textures = [(TextureRef::Procedural(1), "Wood".to_string())];
         for _ in 0..3 {
-            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 controls(ui, &mut m, &textures)
             });
+            out.textures_delta.clear();
         }
         assert_eq!(m, before);
     }

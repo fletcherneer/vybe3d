@@ -670,7 +670,9 @@ mod glyph_tests {
             &mut used,
         );
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+        ctx.run_ui(egui::RawInput::default(), |_| {})
+            .textures_delta
+            .clear();
         let font = egui::FontId::proportional(14.0);
         used.retain(|(c, _)| !ctx.fonts_mut(|f| f.has_glyph(&font, *c)));
         used.dedup();

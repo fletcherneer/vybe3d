@@ -96,7 +96,7 @@ impl Preview {
             let last = (u64::from(from + len) * small64 / full) as u32 + 1;
             (first..last.min(small)).filter_map(move |p| {
                 let at = ((2 * u64::from(p) + 1) * full / (2 * small64)) as u32;
-                (from..from + len).contains(&at).then_some((p, at - from))
+                (from..from + len).contains(&at).then(|| (p, at - from))
             })
         };
         let [w, h] = self.size;

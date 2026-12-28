@@ -170,6 +170,17 @@ Every feature that is added, changed or removed comes with tests in the same cha
 - The `*.rsrc` files beside CD files are Mac resource forks (Finder type/creator, e.g. `Bbsk`/`Bry3`). They carry no payload we need.
 - The functional spec is `re/extracted/cd/Bryce 3D User Guide/*.pdf`. Ignore DirectX5, the `.acv/.mpd/.uc/.csp/.sbk` driver files, and the third-party installers.
 
+## Current state (2026-12-28)
+- Scene accuracy (`VYBE_SCENE_REPORT`): 47 of 53 CD scenes at 95% or better, mean 97.45. Below:
+  `Storm` 86.6 (low cloud darkening, docs/formats/sky.md), `Et eggs` 88.6 (the Wine reference is the
+  odd one out; the CD's movie agrees with vybe3d, docs/formats/scene.md), `Kairock` 90.3 (rock relief
+  and shadows: next to look at), `sulfur_planet` 92.7 (cloud bands, shaded side), `VLX` 92.9 (light
+  beams), `TheLight` 93.0 (glow inside the sphere too bright).
+- Not done: stars, 3DS/3DMF import, CI.
+- A new computer needs the CD again (`make extract`) and, for reference renders, Bryce under Wine
+  (re/bryce-wine/README.md): none of that is in git.
+- Run tests without `--release` too: overflow and egui checks only happen in debug builds.
+
 ## Conventions
 - Rust edition 2024, stable toolchain. Workspace lints forbid `unsafe_code`, so ask before adding a crate-level exception.
 - Errors: `thiserror` in libraries, `anyhow` in binaries. Parsers must never panic on bad input: bounds-check everything and return errors.

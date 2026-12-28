@@ -377,7 +377,8 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            let _ = ctx.run_ui(input, |ui| theme_picker(ui, &mut choice));
+            let mut out = ctx.run_ui(input, |ui| theme_picker(ui, &mut choice));
+            out.textures_delta.clear();
             choice
         };
         let click = |x: f32| {

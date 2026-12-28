@@ -85,10 +85,12 @@ What works today:
   holes in ray-traced renders; the live view only shows such an object while it's selected. The status line says if anything was left out. A
   project saved from a scene in your library links to its terrains, meshes, textures and
   pictures there; from a scene anywhere else it keeps copies. Most of the CD's example scenes
-  render close to Bryce's own renders of them; a handful still differ visibly
+  render close to Bryce's own renders of them (47 of 53 score 95% or better); a handful still
+  differ visibly
 
 Still to come, roughly in this order:
 
+- Importing 3DS and 3DMF models, which Bryce could
 - Saving your own materials to the library, and the rest of the texture editor
 - The other volume material (shapes cut from solid textures)
 - The rest of the Terrain Editor: zooming into part of a map, colour mapping and animation

@@ -99,6 +99,9 @@ for _ in $(seq 20); do save=$(xdotool search --onlyvisible --name '^Save As$' 2>
 [ -n "$save" ] || fail "the Save As window didn't open"
 xdotool windowactivate --sync "$save" 2>/dev/null || true
 xdotool type --delay 10 "$(winpath "$out")"; xdotool key Return
+# It sometimes asks whether to replace the file; unanswered, the render comes out blank.
+sleep 1.5
+if xdotool search --onlyvisible --name "Save As" >/dev/null 2>&1; then xdotool key alt+y; sleep 1; fi
 
 log "rendering"
 start=$(date +%s)

@@ -125,8 +125,9 @@ group never cut each other, and a loose negative or intersect object is just not
 cube whole). A ground plane in
 such a group can't be cut as a mesh: vybe3d brings the negative member along marked as cutting
 the ground, leaves the ground open inside it and draws only what of it lies underground (the
-walls of the hole). `Et eggs` has such cracks in its sand; vybe3d's come out wider than Bryce's
-and their walls lighter, for reasons not found. Members may be
+walls of the hole). `Et eggs` has such cracks in its sand. Bryce under Wine renders them narrower, with
+black walls, and drops much of the egg shells (their shadows stay), but the movie beside the scene
+on the CD ends on whole shells and the same wide cracks as vybe3d. Why Bryce differs isn't known. Members may be
 groups, which are evaluated the same way first. A cut face wears its cutter's material
 (`Et eggs`: plain green terrain cut by marbled spheres renders in Bryce as marbled eggs among
 green shell pieces). vybe3d makes such a surface an object of its own where the two materials
@@ -220,17 +221,18 @@ not yet).
 ### Animation tracks (`Obj_e*`, `Cam_e*`, …)
 Object channels (switch @0x571f30, names @0x629dc0): 0 unused, 1 `Obj_ePathT`, 2 `Obj_ePosition`,
 3 `Obj_eOrient`, 4 `Obj_eScale`, 5 `Obj_eShear`, 6 `Obj_eOrigin`. Each track is its own resource
-(the class name is the channel name) with no object header:
+(the class name is the channel name) with no object header. The key size depends on the channel:
+0x5c for position and origin, 0x50 for orientation, 0x44 for scale and shear (from payload sizes).
 
 | Off | Type | Field |
 |---|---|---|
 | 0x0 | u32 | byte-order marker |
 | 0x8 | u32 | key count |
-| 0x94 | 0x5c B × count | keys |
+| 0x94 | key size × count | keys |
 
 A key holds its time in seconds (f64 at +0), an interpolation code (u32 at +8, 2 in every key
 seen), the value (at +0x2c; three doubles for position, scale, shear and origin; orientation
-looks like a quaternion) and an f32 −1.0 at +0x50. A still render only needs the placement
+looks like a quaternion) and, in position keys, an f32 −1.0 at +0x50. A still render only needs the placement
 matrix, which already holds the current values.
 
 ## Cameras: `C3dBaseCamera`
