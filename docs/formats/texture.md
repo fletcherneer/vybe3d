@@ -94,6 +94,11 @@ For a point p (texture space):
    - If the new component's map and the one before it (A's, then B's) differ in word 20, the colour that stands for the result so far is first converted into the new map's space: HLS→RGB when the new word is 0, else RGB→HLS (@0x5a73fa).
    - Sub-mode 3 ("B as grey") gives the result B's value *before* the two sides are merged, so modes that compare values see them equal.
    - **Unwritten slopes.** A component writes its slope only when its bump setting (k1) is on. B and C are evaluated into stack buffers that are never cleared, so otherwise their slope is whatever was there, and while rendering that is the surface normal (traced: the result is a unit vector matching the point's latitude, and value = (x + y + z + 1.5)/3 matches to all digits). A's slope lives in the texture's own block, so it keeps the previous result. Where the finishing mode is 4 (colour and value from the slope), presets such as *Christmas Ball #7* are in effect coloured by the normal; vybe3d supplies the normal in that case only. The standalone evaluator (`re/texture-oracle`) has zeros there, as has Bryce's own flat preview.
+   - **Colour output turned on.** In memory, a texture that a material's colour channel reads
+     has the colour bit set even when the file doesn't (traced: *Turbu Clouds* holds 7 where its
+     file has 5, *Alien Cherries* 3 where it has 1; the code that sets it wasn't found). Its
+     finishing step then writes a colour: mode 5 with no final map mode gives the map's first
+     colour, mode 7 blends the final map into the components' colour.
 7. If bit 0 of the finishing mode (word 0x106) is set, the final filter (words 12–15) is applied to the value. Then the finishing mode runs (@0x5a7e50).
 8. Colour space: when word 2 has the colour bit, mode 2 converts the colour from HLS and mode 1 converts it to HLS.
 
@@ -257,16 +262,25 @@ materials and object libraries; all decode.
 
 `CPictTexture` payload, 0x27c bytes: the common header, then the same base block as a procedural
 texture (0x108 version 1, 0x10c mapping mode, 0x114 scale × 3), and at 0x1f4 a version (1) and at
-0x1f8 the resource id of its image. Modes on the CD: 1, 2 (80 of 137), 3, 6, 9 and 10.
+0x1f8 the resource id of its image.
+
+**Mirrored tiling** (base block flag 0x110 bit 0, procedural and picture textures alike,
+@0x55f440 then @0x55f300): after the point is made, its x and y run 0 up to 1 and back down
+instead of starting over (a triangle wave of period 2), stopping at 0.99. One picture and five
+procedural textures on the CD set it. Modes on the CD: 1, 2 (80 of 137), 3, 6, 9 and 10.
 
 `C3dCImage` has two entries. The payload is an `rle2` stream, the previews' format
 (`preview.md`); its first plane is the alpha channel. The second entry (80 bytes) gives the
 size, big-endian in every file: the tag `imgeiv32`, then at 0x08 channels (4), 0x0c width,
 0x10 bytes per row (4 × width), 0x14 height.
 
+**Bump** (@0x5c77f0): the slope is the fall in alpha from the pixel read to the next one
+across, and the rise to the next one down, unblended. It goes straight onto the normal in Object
+and World Space, and along the directions the picture runs on the surface otherwise.
+
 **Sampling** (@0x5c77f0, the texture's vtable 0x62c4b0): the image is read at u = x, v = y of
 the texture-space point. It repeats every 1, v runs upwards (row = (1 − v) × height), the four
-nearest pixels are blended, and the fourth byte is the texture's value (alpha).
+nearest pixels are blended (across, then down, each step cut to whole levels), and the fourth byte is the texture's value (alpha).
 
 **How the point is made** follows the procedural "Mapping" modes above where vybe3d has them
 (`vybe_render::mapping::PictureFrame`, mirrored in `scene.wgsl`). Images repeat 17 × scale + 1

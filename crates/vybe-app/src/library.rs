@@ -410,6 +410,7 @@ mod tests {
             texture: PictureTexture {
                 name: "bricks".into(),
                 mapping: 2,
+                mirrored: false,
                 scale: [0.04; 3],
                 offset: [0.0; 3],
                 image: 5,

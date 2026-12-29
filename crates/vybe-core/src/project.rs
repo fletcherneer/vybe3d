@@ -312,6 +312,9 @@ fn is_zero(v: &[f64; 3]) -> bool {
 struct PictureDoc {
     name: String,
     mapping: u32,
+    /// Every other repeat turned over; absent when not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    mirrored: bool,
     scale: [f64; 3],
     /// Shift in images; absent when there is none.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -503,6 +506,7 @@ fn write_zip<W: Write + Seek>(w: W, project: &Project<'_>) -> Result<W> {
             Ok(PictureDoc {
                 name: p.texture.name.clone(),
                 mapping: p.texture.mapping,
+                mirrored: p.texture.mirrored,
                 scale: p.texture.scale,
                 offset: p.texture.offset,
                 image: entry,
@@ -812,6 +816,7 @@ fn read_picture<R: Read + Seek>(
         texture: PictureTexture {
             name: doc.name,
             mapping: doc.mapping,
+            mirrored: doc.mirrored,
             scale: doc.scale,
             offset: doc.offset,
             image: 0,
@@ -1018,6 +1023,7 @@ mod tests {
             texture: PictureTexture {
                 name: "bricks".into(),
                 mapping: 2,
+                mirrored: true,
                 scale: [0.04; 3],
                 offset: [0.25, 0.0, 0.0],
                 image: 1,
@@ -1438,6 +1444,7 @@ mod tests {
             texture: PictureTexture {
                 name: "label".into(),
                 mapping: 2,
+                mirrored: false,
                 scale: [0.08, 0.04, 0.08],
                 offset: [0.25, 0.0, 0.0],
                 image: 0,

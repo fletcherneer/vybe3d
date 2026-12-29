@@ -201,6 +201,7 @@ pub fn load_picture(path: &Path) -> Result<Picture> {
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default(),
             mapping: PICTURE_WRAP,
+            mirrored: false,
             scale: [scale; 3],
             offset: [0.0; 3],
             image: 0,

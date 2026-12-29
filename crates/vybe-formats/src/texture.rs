@@ -132,6 +132,15 @@ impl Warp {
     }
 }
 
+/// A coordinate of a mirrored texture (@0x55f300): runs 0 up to 1 and back, stopping just
+/// short of 1.
+pub fn mirror(x: f64) -> f64 {
+    (1.0 - (x.rem_euclid(2.0) - 1.0).abs()).min(MIRROR_TOP)
+}
+
+/// The highest coordinate a mirrored texture is read at.
+const MIRROR_TOP: f64 = 0.99;
+
 /// A decoded procedural texture.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -139,6 +148,10 @@ pub struct Texture {
     pub name: String,
     /// Mapping mode from the base block (meaning not decoded yet).
     pub mapping: u32,
+    /// Whether every other repeat is turned over, so tiles meet without a seam (base block
+    /// flag, @0x55f440).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub mirrored: bool,
     /// Per-axis scale from the base block.
     pub scale: [f64; 3],
     /// What the base block adds to the point after scaling it.
@@ -364,6 +377,7 @@ impl Texture {
         Ok(Self {
             name: p.object_name(),
             mapping: p.u32(BASE + 4),
+            mirrored: p.u32(BASE + 8) & 1 != 0,
             scale: std::array::from_fn(|i| p.f64(BASE + 0xc + 8 * i)),
             offset: std::array::from_fn(|i| p.f64(OFFSET + 8 * i)),
             rotation: std::array::from_fn(|i| p.f64(ROTATION + 8 * i)),
@@ -723,5 +737,20 @@ mod tests {
         let mut d = payload(false);
         d[0] = 9; // byte-order marker
         assert!(Texture::decode(&d).is_err());
+    }
+
+    #[test]
+    fn a_mirrored_coordinate_runs_up_and_back() {
+        for (x, want) in [
+            (0.0, 0.0),
+            (0.25, 0.25),
+            (1.25, 0.75),
+            (2.25, 0.25),
+            (-0.25, 0.25),
+            (-1.25, 0.75),
+            (1.0, 0.99),
+        ] {
+            assert!((mirror(x) - want).abs() < 1e-12, "{x}");
+        }
     }
 }

@@ -4,7 +4,7 @@
 use crate::picture::{self, Picture};
 use crate::preview::{self, Preview};
 use crate::reader::{OBJECT_HEADER, Payload};
-use crate::texture::Texture;
+use crate::texture::{OUT_COLOR, Texture};
 use crate::{Result, Rgb};
 use vybe_ccmf::CcmfFile;
 
@@ -259,6 +259,26 @@ impl Material {
             m.volume_quality = d.volume_quality;
         }
         Ok(m)
+    }
+
+    /// `texture`, which this material refers to as `r`, as Bryce holds it: one that a colour
+    /// channel reads has its colour output on, whatever the file says (traced). Its finishing
+    /// step then makes a colour even for a texture saved without one.
+    pub fn as_read(&self, r: TextureRef, texture: &Texture) -> Texture {
+        let mut t = texture.clone();
+        let coloured = [
+            &self.diffuse_color,
+            &self.ambient_color,
+            &self.specular_color,
+            &self.halo_color,
+            &self.transparent_color,
+        ]
+        .into_iter()
+        .any(|c| c.source != Source::Own && c.textures.contains(&Some(r)));
+        if coloured {
+            t.outputs |= OUT_COLOR;
+        }
+        t
     }
 
     /// Every channel's texture slots, colour channels first.
@@ -559,5 +579,21 @@ mod tests {
         assert_eq!((m.diffusion.value, m.specularity.value), (1.0, 0.0));
         assert_eq!(m.refraction, 1.0);
         assert_eq!(m.textures().count(), 0);
+    }
+
+    #[test]
+    fn a_texture_a_colour_channel_reads_gets_its_colour_output() {
+        let (r, other) = (TextureRef::Procedural(7), TextureRef::Procedural(8));
+        let mut m = Material::default();
+        m.ambient_color.textures[0] = Some(r);
+        m.bump.textures[0] = Some(other);
+        m.bump.source = Source::Column(0);
+        let t = Texture::default();
+        // A slot the channel doesn't take its colour from changes nothing.
+        assert_eq!(m.as_read(r, &t).outputs, 0);
+        m.ambient_color.source = Source::Column(0);
+        assert_eq!(m.as_read(r, &t).outputs, OUT_COLOR);
+        // Nor does a value channel.
+        assert_eq!(m.as_read(other, &t).outputs, 0);
     }
 }

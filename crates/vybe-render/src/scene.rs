@@ -458,10 +458,11 @@ impl RenderScene {
         }
         let local = object.to_object.transform_point3(p);
         let env = surface_env(n);
-        let pictures = object
-            .pictures
-            .iter()
-            .map(|(reference, picture)| (*reference, picture_sample(picture, object, local, p)));
+        let pictures = object.pictures.iter().map(|(reference, picture)| {
+            let mut sample = picture_sample(picture, object, local, p);
+            sample.gradient = keep_in_world(object.normal_matrix, sample.gradient);
+            (*reference, sample)
+        });
         object
             .textures
             .iter()
@@ -552,13 +553,32 @@ fn picture_sample(picture: &Picture, object: &RenderObject, local: Vec3, world: 
         (object.local_min, object.local_max),
         object.scale,
         object.plane,
-    );
+    )
+    .mirrored(t.mirrored);
     let (u, v) = frame.uv(local, world);
     let [r, g, b, a] = picture.sample(u, v);
+    let [x, y] = picture.slope(u, v);
+    // Object and World Space add the slope as it is; the other modes along the directions the
+    // picture runs on the surface (@0x5c77f0).
+    let gradient = if t.mapping <= 1 {
+        [x, y, 0.0]
+    } else {
+        let model = object.to_object.inverse();
+        let [across, up] = frame.tangents(local, world).map(|d| {
+            if frame.world {
+                d
+            } else {
+                model.transform_vector3(d).normalize_or_zero()
+            }
+        });
+        (across * x as f32 + up * y as f32)
+            .to_array()
+            .map(f64::from)
+    };
     Sample {
         color: [r, g, b].map(|c| (c * 255.0).round() as u8),
         value: a,
-        gradient: [0.0; 3],
+        gradient,
     }
 }
 
@@ -608,6 +628,7 @@ fn object_textures(
         }
         if let Some(t) = lookup(m, id) {
             let mapping = mapping.unwrap_or(t.mapping);
+            let t = m.material.as_read(r, &t);
             let mut texture = ObjectTexture::new(r, &t, mapping, bounds);
             texture.space = texture.space.on(shape, scale);
             out.push(texture);
@@ -896,6 +917,7 @@ mod tests {
             texture: PictureTexture {
                 name: "p".into(),
                 mapping: 2,
+                mirrored: false,
                 scale: [0.08; 3],
                 offset: [0.0; 3],
                 image: 1,
@@ -923,6 +945,51 @@ mod tests {
             assert_eq!(s[0].1.color, [255, 128, 0]);
             assert!((s[0].1.value - 0.2).abs() < 1e-9);
         }
+    }
+
+    #[test]
+    fn a_pictures_slope_runs_along_the_picture_on_the_surface() {
+        use vybe_formats::picture::{Picture, PictureTexture};
+        use vybe_formats::preview::Preview;
+        // Two columns: alpha falls by 150 one way and rises by it the other; no slope down.
+        let picture = Picture {
+            texture: PictureTexture {
+                name: String::new(),
+                mapping: 0,
+                mirrored: false,
+                scale: [0.0; 3],
+                offset: [0.0; 3],
+                image: 1,
+            },
+            image: Arc::new(Preview {
+                width: 2,
+                height: 1,
+                rgb: vec![[0; 3]; 2],
+                mask: vec![200, 50],
+            }),
+        };
+        let mut o = Object::new("s", Primitive::Sphere.mesh(), 10.0);
+        o.material.material.bump.textures[0] = Some(TextureRef::Picture(4));
+        o.material.pictures = vec![(4, picture)];
+        let mut scene = Scene::default();
+        scene.add(o);
+        let mut r = RenderScene::new(&scene, &no_textures, Arc::new(Tables::fallback()));
+        let mut slope = |mapping| {
+            r.objects[0].pictures[0].1.texture.mapping = mapping;
+            let s = r.sample_textures(&r.objects[0], Vec3::new(10.0, 0.0, 0.0), Vec3::X);
+            // As the lighting reads it, through the object's normal matrix.
+            let g = Vec3::from_array(s[0].1.gradient.map(|v| v as f32));
+            (r.objects[0].normal_matrix * g).to_array()
+        };
+        let fall = 150.0_f32 / 255.0;
+        // Object Space adds it as it is.
+        let flat = slope(0);
+        assert!((flat[0].abs() - fall).abs() < 1e-5, "{flat:?}");
+        assert_eq!([flat[1], flat[2]], [0.0, 0.0]);
+        // Parametric turns it to lie on the surface: nothing along the normal here.
+        let wrapped = slope(2);
+        assert!(wrapped[0].abs() < 1e-3, "{wrapped:?}");
+        assert!((wrapped[2].abs() - fall).abs() < 1e-3, "{wrapped:?}");
     }
 
     #[test]

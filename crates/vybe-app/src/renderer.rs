@@ -24,6 +24,9 @@ const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// alignment every wgpu device accepts.
 const OBJECT_STRIDE: u64 = 512;
 
+/// Added to the wrap code of a mirrored picture (scene.wgsl).
+const PICTURE_MIRRORED: u32 = 16;
+
 #[repr(C)]
 #[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Globals {
@@ -162,7 +165,12 @@ fn object_uniform(d: &Draw) -> ObjectUniform {
         shine: [s.shininess, flag(d.grid), flag(d.infinite), s.refraction],
         picture_center: d.picture.as_ref().map_or([0.0; 4], |p| {
             let c = p.frame.center;
-            [c.x, c.y, c.z, p.frame.kind as u32 as f32]
+            let mirrored = if p.frame.mirrored {
+                PICTURE_MIRRORED
+            } else {
+                0
+            };
+            [c.x, c.y, c.z, (p.frame.kind as u32 + mirrored) as f32]
         }),
         picture_half: d.picture.as_ref().map_or([0.0; 4], |p| {
             let h = p.frame.inverse_half;

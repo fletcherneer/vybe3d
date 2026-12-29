@@ -153,7 +153,8 @@ fn draw_picture(o: &vybe_core::scene::Object) -> Option<renderer::DrawPicture> {
         (o.mesh.min, o.mesh.max),
         o.scale,
         o.is_infinite(),
-    );
+    )
+    .mirrored(t.mirrored);
     Some(renderer::DrawPicture {
         image: u.picture.image.clone(),
         frame,

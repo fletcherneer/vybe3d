@@ -1055,6 +1055,7 @@ mod tests {
             texture: PictureTexture {
                 name: "p".into(),
                 mapping: 2,
+                mirrored: false,
                 scale: [1.0; 3],
                 offset: [0.0; 3],
                 image: 1,

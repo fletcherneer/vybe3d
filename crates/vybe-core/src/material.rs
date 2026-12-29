@@ -751,6 +751,7 @@ mod tests {
             texture: vybe_formats::picture::PictureTexture {
                 name: name.into(),
                 mapping: PICTURE_WRAP,
+                mirrored: false,
                 scale: [0.04; 3],
                 offset: [0.0; 3],
                 image: 0,

@@ -13,6 +13,7 @@ use crate::{Error, Result};
 const LEN: usize = 0x27c;
 const BASE: usize = 0x108;
 const MAPPING: usize = 0x10c;
+const FLAGS: usize = 0x110;
 const SCALE: usize = 0x114;
 const OFFSET: usize = 0x12c;
 const TAIL: usize = 0x1f4;
@@ -29,6 +30,8 @@ pub struct PictureTexture {
     pub name: String,
     /// Mapping mode, as in a procedural texture.
     pub mapping: u32,
+    /// Whether every other repeat is turned over, as a procedural texture's can be.
+    pub mirrored: bool,
     /// Per-axis scale, as in a procedural texture.
     pub scale: [f64; 3],
     /// Shift in images, after the scale.
@@ -47,24 +50,42 @@ pub struct Picture {
 
 impl Picture {
     /// The colour and alpha at (`u`, `v`) in images: the picture repeats every 1, `v` runs
-    /// upwards, and neighbouring pixels are blended (Bryce's sampler @0x5c77f0).
+    /// upwards, and the four nearest pixels are blended as Bryce's sampler (@0x5c77f0) does
+    /// it: across, then down, each step cut to whole levels.
     pub fn sample(&self, u: f64, v: f64) -> [f64; 4] {
+        let (texel, fx, fy) = self.locate(u, v);
+        let mix = |a: [u8; 4], b: [u8; 4], t: f64| -> [u8; 4] {
+            std::array::from_fn(|i| {
+                let step = ((f64::from(b[i]) - f64::from(a[i])) * t) as i32;
+                (i32::from(a[i]) + step) as u8
+            })
+        };
+        let top = mix(texel(0, 0), texel(1, 0), fx);
+        let low = mix(texel(0, 1), texel(1, 1), fx);
+        mix(top, low, fy).map(|c| f64::from(c) / 255.0)
+    }
+
+    /// The slope a bump channel gets at (`u`, `v`): how much the alpha falls from the pixel
+    /// there to the next one across, and rises to the next one down. Not blended.
+    pub fn slope(&self, u: f64, v: f64) -> [f64; 2] {
+        let (texel, ..) = self.locate(u, v);
+        let [here, across, down] = [texel(0, 0), texel(1, 0), texel(0, 1)].map(|p| f64::from(p[3]));
+        [(here - across) / 255.0, (down - here) / 255.0]
+    }
+
+    /// The pixels around (`u`, `v`), by how far right and down of the one it falls in, and how
+    /// far into that one it is.
+    fn locate(&self, u: f64, v: f64) -> (impl Fn(usize, usize) -> [u8; 4] + '_, f64, f64) {
         let (w, h) = (self.image.width, self.image.height);
         let finite = |x: f64| if x.is_finite() { x } else { 0.0 };
         let x = finite(u).rem_euclid(1.0) * w as f64;
         let y = finite(1.0 - v).rem_euclid(1.0) * h as f64;
-        let (fx, fy) = (x.fract(), y.fract());
-        let texel = |dx: usize, dy: usize| {
+        let texel = move |dx: usize, dy: usize| {
             let i = (y as usize + dy) % h * w + (x as usize + dx) % w;
             let [r, g, b] = self.image.rgb[i];
-            [r, g, b, self.image.mask[i]].map(f64::from)
+            [r, g, b, self.image.mask[i]]
         };
-        let (a, b, c, d) = (texel(0, 0), texel(1, 0), texel(0, 1), texel(1, 1));
-        std::array::from_fn(|i| {
-            let top = a[i] + (b[i] - a[i]) * fx;
-            let bottom = c[i] + (d[i] - c[i]) * fx;
-            (top + (bottom - top) * fy) / 255.0
-        })
+        (texel, x.fract(), y.fract())
     }
 }
 
@@ -76,6 +97,7 @@ impl PictureTexture {
         Ok(Self {
             name: p.object_name(),
             mapping: p.u32(MAPPING),
+            mirrored: p.u32(FLAGS) & 1 != 0,
             scale: p.vec3d(SCALE),
             offset: p.vec3d(OFFSET),
             image: p.u32(IMAGE_ID),
@@ -194,6 +216,7 @@ mod tests {
             texture: PictureTexture {
                 name: String::new(),
                 mapping: 2,
+                mirrored: false,
                 scale: [1.0; 3],
                 offset: [0.0; 3],
                 image: 1,
@@ -206,8 +229,9 @@ mod tests {
         // Repeats, negative and non-finite coordinates included.
         assert_eq!(p.sample(3.0, -0.5), p.sample(0.0, 0.5));
         assert_eq!(p.sample(f64::NAN, f64::INFINITY), p.sample(0.0, 0.0));
-        // Halfway between two pixels.
-        assert_eq!(p.sample(0.25, 1.0), [0.5, 0.0, 0.0, 0.5]);
+        // Halfway between two pixels: the step down from 255 is cut to 127 levels, as Bryce does.
+        let half = 128.0 / 255.0;
+        assert_eq!(p.sample(0.25, 1.0), [half, 0.0, 0.0, half]);
     }
 
     #[test]
@@ -241,5 +265,32 @@ mod tests {
             );
         }
         assert!(PictureTexture::decode(&[0; 16]).is_err());
+    }
+
+    #[test]
+    fn a_pictures_slope_comes_from_its_alpha_and_blending_cuts_down() {
+        let p = Picture {
+            texture: PictureTexture {
+                name: String::new(),
+                mapping: 1,
+                mirrored: false,
+                scale: [0.0; 3],
+                offset: [0.0; 3],
+                image: 1,
+            },
+            image: Arc::new(Preview {
+                width: 2,
+                height: 2,
+                rgb: vec![[0; 3], [255; 3], [0; 3], [255; 3]],
+                mask: vec![200, 50, 210, 0],
+            }),
+        };
+        // The top left pixel: falls 150 to the right, rises 10 downwards.
+        assert_eq!(p.slope(0.0, 1.0), [150.0 / 255.0, 10.0 / 255.0]);
+        // Halfway to the right: 127 of 255 and 125 of 200 -> 50, not rounded.
+        assert_eq!(
+            p.sample(0.25, 1.0),
+            [127.0 / 255.0, 127.0 / 255.0, 127.0 / 255.0, 125.0 / 255.0]
+        );
     }
 }

@@ -137,6 +137,8 @@ struct Key {
     mesh: u64,
     source: TextureSource,
     texture: u32,
+    /// The outputs it is evaluated with, which the material's channels can add to.
+    outputs: u32,
     placement: [u32; 16],
 }
 
@@ -235,15 +237,21 @@ impl TextureBakes {
             } else {
                 continue;
             };
-            let texture = || found;
-            let Some(mapping) = texture().map(|t| t.mapping) else {
+            let Some(texture) = found.map(|t| {
+                o.material.material.as_read(
+                    vybe_formats::material::TextureRef::Procedural(usage.texture),
+                    t,
+                )
+            }) else {
                 continue;
             };
+            let mapping = texture.mapping;
             let region = bake_region(o, mapping);
             let key = Key {
                 mesh: o.mesh.id,
                 source,
                 texture: usage.texture,
+                outputs: texture.outputs,
                 placement: region.placement.to_cols_array().map(f32::to_bits),
             };
             used.insert(key.clone());
@@ -263,9 +271,6 @@ impl TextureBakes {
                 // Waiting: bake it here instead (dropping the task stops the background one).
                 self.pending.remove(&key);
             }
-            let Some(texture) = texture().cloned() else {
-                continue;
-            };
             let eval = TextureEval::new(&texture);
             let tables = self.tables.clone();
             if wait {

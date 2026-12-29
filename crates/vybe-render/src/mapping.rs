@@ -6,7 +6,7 @@ use glam::Vec3;
 use vybe_core::material::picture_repeats;
 use vybe_core::mesh::Primitive;
 use vybe_core::scene::DEFAULT_OBJECT_SCALE;
-use vybe_formats::texture::Texture;
+use vybe_formats::texture::{Texture, mirror};
 
 /// Bryce's mapping modes (the texture's base block).
 pub mod mode {
@@ -179,6 +179,8 @@ pub struct PictureFrame {
     pub repeats: [f32; 2],
     /// Laid out in the world: the ray tracer gives it world points.
     pub world: bool,
+    /// Every other image is turned over.
+    pub mirrored: bool,
 }
 
 /// Parametric pictures wrap the shape's surface; other mappings project from one side. The
@@ -246,6 +248,7 @@ impl PictureFrame {
             offset: offset(base),
             repeats,
             world,
+            mirrored: false,
         };
         if plane || is_world_mapping(mapping) {
             let kind = if plane || mapping == mode::WORLD_TOP {
@@ -282,6 +285,7 @@ impl PictureFrame {
                     offset: offset([0.0; 2]),
                     repeats,
                     world: false,
+                    mirrored: false,
                 }
             }
             mode::OBJECT_TOP => projected(PictureWrap::Top, half.recip(), [0.5; 2], false),
@@ -289,6 +293,36 @@ impl PictureFrame {
             // Object Space lays pictures on from above.
             _ => projected(PictureWrap::Top, half.recip(), [0.0; 2], false),
         }
+    }
+
+    /// The same frame with every other image turned over, if `mirrored`.
+    pub fn mirrored(self, mirrored: bool) -> Self {
+        Self { mirrored, ..self }
+    }
+
+    /// The directions (unit, in the space the picture is laid out in) in which `u` and `v`
+    /// grow across the surface at a point; zero where one doesn't.
+    pub fn tangents(&self, local: Vec3, world: Vec3) -> [Vec3; 2] {
+        // Small against a shape's half size, large enough for f32.
+        const STEP: f32 = 1e-3;
+        let step = Vec3::splat(STEP) / self.inverse_half.abs().max(Vec3::splat(1e-6));
+        let mut slopes = [Vec3::ZERO; 2];
+        for axis in 0..3 {
+            let mut d = Vec3::ZERO;
+            d[axis] = step[axis];
+            let (u1, v1) = self.uv(local + d, world + d);
+            let (u0, v0) = self.uv(local - d, world - d);
+            for (i, (a, b)) in [(u0, u1), (v0, v1)].into_iter().enumerate() {
+                let repeats = f64::from(self.repeats[i]);
+                let mut change = b - a;
+                // Across the seam where a wrapped picture starts over.
+                if repeats > 0.0 && !self.mirrored {
+                    change -= repeats * (change / repeats).round();
+                }
+                slopes[i][axis] = (change / f64::from(2.0 * step[axis])) as f32;
+            }
+        }
+        slopes.map(Vec3::normalize_or_zero)
     }
 
     /// Where a surface point falls, in images: `u` to the right, `v` upwards. The point is
@@ -308,10 +342,12 @@ impl PictureFrame {
                 (u + self.offset[0], v + self.offset[1])
             }
         };
-        (
-            f64::from(u * self.repeats[0]),
-            f64::from(v * self.repeats[1]),
-        )
+        let at = [u * self.repeats[0], v * self.repeats[1]].map(f64::from);
+        if self.mirrored {
+            (mirror(at[0]), mirror(at[1]))
+        } else {
+            (at[0], at[1])
+        }
     }
 }
 
@@ -360,7 +396,10 @@ pub fn texture_point(p: Vec3, space: &MappingSpace, texture: &Texture) -> [f64; 
 /// The mapped point `m` as `texture` is evaluated at it: scaled, turned and moved, then, in
 /// every mode but Object and World Space, with the third coordinate set to 1 (@0x55f440).
 pub fn place(mapping: u32, texture: &Texture, m: Vec3) -> [f64; 3] {
-    let [x, y, z] = texture.place(m.to_array().map(f64::from));
+    let [mut x, mut y, z] = texture.place(m.to_array().map(f64::from));
+    if texture.mirrored {
+        (x, y) = (mirror(x), mirror(y));
+    }
     match mapping {
         mode::WORLD_TOP => [x, z, 1.0],
         mode::PARAMETRIC..=mode::LAST => [x, y, 1.0],
@@ -624,5 +663,19 @@ mod tests {
         let (u, v) = PictureFrame::new(0, [f64::NAN; 3], [0.0; 3], None, none, Vec3::ZERO, false)
             .uv(Vec3::ZERO, Vec3::ZERO);
         assert!(u.is_finite() && v.is_finite());
+    }
+
+    #[test]
+    fn a_mirrored_picture_turns_over_every_other_image_and_its_direction() {
+        let plain = frame(mode::OBJECT_FRONT, None, 2.0);
+        let turned = plain.mirrored(true);
+        // Near the right edge: in the second image.
+        let p = Vec3::new(0.75, -0.25, 0.0);
+        let (u, v) = plain.uv(p, p);
+        assert_eq!((u, v), (1.25, 0.25));
+        assert_eq!(turned.uv(p, p), (0.75, 0.25));
+        assert!(plain.tangents(p, p)[0].distance(Vec3::X) < 1e-3);
+        assert!(turned.tangents(p, p)[0].distance(Vec3::NEG_X) < 1e-3);
+        assert!(turned.tangents(p, p)[1].distance(Vec3::Y) < 1e-3);
     }
 }

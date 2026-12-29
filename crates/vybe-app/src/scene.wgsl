@@ -327,11 +327,15 @@ fn mesh_vs(v: VIn) -> MeshOut {
     return o;
 }
 
+// Added to the wrap code when the picture is mirrored.
+const PICTURE_MIRRORED: u32 = 16u;
+
 // Where object-space point p falls on the picture, u rightwards and v upwards, in images.
 // The same as PictureFrame::uv in vybe-render's mapping.rs.
 fn picture_uv(p: vec3<f32>) -> vec2<f32> {
     let n = (p - obj.picture_center.xyz) * obj.picture_half.xyz;
-    let kind = u32(obj.picture_center.w + 0.5);
+    let code = u32(obj.picture_center.w + 0.5);
+    let kind = code % PICTURE_MIRRORED;
     let around = fract(atan2(n.x, n.z) / 6.2831853 + 0.75);
     // Kept inside the top and bottom edges (PICTURE_EDGE).
     let edge = 1.0 / 512.0;
@@ -354,7 +358,12 @@ fn picture_uv(p: vec3<f32>) -> vec2<f32> {
     } else if (kind == 5u) {
         uv = vec2<f32>(n.x, -n.z) * 0.5;
     }
-    return (uv + vec2<f32>(obj.picture_half.w, obj.picture.w)) * obj.picture.xy;
+    let at = (uv + vec2<f32>(obj.picture_half.w, obj.picture.w)) * obj.picture.xy;
+    if (code < PICTURE_MIRRORED) {
+        return at;
+    }
+    // Every other image turned over: 0 up to 1 and back (vybe_formats::texture::mirror).
+    return min(vec2<f32>(1.0) - abs(at - 2.0 * floor(at * 0.5) - 1.0), vec2<f32>(0.99));
 }
 
 /// Without multisampling, see-through parts are cut out whole.
