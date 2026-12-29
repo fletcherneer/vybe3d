@@ -9,7 +9,7 @@ use vybe_core::scene::{BRYCE_UNIT, SceneSky};
 use vybe_formats::Rgb;
 use vybe_formats::sky::{Sky, SkyMode, flag, hls};
 use vybe_formats::texture::Texture;
-use vybe_materials::{Env, Tables, TextureEval};
+use vybe_materials::{Env, Tables, TextureEval, noise};
 
 use crate::moon::{Moon, Rings};
 
@@ -85,6 +85,13 @@ const CLOUD_SCALE: f64 = 0.00256;
 /// The slice of each layer's texture that Bryce takes (its third coordinate).
 const CUMULUS_SLICE: f64 = 35_000.0 / 1024.0;
 const STRATUS_SLICE: f64 = 10_000.0 / 1024.0;
+/// The noise that breaks the sheets up (RND Linear), how much finer than each sheet it is, the
+/// size its octaves halve down to and what their sum is scaled by (@0x5913c0).
+const BREAK_UP_NOISE: u8 = 5;
+const CUMULUS_BREAK_UP: f64 = 40.0;
+const STRATUS_BREAK_UP: f64 = 20.0;
+const BREAK_UP_FINEST: f64 = 0.001;
+const BREAK_UP_GAIN: f64 = 0.8;
 /// How far the cumulus sheet lies above the cloud height; the stratus sheet is at it.
 const CUMULUS_LIFT: f64 = 25_000.0 / 1024.0;
 /// What Bryce adds to the stratus coordinates, so the layers don't line up.
@@ -197,6 +204,8 @@ pub struct Clouds {
     frequency: f64,
     cover: f64,
     amplitude: f64,
+    /// How far a fractal noise thins the sheets, 0..1 (the sky's "wind turbulence").
+    break_up: f64,
     /// Read the textures at fixed depths rather than at each sheet's height.
     fixed_slices: bool,
     colors: CloudColors,
@@ -234,12 +243,33 @@ impl Clouds {
             frequency: s.cloud_frequency,
             cover: s.cloud_cover,
             amplitude: s.cloud_amplitude,
+            break_up: s.wind_turbulence,
             fixed_slices: s.has(flag::CLOUD_FIXED_SLICES),
             colors: CloudColors::new(sky, horizon),
             sun_dir: sky.sun_dir(),
             shadows: s.has(flag::CLOUD_SHADOWS) && s.has(flag::ATMOSPHERE),
         };
         (out.cumulus.is_some() || out.stratus.is_some()).then_some(out)
+    }
+
+    /// What the fractal break-up leaves of a sheet's density at texture coordinates `at`
+    /// (@0x5913c0): octaves of linear noise, `detail` times as fine as the sheet.
+    fn broken(&self, at: [f64; 2], detail: f64) -> f64 {
+        let Some(noise) = noise::kernel(BREAK_UP_NOISE) else {
+            return 1.0;
+        };
+        if self.break_up == 0.0 || !self.break_up.is_finite() {
+            return 1.0;
+        }
+        let mut sum = 0.0;
+        let mut size = 1.0;
+        while size > BREAK_UP_FINEST {
+            let p = [at[0] * detail / size, 0.0, at[1] * detail / size];
+            sum += size * noise(&self.tables, p, 2);
+            size *= 0.5;
+        }
+        let n = (sum * BREAK_UP_GAIN).clamp(0.0, 1.0);
+        1.0 - (1.0 - n) * self.break_up
     }
 
     /// Where the ray from `eye` along `d` meets the sheet at `height`, in Bryce's texture
@@ -273,7 +303,9 @@ impl Clouds {
         };
         let [u, w] = self.meet(eye, d, height, CUMULUS_OFFSET);
         let value = self.value(texture, [u + 0.5 * w, w, slice]);
-        Some((self.cover + (value - 0.5) * self.amplitude).clamp(0.0, 1.0) as f32)
+        let density = self.cover + (value - 0.5) * self.amplitude;
+        let density = density * self.broken([u, w], CUMULUS_BREAK_UP);
+        Some(density.clamp(0.0, 1.0) as f32)
     }
 
     /// The low sheet's thickness along the ray, and where it met it: more than 1 is thick
@@ -288,6 +320,7 @@ impl Clouds {
         let at @ [u, w] = self.meet(eye, d, self.height, 1.0);
         let value = self.value(texture, [u + STRATUS_SHIFT, w + STRATUS_SHIFT, slice]);
         let density = self.cover + (2.0 * value - 1.0) * self.amplitude;
+        let density = density * self.broken(at, STRATUS_BREAK_UP);
         Some((density.max(0.0) as f32, at, slice))
     }
 
@@ -608,6 +641,7 @@ mod tests {
             frequency: 1.0,
             cover: 0.0,
             amplitude: 0.0,
+            break_up: 0.0,
             fixed_slices: false,
             colors: CloudColors::new(&SceneSky::new(None, Default::default(), None), Vec3::ZERO),
             sun_dir: Vec3::Y,
@@ -757,5 +791,33 @@ mod tests {
                 .clouds
                 .is_none()
         );
+    }
+
+    #[test]
+    fn turbulence_thins_the_sheets_in_patches() {
+        let mut sky = SceneSky::new(None, Sky::default(), None);
+        sky.sky.set(flag::CLOUDS, true);
+        sky.sky.set(flag::CUMULUS, true);
+        sky.clouds[0] = Some(Texture {
+            components: vec![Default::default()],
+            ..Texture::default()
+        });
+        sky.sky.wind_turbulence = 0.8;
+        let tables = Arc::new(Tables::fallback());
+        let broken = Clouds::new(&sky, Vec3::ONE, &tables).unwrap();
+        let left: Vec<f64> = (0..50)
+            .map(|i| broken.broken([0.013 * f64::from(i), 0.4], CUMULUS_BREAK_UP))
+            .collect();
+        // Never more than the strength taken away, never anything added, and it varies.
+        assert!(
+            left.iter().all(|&v| (0.2 - 1e-9..=1.0).contains(&v)),
+            "{left:?}"
+        );
+        assert!(left.iter().any(|&v| (v - left[0]).abs() > 0.01), "{left:?}");
+        for none in [0.0, f64::NAN] {
+            sky.sky.wind_turbulence = none;
+            let whole = Clouds::new(&sky, Vec3::ONE, &tables).unwrap();
+            assert_eq!(whole.broken([0.3, 0.4], STRATUS_BREAK_UP), 1.0);
+        }
     }
 }

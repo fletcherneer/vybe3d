@@ -177,9 +177,14 @@ With flag 0x80000 the camera's x and z are also subtracted from each layer's off
 
 *v* is the texture's value. With flag 0x400000 the third coordinate is 34.18 and 9.77 instead
 of each sheet's height. Flag 0x80000 (the clouds move with the camera) isn't implemented; no CD
-scene that draws clouds sets it. A fractal break-up multiplies both densities by
-1 − s·(1 − n), where s is the f64 at 0x158 of the file; it is 0 in every CD file and vybe3d
-leaves it out.
+scene that draws clouds sets it.
+
+**Break-up.** Both densities are then multiplied by 1 − s·(1 − n) (the high sheet's before it
+is clamped), where s is `Sky_eWindTurb` (0x358): traced in `Storm`, and changing that field in a
+copy of the scene changes what the renderer holds. n is 0.8 × the sum of RND Linear noise (3D)
+at (u·m/b, c/b, w·m/b) times b, for b = 1, ½, ¼ … while b > 0.001, clamped to 0..1; (u, w) are
+the sheet's sample coordinates before any shift, and m is 40 for the high sheet and 20 for the
+low one. c comes from a value that was 0 in the traces; vybe3d uses 0.
 
 **Colours**, with e = sun.y, disc and halo the sun's colours, and
 moon = min((0.5, 0.5, 0.625)·(−e), (0.374, 0.374, 0.438)):
@@ -201,12 +206,6 @@ resource: byte-order marker, key count at 0x8, keys from 0x94 (scalar keys 0x34 
 0x38), each with its time (f64) at +0 and its value at +0x2c. vybe3d reads the record; the two
 agree for `Storm` at its saved time (other scenes not checked).
 
-**Open: the stratus darkening.** Measured in Bryce with copies of `Storm` at one density
-everywhere, step 3 below doesn't hold: brightness relative to d = 1 is 0.72 at 1.5, 0.47 at 2.35,
-0.40 at 3, 0.27 at 4 and 0.05 at 6. A cloud-shaped multiplier, the same at every density, shows too
-(perhaps the bump dimming below). Steps 1 and 2 do match, pattern for pattern. vybe3d still
-implements the steps as read from the code.
-
 **The stratus sheet**, with f = (d·sun + 1)/2 and d the density (at most 4):
 
 1. v₂ = the texture at (u/2, w/2, H), v₃ = at (u, w, H/2) (without the 360.3 shift).
@@ -216,7 +215,7 @@ implements the steps as read from the code.
 5. It goes over what's behind by min(d, 1).
 
 Bryce also dims the colour by the texture's bump slope when the texture has a bump output; not
-implemented.
+implemented (`Storm`'s low cloud texture has none).
 
 ## The light on objects (@0x58ef90)
 The same routine that works out the sky's colours leaves on the sun object the light that
