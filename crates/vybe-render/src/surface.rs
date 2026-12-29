@@ -5,21 +5,15 @@ use glam::Vec3;
 use vybe_formats::material::{ColorChannel, Material, Slots, Source, TextureRef, ValueChannel};
 use vybe_materials::Sample;
 
-/// Material flag: fuzzy, a surface that thins out the more it's seen edge on.
-pub const FLAG_FUZZY: u32 = 0x1;
-/// How solid a fuzzy surface is seen head on, and how sharply that falls off with the angle
-/// (measured against Bryce's render of TheLight; its own rule isn't decoded).
-pub const FUZZY_COVER: f32 = 0.6;
-pub const FUZZY_FALLOFF: i32 = 4;
 /// Material flag: the material has textures to evaluate.
 pub const FLAG_TEXTURED: u32 = 0x40;
 /// Material flag: replaces the shading with a flat glow (see [`Surface::from_material`]).
 pub const FLAG_GLOW: u32 = 0x4;
 /// Material flag: no refraction.
 pub const FLAG_NO_REFRACTION: u32 = 0x8;
-/// Blend transparency: the surface is shaded as if solid, then mixed with what's straight
-/// behind it by its transparency.
-pub const FLAG_BLEND_TRANSPARENCY: u32 = 0x2;
+/// The shading mode that mixes a surface, shaded as if solid, with what's straight behind it:
+/// by its transparency when flat, and fuzzy at the edges on a solid object.
+pub const FLAG_FUZZY: u32 = 0x2;
 /// Material flag: the surface's light adds to what's straight behind it.
 pub const FLAG_ADDITIVE: u32 = 0x2000;
 

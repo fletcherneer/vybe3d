@@ -8,10 +8,7 @@ use vybe_materials::Sample;
 
 use crate::bvh::Hit;
 use crate::scene::{HOLE_DEPTH, RenderObject, RenderScene};
-use crate::surface::{
-    FLAG_ADDITIVE, FLAG_BLEND_TRANSPARENCY, FLAG_FUZZY, FLAG_NO_REFRACTION, FUZZY_COVER,
-    FUZZY_FALLOFF, Surface, Textures,
-};
+use crate::surface::{FLAG_ADDITIVE, FLAG_FUZZY, FLAG_NO_REFRACTION, Surface, Textures};
 use crate::volume::{FLAG_BEAMS, FLAG_VOLUME};
 
 /// What to compute, like Bryce's render options.
@@ -42,6 +39,8 @@ impl Default for Settings {
     }
 }
 
+/// How far a fuzzy object's transparency moves the chord at which it turns solid.
+const FUZZY_SPREAD: f32 = 1.8;
 /// Volume colour fades in with distance rather than tinting from the surface on.
 const FLAG_TINT_BY_DISTANCE: u32 = 0x4000;
 /// Materials whose insides don't dim a ray (blend transparency, glow and the volume modes).
@@ -136,6 +135,13 @@ struct SurfaceHit<'a> {
     shading: Vec3,
     material: &'a Material,
     object: Option<&'a RenderObject>,
+}
+
+impl<'a> SurfaceHit<'a> {
+    /// The object hit, if it has an inside (planes and the ground don't).
+    fn solid(&self) -> Option<&'a RenderObject> {
+        self.object.filter(|o| !o.plane)
+    }
 }
 
 fn offset(p: Vec3) -> f32 {
@@ -256,6 +262,19 @@ impl RenderScene {
         best
     }
 
+    /// Where a ray from `from` next meets `object` again, past whatever else is in the way.
+    fn far_side(&self, object: &RenderObject, from: Vec3, dir: Vec3) -> Option<Vec3> {
+        let mut origin = from;
+        for _ in 0..MAX_SHADOW_LAYERS {
+            let h = self.hit(origin + dir * offset(origin), dir)?;
+            if h.object.is_some_and(|o| std::ptr::eq(o, object)) {
+                return Some(h.point);
+            }
+            origin = h.point;
+        }
+        None
+    }
+
     /// The surface record at a hit, and its (unflipped) shading normal after bump.
     fn surface(&self, h: &SurfaceHit, settings: &Settings) -> (Surface, Vec3) {
         let Some(obj) = h.object.filter(|_| settings.textures) else {
@@ -329,23 +348,34 @@ impl RenderScene {
         let eps = offset(h.point);
         // Blend transparency (@0x5e3f40): the surface is lit and reflects as if it were solid,
         // then is mixed with what's straight behind it. From inside it isn't there at all.
-        let blend = (h.material.flags & FLAG_BLEND_TRANSPARENCY != 0 && settings.transparency)
-            .then(|| {
-                let t = std::mem::take(&mut s.transparency).clamp(0.0, 1.0);
-                let entering = h.geometric.dot(dir) < 0.0;
-                let inside = if entering {
-                    Medium::inside(h.material, medium.index)
-                } else {
-                    Medium::AIR
-                };
-                let from = h.point - outward * clearance(&h);
-                let behind = if depth < settings.max_depth {
-                    self.trace(from, dir, settings, depth + 1, weight, inside)
-                } else {
-                    self.background.color(from, dir)
-                };
-                (t, behind, entering)
-            });
+        let blend = (h.material.flags & FLAG_FUZZY != 0 && settings.transparency).then(|| {
+            let t = std::mem::take(&mut s.transparency).clamp(0.0, 1.0);
+            let entering = h.geometric.dot(dir) < 0.0;
+            let inside = if entering {
+                Medium::inside(h.material, medium.index)
+            } else {
+                Medium::AIR
+            };
+            let from = h.point - outward * clearance(&h);
+            let behind = if depth < settings.max_depth {
+                self.trace(from, dir, settings, depth + 1, weight, inside)
+            } else {
+                self.background.color(from, dir)
+            };
+            // How much of the surface itself shows. A solid object is fuzzy: it thins
+            // out where the ray only clips it.
+            let opacity = if entering {
+                let through = h
+                    .solid()
+                    .and_then(|o| Some((o, self.far_side(o, h.point, dir)?)));
+                through.map_or(1.0 - t, |(o, exit)| {
+                    fuzzy_opacity(o, h.point, exit, h.material.transparency.value, t)
+                })
+            } else {
+                0.0
+            };
+            (opacity, behind, entering)
+        });
         if let Some((_, behind, false)) = blend {
             return behind;
         }
@@ -417,14 +447,8 @@ impl RenderScene {
                 }
             }
         }
-        if let Some((t, behind, _)) = blend {
-            c = c.lerp(behind, t);
-        }
-        if h.material.flags & FLAG_FUZZY != 0 && depth < settings.max_depth {
-            let cover = FUZZY_COVER * u.min(1.0).powi(FUZZY_FALLOFF);
-            let from = h.point - outward * clearance(&h);
-            let behind = self.trace(from, dir, settings, depth + 1, weight, medium);
-            c = behind.lerp(c, cover);
+        if let Some((opacity, behind, _)) = blend {
+            c = behind.lerp(c, opacity);
         }
         let (dim, tint) = medium.over(h.t);
         c *= dim * tint;
@@ -547,6 +571,8 @@ impl RenderScene {
         let mut origin = p;
         let mut color = Vec3::ONE;
         let mut amount = 1.0;
+        // The glowing solids this ray has gone into from outside.
+        let mut entered: Vec<*const RenderObject> = Vec::new();
         for _ in 0..MAX_SHADOW_LAYERS {
             let left = distance - (origin - p).length();
             let Some(h) = self.hit_within(origin, dir, left) else {
@@ -574,7 +600,44 @@ impl RenderScene {
                 origin = beyond;
                 continue;
             }
+            // Glow that only adds light casts no shadow, except inside itself: the far side
+            // of such an object stays out of the sun (@0x5e3f40).
+            if h.material.flags & FLAG_ADDITIVE != 0 {
+                let id = h.solid().map(std::ptr::from_ref);
+                let from_inside =
+                    h.geometric.dot(dir) > 0.0 && id.is_some_and(|id| !entered.contains(&id));
+                if !from_inside {
+                    entered.extend(id);
+                    origin = h.point + dir * offset(h.point);
+                    continue;
+                }
+            }
             let (s, n) = self.surface(&h, settings);
+            // Straight up or down off the surface, however shallow the ray.
+            let across = if h.geometric.dot(dir) < 0.0 {
+                -h.geometric
+            } else {
+                h.geometric
+            };
+            // Blend transparency takes light by how much of it shows, without tinting it,
+            // and once per solid object: on the way out.
+            if h.material.flags & FLAG_FUZZY != 0 && settings.transparency {
+                let solid = h.solid();
+                if solid.is_none() || h.geometric.dot(dir) > 0.0 {
+                    let t = s.transparency.clamp(0.0, 1.0);
+                    let own = h.material.transparency.value;
+                    let through = solid.and_then(|o| Some((o, self.far_side(o, h.point, -dir)?)));
+                    let opacity = through.map_or(1.0 - t, |(o, entry)| {
+                        fuzzy_opacity(o, entry, h.point, own, t)
+                    });
+                    amount *= 1.0 - (1.0 - own) * opacity;
+                    if amount <= 0.0 {
+                        return (Vec3::ZERO, 0.0);
+                    }
+                }
+                origin = h.point + across * clearance(&h);
+                continue;
+            }
             if !settings.transparency || s.transparency <= 0.0 {
                 return (Vec3::ZERO, 0.0);
             }
@@ -589,16 +652,32 @@ impl RenderScene {
             if amount <= 0.0 {
                 return (Vec3::ZERO, 0.0);
             }
-            // Straight up or down off the surface, however shallow the ray.
-            let across = if h.geometric.dot(dir) < 0.0 {
-                -h.geometric
-            } else {
-                h.geometric
-            };
             origin = h.point + across * clearance(&h);
         }
         (color, amount)
     }
+}
+
+/// How much of a blend-transparent solid shows along a ray that goes into it at `entry` and
+/// out at `exit` (@0x5e79e0). `own` is the material's transparency, `t` the surface's there.
+fn fuzzy_opacity(object: &RenderObject, entry: Vec3, exit: Vec3, own: f32, t: f32) -> f32 {
+    // Measured as if the object's bounds were 2 across each way.
+    let extent = object.local_max - object.local_min;
+    let scale = Vec3::from_array(
+        extent
+            .to_array()
+            .map(|e| if e > 0.0 { 2.0 / e } else { 1.0 }),
+    );
+    let chord = object.to_object.transform_point3(exit) - object.to_object.transform_point3(entry);
+    opacity_over((chord * scale).length(), own, t)
+}
+
+/// [`fuzzy_opacity`] for a ray that covers `chord` of an object 2 across.
+fn opacity_over(chord: f32, own: f32, t: f32) -> f32 {
+    // The chord at which the object turns solid: longer the more transparent it is.
+    let solid_from = (2.0 - (0.5 - own) * FUZZY_SPREAD).clamp(1.0, 3.0);
+    let thickness = (chord / solid_from).powi(2).min(2.0);
+    (thickness - (1.0 + own) * (t - own)).clamp(0.0, 1.0)
 }
 
 fn is_volume(m: &Material) -> bool {
@@ -632,27 +711,66 @@ mod tests {
     }
 
     #[test]
-    fn a_fuzzy_surface_lets_some_of_whats_behind_through() {
-        use vybe_core::plane::PlaneKind;
-        use vybe_core::scene::Object;
-        let seen = |flags: u32| {
-            let mut wall = Object::plane(PlaneKind::Ground);
-            let m = &mut wall.material.material;
+    fn a_fuzzy_objects_opacity_follows_how_much_of_it_the_ray_crosses() {
+        // Through the middle it's solid; where the ray only clips it, it thins out.
+        assert_eq!(opacity_over(2.0, 0.0, 0.0), 1.0);
+        assert!((opacity_over(0.55, 0.0, 0.0) - 0.25).abs() < 1e-5);
+        assert_eq!(opacity_over(0.0, 0.0, 0.0), 0.0);
+        // More transparency of its own makes the soft edge wider.
+        assert!(opacity_over(1.5, 0.8, 0.8) < opacity_over(1.5, 0.0, 0.0));
+        // A textured surface clearer than the material takes away from that.
+        assert_eq!(opacity_over(2.0, 0.0, 1.0), opacity_over(2.0, 0.0, 0.0));
+        assert_eq!(opacity_over(1.1, 0.0, 0.75), 0.25);
+    }
+
+    #[test]
+    fn solid_blend_objects_are_soft_at_the_edge_and_glows_cast_no_shadow() {
+        use vybe_core::mesh::Primitive;
+        use vybe_core::scene::{Object, Source};
+        let ball = |flags: u32| {
+            let mut o = Object::new("sphere", Primitive::Sphere.mesh(), 10.0);
+            o.source = Source::Primitive(Primitive::Sphere);
+            o.position = Vec3::new(0.0, 50.0, 0.0);
+            let m = &mut o.material.material;
             m.flags = flags;
             m.diffusion.value = 0.0;
             m.ambience.value = 1.0;
             m.specularity.value = 0.0;
             m.reflection.value = 0.0;
             m.transparency.value = 0.0;
-            let from = Vec3::new(3.0, 4.0, 2.0);
-            let dir = Vec3::new(0.6, -0.8, 0.0);
-            with(vec![wall]).trace(from, dir, &Settings::default(), 0, Vec3::ONE, Medium::AIR)
+            m.ambient_color.color = vybe_formats::Rgb([0.0; 3]);
+            with(vec![o])
         };
-        assert!((seen(FLAG_FUZZY) - seen(0)).length() > 1e-3);
+        let bounds = |rs: &RenderScene| {
+            let o = &rs.objects[0];
+            (o.local_max - o.local_min).x * 0.5
+        };
+        let see = |rs: &RenderScene, x: f32| {
+            let from = Vec3::new(x, 50.0, 200.0);
+            let settings = Settings::default();
+            let seen = rs.trace(from, -Vec3::Z, &settings, 0, Vec3::ONE, Medium::AIR);
+            (seen - rs.background.color(from, -Vec3::Z)).length()
+        };
+        let light = |rs: &RenderScene| {
+            let below = Vec3::new(0.0, 10.0, 0.0);
+            rs.shadow(below, Vec3::Y, f32::MAX, &Settings::default()).1
+        };
+        // A black ball: solid to its rim without the flag, fading there with it.
+        let (hard, soft) = (ball(0), ball(FLAG_FUZZY));
+        let radius = 10.0 * bounds(&hard);
+        assert!((see(&soft, 0.0) - see(&hard, 0.0)).abs() < 1e-3);
+        assert!(see(&soft, radius * 0.97) < see(&hard, radius * 0.97) * 0.5);
+        assert!(light(&soft) < 0.01 && light(&hard) < 0.01);
+        assert_eq!(light(&ball(FLAG_ADDITIVE)), 1.0);
+        // From inside, the glowing ball still keeps the light out.
+        let inside = Vec3::new(0.0, 50.0, 0.0);
+        let glow = ball(FLAG_ADDITIVE);
+        let settings = Settings::default();
+        assert_eq!(glow.shadow(inside, Vec3::Y, f32::MAX, &settings).1, 0.0);
     }
 
     #[test]
-    fn blend_transparency_mixes_the_solid_surface_with_whats_behind() {
+    fn a_fuzzy_surface_is_mixed_with_whats_behind_it() {
         use vybe_core::plane::PlaneKind;
         use vybe_core::scene::Object;
         let dir = Vec3::new(0.6, -0.8, 0.0);
@@ -677,7 +795,7 @@ mod tests {
             (look(from, dir), below, under, sky)
         };
         let (solid, ..) = seen(0, 0.0);
-        let (c, below, under, sky) = seen(FLAG_BLEND_TRANSPARENCY, 0.75);
+        let (c, below, under, sky) = seen(FLAG_FUZZY, 0.75);
         // Neither the black tint nor the refraction index plays a part.
         assert!(
             (c - solid.lerp(below, 0.75)).length() < 0.02,
@@ -770,7 +888,7 @@ mod tests {
         assert_eq!(near(&m, 1000.0).0, floor);
         assert_eq!(Medium::inside(&m, 1.5).over(f32::MAX).0, floor);
         // A glowing or blended surface isn't dense.
-        m.flags = FLAG_BLEND_TRANSPARENCY;
+        m.flags = FLAG_FUZZY;
         assert_eq!(near(&m, 10.0).0, 1.0);
         m.flags = FLAG_TINT_BY_DISTANCE;
         assert_eq!(near(&m, 0.0).1, Vec3::ONE);

@@ -177,15 +177,13 @@ Every feature that is added, changed or removed comes with tests in the same cha
 ## Current state (2026-12-28)
 - Material references are the lab's own picture of all 388 installed presets (`make bench
   ARGS="refs materials"`; docs/formats/preview.md). Under 50: mostly the unimplemented solid-texture
-  volume materials (flag 0x200), some three-component colour mixes (`Lavender Blues`), fire and
-  glow presets. The fuzzy rule (flag 0x1) is still a fitted guess and dims `GreenLit`/`Lit Rays`:
-  decode it next to them.
-- Accuracy by `make bench` (score, docs/testing.md; not the older, lenient pixel figure): scenes 90.5 mean,
+  volume materials (flag 0x200) and some three-component colour mixes (`Lavender Blues`). Flag
+  0x2 is the Fuzzy shading mode (docs/formats/shading.md), not a plain blend.
+- Accuracy by `make bench` (score, docs/testing.md; not the older, lenient pixel figure): scenes 90.9 mean,
   93.5 median (52 trusted; `Et eggs` is flagged, its Wine reference is the odd one out,
-  docs/formats/scene.md), materials 83.9 (median 94.2), textures 87.3 (median 100; some of the zeros are
-  presets whose saved preview is stale, e.g. `clay rock`). Lowest scenes: `sulfur planet` 48 (cloud bands, shaded side), `Kairock` 53 (rock
-  relief and shadows: next to look at), `Storm` 62 (low cloud darkening, docs/formats/sky.md), `TheLight`
-  80 (glow inside the sphere), `boo lean-waist` 76, `VLX` 77 (light beams).
+  docs/formats/scene.md), materials 86.1 (median 95.1), textures 87.3 (median 100; some of the zeros are
+  presets whose saved preview is stale, e.g. `clay rock`). Lowest scenes: `sulfur planet` 52 (cloud bands, shaded side), `Kairock` 53 (rock
+  relief and shadows: next to look at), `Storm` 62 (low cloud darkening, docs/formats/sky.md), `boo lean-waist` 76, `VLX` 77 (light beams).
 - Not done: stars, 3DS/3DMF import, CI.
 - A new computer needs the CD again (`make extract`) and, for reference renders, Bryce under Wine
   (re/bryce-wine/README.md, then `make bench ARGS="refs render"`): none of that is in git.

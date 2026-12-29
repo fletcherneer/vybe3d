@@ -9,7 +9,7 @@ use vybe_formats::material::{Material, TextureRef};
 use vybe_formats::texture::Texture;
 use vybe_render::Settings;
 use vybe_render::preview;
-use vybe_render::surface::{FLAG_ADDITIVE, FLAG_BLEND_TRANSPARENCY, FLAG_GLOW, FLAG_NO_REFRACTION};
+use vybe_render::surface::{FLAG_ADDITIVE, FLAG_FUZZY, FLAG_GLOW, FLAG_NO_REFRACTION};
 use vybe_render::volume::{FLAG_BEAMS, FLAG_VOLUME};
 
 use super::texture::TextureEditor;
@@ -366,9 +366,9 @@ fn controls(ui: &mut egui::Ui, m: &mut Material, textures: &[(TextureRef, String
             ),
             (FLAG_GLOW, "Flat glow", "Lit by itself, without shading"),
             (
-                FLAG_BLEND_TRANSPARENCY,
-                "Blend transparency",
-                "The more see-through, the less the surface itself shows",
+                FLAG_FUZZY,
+                "Fuzzy",
+                "Soft at the edges of a solid object; the clearer it is, the less its surface shows",
             ),
             (
                 FLAG_ADDITIVE,

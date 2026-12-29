@@ -22,10 +22,6 @@ For a ray that hits an object, Bryce:
    same way.
 6. Applies haze and fog along the ray (@0x594620, `sky.md`).
 
-**Fuzzy** (material flag 0x1; TheLight's cones) thins a surface out the more it's seen edge on.
-The original's rule isn't decoded: vybe3d mixes it over what's straight behind with a weight of
-0.6 · |n·v|⁴, fitted to Bryce's render of that scene.
-
 So the three terms simply add: a glass sphere with diffusion still shows its diffuse colour
 under the transmitted light. Bryce clamps the final colour per channel.
 
@@ -36,16 +32,34 @@ doesn't refract or reflect what's behind it, whatever its index: measured, not f
 code, from the spotlight beams of `Calypso SpaceBase`, through which Bryce shows the towers
 undistorted. Flag 0x8 turns refraction off (index 1).
 
-## Blend transparency (material flag 0x2, @0x5e3f40)
-Before lighting, Bryce traces straight through the surface and keeps that colour. If the ray
-is leaving the object (it was already inside it), that colour is the whole result: from inside,
-a blend surface isn't there. Otherwise it keeps the record's transparency *t* aside and sets it
-to 0, so there is no transmitted ray, no Fresnel reflection and no light from behind; the
-surface is lit and reflects as if solid; and at the end
+## The Fuzzy shading mode (material flag 0x2, @0x5e3f40)
+Also how most cloud presets get their soft edges. Before lighting, Bryce traces straight
+through the surface and keeps that colour. If the ray is leaving the object (it was already
+inside it), that colour is the whole result: from inside, such a surface isn't there.
+Otherwise it keeps the record's transparency *t* aside and sets it to 0, so there is no
+transmitted ray, no Fresnel reflection and no light from behind; the surface is lit and
+reflects as if solid; and at the end
 
-    colour = colour + t × (behind − colour)
+    colour = behind + opacity × (surface − behind)
 
-No tint, refraction or refraction index plays a part. This is how most cloud presets work.
+No tint, refraction or refraction index plays a part. The **opacity** is 1 − *t* on a flat
+object (the object's method at +0x17c says whether it has an inside; planes don't). On a
+solid it comes from how much of the object the ray crosses (@0x5e79e0). Take the points where
+the ray goes in and comes out, in object space scaled so the object's bounds are 2 across
+each way, and *d* the distance between them. With *m* the material's own transparency value:
+
+    k = clamp(2 − (0.5 − m)·1.8, 1, 3)
+    opacity = clamp(min((d/k)², 2) − (1 + m)·(t − m), 0, 1)
+
+So it is solid through the middle and fades where the ray only clips it. A shadow ray loses
+(1 − *m*) × opacity of its light, keeps its colour, and counts a solid once.
+
+Additive surfaces (flag 0x2000) cast no shadow on anything outside them. A shadow ray that
+starts inside one is still stopped by its far side.
+
+Flag 0x1 isn't read anywhere in the renderer. vybe3d once took it for "Fuzzy" and guessed a
+rule for it. The importer for an older format (@0x5fba30) numbers the modes additive (0x2000),
+this one (0x2), both, light (0x4) and a fifth (0x20, only seen on volume materials).
 
 ## Without refraction (material flag 0x8)
 The transmitted ray is traced and added as above (index 1), and then the same colour, going
