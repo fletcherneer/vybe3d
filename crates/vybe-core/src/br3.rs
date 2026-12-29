@@ -26,6 +26,9 @@ use crate::scene::{
 /// vybe3d units per Bryce unit: Bryce's new objects are unit-sized (a sphere of radius 1), and
 /// vybe3d's are [`DEFAULT_OBJECT_SCALE`].
 pub const UNIT: f32 = DEFAULT_OBJECT_SCALE;
+/// An infinite plane's scale for Bryce's 1: its textures are laid over ten times more Bryce
+/// units than a shape's.
+const PLANE_SCALE: f32 = 10.0;
 
 /// The shape Bryce's documents have unless set otherwise (640 × 480).
 pub const DEFAULT_ASPECT: f32 = 4.0 / 3.0;
@@ -465,6 +468,16 @@ fn convert(b: &bryce::Scene, parts: Vec<Part>, mut scene: Scene) -> Opened {
                 p.name = o.name.clone();
                 p.position.y = height * UNIT;
                 if let Some(mat) = material(b, o) {
+                    // Object Space textures follow the plane's own place and size.
+                    if o.kind == Kind::Plane && in_object_space(&mat) {
+                        let size = |axis: usize| {
+                            let [x, y, z] = [m[axis][0], m[axis][1], m[axis][2]];
+                            (x * x + y * y + z * z).sqrt() as f32 * PLANE_SCALE
+                        };
+                        p.position.x = m[3][0] as f32 * UNIT;
+                        p.position.z = -m[3][2] as f32 * UNIT;
+                        p.scale = Vec3::new(size(0), 1.0, size(2));
+                    }
                     p.material = mat;
                 }
                 scene.add(p);
@@ -732,6 +745,11 @@ pub fn read_textures(path: &std::path::Path) -> crate::Result<SceneTextures> {
 }
 
 /// The object's material and the textures it uses, from the scene.
+/// Whether any of `m`'s textures is laid out in its object's own space (Bryce mapping 0).
+fn in_object_space(m: &ObjectMaterial) -> bool {
+    m.textures.iter().any(|(_, t)| t.mapping == 0)
+}
+
 fn material(b: &bryce::Scene, o: &bryce::Object) -> Option<ObjectMaterial> {
     let mut out = ObjectMaterial {
         material: b.material(o.material?)?.clone(),
@@ -972,6 +990,45 @@ mod tests {
         assert!((top - want).length() < 1e-3, "{top} vs {want}");
         assert!((want - Vec3::new(0.0, 5.0, 2.5)).length() < 1e-4);
         assert!(o.matrix().determinant() > 0.0, "not mirrored");
+    }
+
+    #[test]
+    fn planes_with_object_space_textures_keep_their_place_and_size() {
+        let mut plane = bryce_camera([0.0; 3], Vec3::Z, 1.0).body;
+        plane.kind = Kind::Plane;
+        plane.material = Some(7);
+        plane.placement = [
+            [0.4, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.4],
+            [1.0, 20.0, 40.5],
+        ];
+        let placed = |mapping: u32| {
+            let mut material = vybe_formats::material::Material::default();
+            material.diffuse_color.textures[0] = Some(TextureRef::Procedural(8));
+            let texture = vybe_formats::texture::Texture {
+                mapping,
+                ..Default::default()
+            };
+            let b = bryce::Scene {
+                objects: vec![plane.clone()],
+                cameras: Vec::new(),
+                sky: None,
+                sun: None,
+                size: None,
+                times: None,
+                materials: vec![(7, material)],
+                textures: vec![(8, texture)],
+                pictures: Vec::new(),
+            };
+            let o = &open(&b).scene.objects[0];
+            (o.position, o.scale)
+        };
+        let (at, size) = placed(0);
+        assert_eq!(at, Vec3::new(10.0, 200.0, -405.0));
+        assert!((size - Vec3::new(4.0, 1.0, 4.0)).length() < 1e-5, "{size}");
+        // World-mapped planes don't care where they are, and stay put.
+        assert_eq!(placed(1), (Vec3::new(0.0, 200.0, 0.0), Vec3::ONE));
     }
 
     #[test]

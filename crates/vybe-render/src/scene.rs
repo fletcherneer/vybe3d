@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use glam::{Mat3, Mat4, Vec3};
+use glam::{Mat3, Mat4, Quat, Vec3};
 use vybe_core::material::ObjectMaterial;
 use vybe_core::mesh::Mesh;
 use vybe_core::mesh::Primitive;
@@ -19,8 +19,8 @@ use vybe_materials::{Env, Sample, Tables, TextureEval, noise};
 
 use crate::bvh::{Bvh, Triangle};
 use crate::mapping::{
-    MappingSpace, PictureFrame, bounds, is_world_mapping, mode as mapping, normal_point, place,
-    texture_point,
+    MappingSpace, PictureFrame, bounds, is_world_mapping, mode as mapping, mode, normal_point,
+    place, texture_point,
 };
 use crate::sky::Background;
 use crate::surface::{FLAG_BUMP_FADE, bump_fade};
@@ -33,9 +33,9 @@ const SKY_LIGHT_MIX: f32 = 0.2;
 /// The ground's colour: the viewport's ground, so the two look alike.
 pub use vybe_core::plane::GROUND_COLOR;
 
-/// Bryce's World Space mapping mode: what textures on infinite planes use, whatever theirs is
-/// (a plane has no size of its own to map them over).
-const WORLD_MAPPING: u32 = 1;
+/// Half the width, in an infinite plane's own units, that its Object Space textures are laid
+/// over: Bryce reads them at (point − plane) / 20 Bryce units at scale 1.
+const PLANE_HALF_WIDTH: f32 = 10.0;
 
 /// Ambient light without a sky, as the viewport has it: colour and intensity.
 const DEFAULT_AMBIENT: ([f32; 3], f32) = ([0.5, 0.5, 0.55], 1.0);
@@ -291,12 +291,19 @@ impl RenderScene {
                 planes.push((o.position.y, index, solid));
                 objects.push(RenderObject {
                     mesh: o.mesh.clone(),
-                    to_object: m.inverse(),
+                    // The ray only meets its height; its textures may follow its place
+                    // and size too.
+                    to_object: Mat4::from_scale_rotation_translation(
+                        o.scale,
+                        Quat::IDENTITY,
+                        o.position,
+                    )
+                    .inverse(),
                     normal_matrix: Mat3::IDENTITY,
                     textures: object_textures(
                         &o.material,
                         (local_min, local_max),
-                        Some(WORLD_MAPPING),
+                        true,
                         (Some(Primitive::Square), Vec3::ONE),
                         texture,
                     ),
@@ -347,7 +354,7 @@ impl RenderScene {
                 textures: object_textures(
                     &o.material,
                     (local_min, local_max),
-                    None,
+                    false,
                     (
                         match o.source {
                             Source::Primitive(p) => Some(p),
@@ -614,7 +621,7 @@ fn keep_in_world(normal_matrix: Mat3, gradient: [f64; 3]) -> [f64; 3] {
 fn object_textures(
     m: &ObjectMaterial,
     bounds: (Vec3, Vec3),
-    mapping: Option<u32>,
+    plane: bool,
     (shape, scale): (Option<Primitive>, Vec3),
     lookup: TextureLookup,
 ) -> Vec<ObjectTexture> {
@@ -627,7 +634,16 @@ fn object_textures(
             continue;
         }
         if let Some(t) = lookup(m, id) {
-            let mapping = mapping.unwrap_or(t.mapping);
+            // A plane has no size of its own: only Object Space follows it, at a fixed width;
+            // the other modes are laid out in the world.
+            let (mapping, bounds) = match t.mapping {
+                m if !plane => (m, bounds),
+                mode::OBJECT => {
+                    let half = Vec3::new(PLANE_HALF_WIDTH, 0.0, PLANE_HALF_WIDTH);
+                    (mode::OBJECT, (-half, half))
+                }
+                _ => (mode::WORLD, bounds),
+            };
             let t = m.material.as_read(r, &t);
             let mut texture = ObjectTexture::new(r, &t, mapping, bounds);
             texture.space = texture.space.on(shape, scale);
@@ -1054,5 +1070,35 @@ mod tests {
         // Without a sky, the viewport's defaults.
         let d = Lighting::new(None);
         assert_eq!(d.shadow_intensity, DEFAULT_SHADOW_INTENSITY);
+    }
+
+    #[test]
+    fn object_space_textures_on_a_plane_follow_its_place_and_size() {
+        let mut plane = Object::plane(vybe_core::plane::PlaneKind::Cloud);
+        plane.position = Vec3::new(10.0, 200.0, -400.0);
+        plane.scale = Vec3::new(4.0, 1.0, 4.0);
+        plane.material.material.diffuse_color.textures[0] = Some(TextureRef::Procedural(8));
+        let mut scene = Scene::default();
+        scene.add(plane);
+        let texture = Texture {
+            components: vec![Default::default()],
+            ..Texture::default()
+        };
+        let render = RenderScene::new(
+            &scene,
+            &|_, _| Some(texture.clone()),
+            Arc::new(Tables::fallback()),
+        );
+        let object = &render.objects[0];
+        let at = |p: Vec3| {
+            let local = object.to_object.transform_point3(p);
+            object.textures[0].point(&render.tables, local, p, Vec3::Y)
+        };
+        // At the plane's own position the texture is at its origin; 80 units along x is
+        // 20 of the plane's own, which is its whole width.
+        let origin = at(Vec3::new(10.0, 200.0, -400.0));
+        assert!(origin.iter().all(|c| c.abs() < 1e-6), "{origin:?}");
+        let across = at(Vec3::new(90.0, 200.0, -400.0));
+        assert!((across[0] - 1.0).abs() < 1e-6, "{across:?}");
     }
 }

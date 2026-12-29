@@ -122,7 +122,11 @@ wholly inside a sphere, cube or cylinder; partly overlapping ones are left as th
 glass sphere don't show in Bryce's render). Objects outside any
 group never cut each other, and a loose negative or intersect object is just not drawn
 (`Kairock` has a positive cube and a negative terrain side by side; Bryce's render shows the
-cube whole). A ground plane in
+cube whole). An infinite plane's Object Space textures are read at (point − plane position) / (20 × its
+scale) in Bryce units (traced in `sulfur planet`: a cloud plane at (0, 20, 40.5) with scale 0.4
+and texture scale 0.125 reads its texture at (point − position) / 64, and at y = 0).
+
+A ground plane in
 such a group can't be cut as a mesh: vybe3d brings the negative member along marked as cutting
 the ground, leaves the ground open inside it and draws only what of it lies underground (the
 walls of the hole). `Et eggs` has such cracks in its sand. Bryce under Wine renders them narrower, with
