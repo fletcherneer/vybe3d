@@ -1,10 +1,40 @@
 //! Opens every scene on the CD as a vybe3d scene. Skips without `re/extracted`.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use vybe_core::assets::AssetCache;
+use vybe_core::project::Assets;
 use vybe_core::scene::Source;
 use vybe_core::{br3, project};
+
+/// How many threads share a sweep over the CD.
+const THREADS: usize = 6;
+
+/// Runs `check` over all the items, shared out between threads (each told its number), and
+/// adds up the pair of counts it returns.
+fn sweep<T: Sync>(
+    items: &[T],
+    check: impl Fn(usize, &mut dyn Iterator<Item = &T>) -> (usize, usize) + Sync,
+) -> (usize, usize) {
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        let threads: Vec<_> = (0..THREADS)
+            .map(|n| {
+                let (next, check) = (&next, &check);
+                s.spawn(move || {
+                    let mut mine =
+                        std::iter::from_fn(|| items.get(next.fetch_add(1, Ordering::Relaxed)));
+                    check(n, &mut mine)
+                })
+            })
+            .collect();
+        threads.into_iter().fold((0, 0), |sum, t| {
+            let part = t.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+            (sum.0 + part.0, sum.1 + part.1)
+        })
+    })
+}
 
 fn scenes() -> Vec<PathBuf> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../re/extracted/cd");
@@ -111,51 +141,54 @@ fn every_cd_scene_opens() {
 #[test]
 fn every_cd_scene_keeps_its_materials_through_a_project() {
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../re/extracted");
-    let mut cache = AssetCache::new(Some(data));
     let dir = std::env::temp_dir().join(format!("vybe-br3-materials-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("t.vybe");
-    let (mut textured, mut cut_faces) = (0, 0);
     let scenes = scenes();
     if scenes.is_empty() {
         eprintln!("skipping: no extracted CD");
         return;
     }
-    for path in scenes {
-        let mut o = br3::read_file(&path).unwrap();
-        o.link(&cache.source_for(&path));
-        cut_faces += o
-            .scene
-            .objects
-            .iter()
-            .filter_map(|x| match &x.source {
-                Source::Library(r) => br3::geometry_reference(r)?.2,
-                _ => None,
-            })
-            .count();
-        let project = project::Project {
-            scene: &o.scene,
-            camera: None,
-            thumbnail: None,
-        };
-        project::save(&file, &project).unwrap();
-        let name = path.file_name().unwrap().to_string_lossy();
-        // Nothing of the CD's pictures is copied into the file.
-        let zip = std::fs::read(&file).unwrap();
-        assert!(
-            !zip.windows(9).any(|w| w == b"pictures/"),
-            "{name}: a picture was copied"
-        );
-        let loaded = project::load(&file, &mut cache).unwrap();
-        assert!(loaded.missing.is_empty(), "{name}: {:?}", loaded.missing);
-        for (a, b) in o.scene.objects.iter().zip(&loaded.scene.objects) {
-            assert_eq!(a.material, b.material, "{name}: {}", a.name);
-            // Linked terrains and meshes are read back from the scene file.
-            assert_eq!(a.mesh.positions, b.mesh.positions, "{name}: {}", a.name);
-            assert_eq!(a.mesh.indices, b.mesh.indices, "{name}: {}", a.name);
-            textured += usize::from(!a.material.textures.is_empty());
+    let (textured, cut_faces) = sweep(&scenes, |thread, scenes| {
+        let mut cache = AssetCache::new(Some(data.clone()));
+        let file = dir.join(format!("{thread}.vybe"));
+        let (mut textured, mut cut_faces) = (0, 0);
+        for path in scenes {
+            let mut o = br3::read_file(path).unwrap();
+            o.link(&cache.source_for(path));
+            cut_faces += o
+                .scene
+                .objects
+                .iter()
+                .filter_map(|x| match &x.source {
+                    Source::Library(r) => br3::geometry_reference(r)?.2,
+                    _ => None,
+                })
+                .count();
+            let project = project::Project {
+                scene: &o.scene,
+                camera: None,
+                thumbnail: None,
+            };
+            project::save(&file, &project).unwrap();
+            let name = path.file_name().unwrap().to_string_lossy();
+            // Nothing of the CD's pictures is copied into the file.
+            let zip = std::fs::read(&file).unwrap();
+            assert!(
+                !zip.windows(9).any(|w| w == b"pictures/"),
+                "{name}: a picture was copied"
+            );
+            let loaded = project::load(&file, &mut cache).unwrap();
+            assert!(loaded.missing.is_empty(), "{name}: {:?}", loaded.missing);
+            for (a, b) in o.scene.objects.iter().zip(&loaded.scene.objects) {
+                assert_eq!(a.material, b.material, "{name}: {}", a.name);
+                // Linked terrains and meshes are read back from the scene file.
+                assert_eq!(a.mesh.positions, b.mesh.positions, "{name}: {}", a.name);
+                assert_eq!(a.mesh.indices, b.mesh.indices, "{name}: {}", a.name);
+                textured += usize::from(!a.material.textures.is_empty());
+            }
         }
-    }
+        (textured, cut_faces)
+    });
     assert!(textured > 100, "{textured} textured objects");
     assert!(cut_faces > 10, "{cut_faces} cut faces linked");
     std::fs::remove_dir_all(&dir).unwrap();
@@ -170,16 +203,22 @@ fn every_cd_model_opens_and_survives_a_project() {
         eprintln!("skipping: no extracted CD");
         return;
     }
-    let mut cache = AssetCache::new(Some(data));
     let dir = std::env::temp_dir().join(format!("vybe-br3-models-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("t.vybe");
-    let (mut models, mut parts) = (0, 0);
-    for path in libraries {
-        let ccmf = vybe_ccmf::CcmfFile::parse(std::fs::read(&path).unwrap()).unwrap();
-        for model in vybe_formats::scene::read_library(&ccmf).unwrap() {
+    // One at a time: a library can hold a hundred models, too many for one thread.
+    let mut all = Vec::new();
+    for path in &libraries {
+        let ccmf = vybe_ccmf::CcmfFile::parse(std::fs::read(path).unwrap()).unwrap();
+        let models = vybe_formats::scene::read_library(&ccmf).unwrap();
+        all.extend(models.into_iter().map(|m| (path, m)));
+    }
+    let (models, parts) = sweep(&all, |thread, all| {
+        let mut cache = AssetCache::new(Some(data.clone()));
+        let file = dir.join(format!("{thread}.vybe"));
+        let (mut models, mut parts) = (0, 0);
+        for (path, model) in all {
             assert!(!model.name.is_empty() && model.preview.is_some());
-            let objects = br3::read_model(&path, model.id, &cache.source_for(&path))
+            let objects = br3::read_model(path, model.id, &cache.source_for(path))
                 .unwrap_or_else(|e| panic!("{}: {}", model.name, e.chain()));
             assert!(!objects.is_empty(), "{}: nothing in it", model.name);
             let mut scene = vybe_core::scene::Scene::default();
@@ -215,9 +254,45 @@ fn every_cd_model_opens_and_survives_a_project() {
             models += 1;
             parts += scene.objects.len();
         }
-    }
+        (models, parts)
+    });
     println!("{models} models, {parts} parts");
     assert!(models > 200, "{models} models");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A small scene with a cut face in another material.
+const CUT_SCENE: &str = "AnimatingObjects/AnimateTutor.br3";
+
+/// Cutting is slow, so asking for one surface of a cut object keeps the others too. (Reopening a
+/// project used to cut again for each: minutes for a scene with many cuts.)
+#[test]
+fn a_cut_objects_surfaces_are_all_made_at_once() {
+    let Some(scene) = scenes().into_iter().find(|p| p.ends_with(CUT_SCENE)) else {
+        eprintln!("skipping: no extracted CD");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("vybe-br3-cuts-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let copy = dir.join("cuts.br3");
+    std::fs::copy(scene, &copy).unwrap();
+    let mut cache = AssetCache::new(Some(dir.clone()));
+    let mut o = br3::read_file(&copy).unwrap();
+    o.link(&cache.source_for(&copy));
+    let face = o.scene.objects.iter().find_map(|x| match &x.source {
+        Source::Library(r) => br3::geometry_reference(r)?
+            .2
+            .map(|_| (r.clone(), x.mesh.clone())),
+        _ => None,
+    });
+    let (face, mesh) = face.expect("the scene has a cut face");
+    let whole = face.rsplit_once('/').unwrap().0;
+    cache.library(whole).unwrap();
+    // With the file gone, only what was kept can answer.
+    std::fs::remove_file(&copy).unwrap();
+    let kept = cache.library(&face).unwrap();
+    assert_eq!(kept.positions, mesh.positions);
+    assert!(cache.library("cuts.br3#99999").is_err());
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

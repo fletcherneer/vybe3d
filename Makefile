@@ -12,7 +12,7 @@ export PATH := $(HOME)/.cargo/bin:$(PATH)
 
 STAMP := $(DATA)/.extracted
 
-.PHONY: help run dev extract reextract build test lint fmt decompile clean clean-data
+.PHONY: help run dev extract reextract build test bench lint fmt decompile clean clean-data
 
 help: ## Show this help
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN{FS=":.*## "}{printf "  make %-10s %s\n", $$1, $$2}'
@@ -37,6 +37,13 @@ build: ## Build everything (release)
 
 test: ## Run all tests (CD-based tests skip if nothing is extracted)
 	cargo test --workspace
+
+# Capped where systemd can, so a runaway test can't take the machine down.
+CAP := $(shell command -v systemd-run >/dev/null 2>&1 && echo systemd-run --user --scope -q -p MemoryMax=12G -p MemorySwapMax=0)
+
+bench: ## Test everything and compare renders with Bryce's, live in the browser (docs/testing.md)
+	cargo build --release -p vybe-bench
+	$(CAP) target/release/vybe-bench $(ARGS)
 
 lint: ## Format check and clippy with warnings as errors
 	cargo fmt --all --check

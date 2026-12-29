@@ -13,6 +13,8 @@
 *.vybe
 # A private Wine prefix holding the user's own Bryce install (for comparing renders): never commit it.
 /re/wine/
+# The test bench's reference renders, runs and baseline show Bryce content: never commit them.
+/re/bench/
 
 # Editor settings and local reverse-engineering scratch scripts.
 /.vscode/

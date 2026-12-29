@@ -3,7 +3,7 @@
 A modern, cross-platform (Ubuntu first, then macOS and Windows) Rust rebuild of **Bryce 3D** (MetaCreations, 1997–98). The goal is full feature parity with the original, plus modern controls. vybe3d must load every asset shipped on the original CD.
 
 ## Asset and legal policy (non-negotiable)
-- The CD (`Bryce3DCD.iso`) and everything taken from it are copyrighted. **Never commit them**, and never commit anything derived from them either: extracted files, converted textures, decompiled code, Ghidra projects or screenshots. `.gitignore` covers `*.iso`, `re/extracted/`, `re/ghidra/projects/`, `re/ghidra/out/` and `assets-cache/`.
+- The CD (`Bryce3DCD.iso`) and everything taken from it are copyrighted. **Never commit them**, and never commit anything derived from them either: extracted files, converted textures, decompiled code, Ghidra projects or screenshots. `.gitignore` covers `*.iso`, `re/extracted/`, `re/ghidra/projects/`, `re/ghidra/out/`, `re/bench/`, `re/wine/` and `assets-cache/`.
 - Users get the assets through `vybe3d import [disc|image|device]`, which copies them from their own CD into a private local library.
 - Small data tables that the original needs at runtime (e.g. the noise seed) are read from the user's own binaries at import time (`vybe_formats::pe`). Never hardcode them.
 - Reverse engineering is only for interoperability, meaning file formats and algorithm behaviour. Write clean-room Rust from the documented understanding (`docs/formats/*.md`). Never paste decompiled code into `crates/`.
@@ -67,8 +67,7 @@ crates/
                of an `.obp` library), csg (BSP-tree mesh booleans). Errors: thiserror `Error` + a `Context` trait; `e.chain()` gives the full message
   vybe-materials procedural texture evaluator (noise kernels/octaves, filters, colour maps, combination;
                docs/formats/texture.md). `Tables` come from the user's exe (`fallback()` without it).
-               tests/cd_previews.rs renders every .brt preset against Bryce's own previews
-               (`VYBE_TEXTURE_SHEET=<dir>` writes comparison images)
+               vybe-bench measures it against Bryce's own previews
   vybe-render  CPU ray tracer (rayon) with Bryce's shading model (docs/formats/shading.md): bvh, surface
                (material + flags + textured channels → Surface), shade (trace: lighting, shadows through
                transparent layers, reflection, refraction), volume (cloud/fire materials, marched through
@@ -78,12 +77,12 @@ crates/
                mapping mode, `MappingSpace`; `PictureFrame` = how pictures wrap, mirrored by
                scene.wgsl's `picture_uv`: change both together), preview (Bryce's material preview scene, measured), moon (the moon once the sun is down, and the
                rings around sun and moon; its picture comes from the user's `prog/Data/moonimage.dat`).
-               tests/cd_material_previews.rs renders every standard material preset against Bryce's
-               thumbnails (`VYBE_MATERIAL_SHEET=<file.ppm>` writes a comparison sheet);
-               tests/cd_scenes.rs renders every CD scene against Bryce's own renders of it in
-               re/wine/renders/scenes (`VYBE_SCENE_SHEET=<file.ppm>`, `VYBE_SCENE=<name>`;
-               `VYBE_SCENE_REPORT=<dir>` renders at full size and writes each pair beside Bryce's
-               render plus `report.txt`, worst first: use it to measure accuracy); skips without them
+               Its accuracy is measured by vybe-bench
+  vybe-bench   the test bench (`make bench`, docs/testing.md): cargo test + renders of every scene,
+               material and texture we have Bryce's picture of, on a live page that becomes the report
+               (page.html, a local file polling run.js: no server); metric (the score: change it only
+               with docs/testing.md and `VERSION`), library (reference renders in re/bench/references),
+               baseline (accepted scores), cases, code (follows cargo test), run
   (planned) vybe-sky, vybe-anim
   vybe-app     the editor (eframe 0.38 + wgpu 30), binary `vybe3d [files…]`. Scene builder: primitives, CD
                models and terrain maps, material presets, picking/drag-move, undo, sky editor.
@@ -125,8 +124,9 @@ crates/
 docs/formats/  one markdown spec per reverse-engineered format
 re/ghidra/     headless analysis scripts (analyze.sh, ExportDecompiled.java)
 re/bryce-wine/ runs the user's own installed Bryce under Wine in a nested X server (Xephyr) and drives
-               Render to Disk with xdotool: reference renders for tests (render.sh, render-all.sh, README)
-re/wine/       (gitignored) the Wine prefix and Bryce's renders: never commit them
+               Render to Disk with xdotool: reference renders for tests (render.sh, README)
+re/wine/       (gitignored) the Wine prefix: never commit it
+re/bench/      (gitignored) the bench's reference renders, runs and baseline: never commit them
 re/extracted/  (gitignored) CD contents in cd/, the installed program in prog/
 ```
 
@@ -148,6 +148,10 @@ re/extracted/  (gitignored) CD contents in cd/, the installed program in prog/
 - egui 0.38 API notes: `App::ui(&mut self, ui, frame)` (not `update`), `egui::Panel::left/right/top(..).show(ui, ..)`, and `CentralPanel::default().show(ui, ..)`. Custom GPU drawing goes through `egui_wgpu::Callback::new_paint_callback` (see `renderer.rs`).
 - Build: `cargo build --workspace`. Test: `cargo test --workspace`.
 - Lint: `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --all --check`.
+- Accuracy: `make bench` (`ARGS="run --quick storm"` for one case, quickly). Run it for any change that
+  could affect rendering; the user watches the page live, so don't pass `--no-open` when they're there.
+  Report the suite means and anything worse than its baseline; `accept` a new baseline only when the
+  change in scores is understood.
 - Extract the CD: `cargo run --release -p vybe-tools -- extract Bryce3DCD.iso re/extracted`.
 - Decompile specific addresses (creates functions Ghidra missed, e.g. vtable-only methods): `re/ghidra/decompile_at.sh "Bryce 3D.exe" out.c <hexaddr>…`
 - Decompile: `re/ghidra/analyze.sh [binary…]` writes `re/ghidra/out/<binary>/{decompiled.c,strings.txt}`. Ghidra and JDK 25 live in `~/tools` (no sudo needed); override with `GHIDRA_HOME`/`JAVA_HOME`.
@@ -171,14 +175,15 @@ Every feature that is added, changed or removed comes with tests in the same cha
 - The functional spec is `re/extracted/cd/Bryce 3D User Guide/*.pdf`. Ignore DirectX5, the `.acv/.mpd/.uc/.csp/.sbk` driver files, and the third-party installers.
 
 ## Current state (2026-12-28)
-- Scene accuracy (`VYBE_SCENE_REPORT`): 47 of 53 CD scenes at 95% or better, mean 97.45. Below:
-  `Storm` 86.6 (low cloud darkening, docs/formats/sky.md), `Et eggs` 88.6 (the Wine reference is the
-  odd one out; the CD's movie agrees with vybe3d, docs/formats/scene.md), `Kairock` 90.3 (rock relief
-  and shadows: next to look at), `sulfur_planet` 92.7 (cloud bands, shaded side), `VLX` 92.9 (light
-  beams), `TheLight` 93.0 (glow inside the sphere too bright).
+- Accuracy by `make bench` (score, docs/testing.md; not the older, lenient pixel figure): scenes 90.3 mean,
+  93.2 median (52 trusted; `Et eggs` is flagged, its Wine reference is the odd one out,
+  docs/formats/scene.md), materials 53.8, textures 87.3 (median 100; some of the zeros are
+  presets whose saved preview is stale, e.g. `clay rock`). Lowest scenes: `sulfur planet` 50 (cloud bands, shaded side), `Kairock` 53 (rock
+  relief and shadows: next to look at), `Storm` 62 (low cloud darkening, docs/formats/sky.md), `TheLight`
+  68 (glow inside the sphere too bright), `boo lean-waist` 76, `VLX` 77 (light beams).
 - Not done: stars, 3DS/3DMF import, CI.
 - A new computer needs the CD again (`make extract`) and, for reference renders, Bryce under Wine
-  (re/bryce-wine/README.md): none of that is in git.
+  (re/bryce-wine/README.md, then `make bench ARGS="refs render"`): none of that is in git.
 - Run tests without `--release` too: overflow and egui checks only happen in debug builds.
 
 ## Conventions

@@ -10,7 +10,7 @@ comments and attachments:
 1. **Never submit anything taken from the Bryce CD or the Bryce program.** That includes disc
    images, extracted or converted files (skies, materials, models, terrains, textures, images,
    help files), presets, and screenshots or renders that show Bryce content. Git already ignores
-   `*.iso`, `re/extracted/`, `re/ghidra/projects/` and `re/ghidra/out/`; keep it that way.
+   `*.iso`, `re/extracted/`, `re/bench/`, `re/ghidra/projects/` and `re/ghidra/out/`; keep it that way.
 2. **Never submit decompiled or disassembled code**, in code, docs or comments. Reverse
    engineering is only for interoperability: understanding file formats and how algorithms
    behave. Describe what you learn in your own words in `docs/formats/<format>.md`, citing
@@ -29,7 +29,9 @@ A contribution that breaks these rules will be removed, along with its history i
 
 - Rust 2024, stable toolchain. `unsafe` is forbidden workspace-wide.
 - Before sending a change, run `make lint` (rustfmt and clippy with warnings as errors) and
-  `make test`.
+  `make test`. If it could change how things render, also run `make bench`, which measures
+  renders against Bryce's own ([docs/testing.md](docs/testing.md)). Its reports show Bryce
+  content, so give the figures but don't attach the pictures.
 - Parsers must never panic on bad input: bounds-check everything and return errors.
 - Keep dependencies lean and pure-Rust where possible.
 

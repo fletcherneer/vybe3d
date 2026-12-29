@@ -12,8 +12,5 @@ vybe-core = { path = "../vybe-core" }
 vybe-formats = { path = "../vybe-formats" }
 vybe-materials = { path = "../vybe-materials" }
 
-[dev-dependencies]
-vybe-ccmf = { path = "../vybe-ccmf" }
-
 [lints]
 workspace = true

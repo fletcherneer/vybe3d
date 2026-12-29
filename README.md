@@ -84,9 +84,9 @@ What works today:
   the sky and the camera Bryce renders from. Objects that cut cracks into the ground show as
   holes in ray-traced renders; the live view only shows such an object while it's selected. The status line says if anything was left out. A
   project saved from a scene in your library links to its terrains, meshes, textures and
-  pictures there; from a scene anywhere else it keeps copies. Most of the CD's example scenes
-  render close to Bryce's own renders of them (47 of 53 score 95% or better); a handful still
-  differ visibly
+  pictures there; from a scene anywhere else it keeps copies. Many of the CD's example scenes
+  render close to Bryce's own renders of them, and others still differ visibly
+  ([how that's measured](docs/testing.md))
 
 Still to come, roughly in this order:
 

@@ -21,3 +21,30 @@ all = { level = "warn", priority = -1 }
 # The noise kernels wrap 32-bit integers the way the original does.
 [profile.dev.package.vybe-materials]
 overflow-checks = false
+opt-level = 2
+
+# Ray tracing, scene building and reading whole CDs are too slow to test unoptimised. Overflow
+# and debug checks stay on in our own crates: some mistakes only show up there.
+[profile.dev.package.vybe-render]
+opt-level = 2
+[profile.dev.package.vybe-core]
+opt-level = 2
+[profile.dev.package.vybe-noise]
+opt-level = 2
+[profile.dev.package.vybe-formats]
+opt-level = 2
+[profile.dev.package.vybe-ccmf]
+opt-level = 2
+# The libraries those lean on (not all of them: the user interface's take minutes to build).
+[profile.dev.package.glam]
+opt-level = 2
+[profile.dev.package.image]
+opt-level = 2
+[profile.dev.package.png]
+opt-level = 2
+[profile.dev.package.serde_json]
+opt-level = 2
+[profile.dev.package.zip]
+opt-level = 2
+[profile.dev.package.zlib-rs]
+opt-level = 2

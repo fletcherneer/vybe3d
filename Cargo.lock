@@ -2885,6 +2885,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "vybe-bench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "image",
+ "serde",
+ "serde_json",
+ "vybe-ccmf",
+ "vybe-core",
+ "vybe-formats",
+ "vybe-materials",
+ "vybe-render",
+]
+
+[[package]]
 name = "vybe-ccmf"
 version = "0.1.0"
 dependencies = [
@@ -2960,7 +2976,6 @@ version = "0.1.0"
 dependencies = [
  "glam",
  "rayon",
- "vybe-ccmf",
  "vybe-core",
  "vybe-formats",
  "vybe-materials",

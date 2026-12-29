@@ -106,40 +106,31 @@ pub fn geometry_reference(rel: &str) -> Option<(&str, u32, Option<u32>)> {
     holds_objects(std::path::Path::new(file)).then_some((file, id.parse().ok()?, cutter))
 }
 
-/// The geometry of the terrain, mesh or cut shape with `id` in the file at `path`, or of the
-/// surface `cutter` gave it.
+/// The geometry of the terrain, mesh or cut shape with `id` in the file at `path` (`None`), and
+/// of the surface each of its cutters (by id) gave it. All at once, since cutting is slow and
+/// makes them together.
 pub fn read_geometry(
     path: &std::path::Path,
     id: u32,
-    cutter: Option<u32>,
-) -> crate::Result<Arc<Mesh>> {
+) -> crate::Result<Vec<(Option<u32>, Arc<Mesh>)>> {
     let scene = decode_file(path)?;
     let all = parts(&scene);
-    // A negative object that opens the ground is only listed as its group's cutter.
-    let hole = || {
-        let (_, p) = all
-            .iter()
-            .flat_map(|p| &p.cuts)
-            .find(|(_, c)| c.object.id == id)?;
-        cutter.is_none().then(|| p.solid()).flatten()
+    let (base, faces) = match all.iter().find(|p| p.object.id == id) {
+        Some(p) => p.cut_apart(&|c| wears_its_own(&scene, p.object, c)),
+        // A negative object that opens the ground is only listed as its group's cutter.
+        None => {
+            let cutter = all
+                .iter()
+                .flat_map(|p| &p.cuts)
+                .find(|(_, c)| c.object.id == id);
+            (cutter.and_then(|(_, p)| p.solid()), Vec::new())
+        }
     };
-    let found = all
-        .iter()
-        .find(|p| p.object.id == id)
-        .map_or_else(hole, |p| {
-            let (base, faces) = p.cut_apart(&|c| wears_its_own(&scene, p.object, c));
-            match cutter {
-                None => base,
-                Some(cutter) => faces
-                    .into_iter()
-                    .find(|(c, _)| c.id == cutter)
-                    .map(|(_, o)| o),
-            }
-        });
-    match found {
-        Some(o) => Ok(o.mesh),
-        None => crate::error::bail!("{} has no geometry {id}", path.display()),
-    }
+    Ok(base
+        .into_iter()
+        .map(|o| (None, o.mesh))
+        .chain(faces.into_iter().map(|(c, o)| (Some(c.id), o.mesh)))
+        .collect())
 }
 
 /// Whether the surface `cutter` leaves on `base` looks different from `base`'s own.

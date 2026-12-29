@@ -1,0 +1,21 @@
+[package]
+name = "vybe-bench"
+description = "vybe3d's test bench: runs the tests with a live view, scores renders against Bryce's own and manages the reference renders"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "bmp"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+vybe-ccmf = { path = "../vybe-ccmf" }
+vybe-core = { path = "../vybe-core" }
+vybe-formats = { path = "../vybe-formats" }
+vybe-materials = { path = "../vybe-materials" }
+vybe-render = { path = "../vybe-render" }
+
+[lints]
+workspace = true

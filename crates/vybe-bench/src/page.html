@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>vybe3d test bench</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --page: light-dark(#f4f4f2, #111213);
+  --surface: light-dark(#ffffff, #1a1b1d);
+  --line: light-dark(#dededa, #303236);
+  --text: light-dark(#191919, #efefef);
+  --muted: light-dark(#666666, #9c9c9c);
+  --accent: light-dark(#257de0, #338ced);
+  --track: light-dark(#e6ebf2, #2a3038);
+  --good: light-dark(#00700f, #3cc552);
+  --bad: light-dark(#c42a2b, #ff8182);
+  --warn: light-dark(#8a5a00, #e0a63a);
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--text); font: 15px/1.5 system-ui, sans-serif; }
+main, header > div { max-width: 1320px; margin: 0 auto; padding: 0 24px; }
+header { background: var(--surface); border-bottom: 1px solid var(--line); padding: 16px 0; position: sticky; top: 0; z-index: 2; }
+header .top { display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap; }
+h1 { font-size: 18px; margin: 0; }
+h2 { font-size: 16px; margin: 32px 0 12px; }
+.muted { color: var(--muted); }
+.good { color: var(--good); } .bad { color: var(--bad); } .warn { color: var(--warn); }
+#verdict { font-weight: 600; margin-left: auto; }
+.bar { height: 6px; border-radius: 3px; background: var(--track); overflow: hidden; }
+.bar i { display: block; height: 100%; background: var(--accent); border-radius: 3px; }
+#progress { margin-top: 12px; }
+#progress .bar i { transition: width .4s; }
+#now { font-size: 13px; margin-top: 6px; min-height: 20px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.panel, .tile { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 16px; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-top: 24px; }
+.tile b { display: block; font-size: 30px; line-height: 1.2; font-weight: 600; }
+.tile small { display: block; color: var(--muted); font-size: 13px; }
+#live { margin-top: 24px; }
+.two { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+figure { margin: 0; } figcaption { font-size: 13px; color: var(--muted); margin-bottom: 4px; }
+#live img { width: 100%; max-height: 52vh; object-fit: contain; object-position: left top; display: block; }
+#recent { font: 13px/1.6 ui-monospace, monospace; margin: 0; padding: 0; list-style: none; overflow: hidden; }
+#recent li { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+pre { overflow: auto; max-height: 360px; background: var(--page); padding: 12px; border-radius: 6px; font-size: 13px; }
+.controls { display: flex; gap: 8px 16px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; font-size: 14px; }
+select, input, button { font: inherit; color: inherit; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 5px 10px; }
+button { cursor: pointer; } button[aria-pressed=true] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.scroll { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font-size: 14px; }
+th { text-align: left; font-weight: 500; color: var(--muted); font-size: 13px; }
+th, td { padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+tr:last-child td { border-bottom: 0; }
+.n { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+#cases img { height: 60px; width: 80px; object-fit: contain; display: block; }
+#cases td:first-child, #cases td:nth-child(2) { width: 100px; padding-right: 0; }
+#cases .name button { border: 0; background: none; padding: 0; font-weight: 600; text-align: left; }
+#cases .name button:hover { text-decoration: underline; }
+#cases .name small { display: block; }
+#cases .score { min-width: 110px; } #cases .score .bar { margin-top: 4px; }
+dialog { width: min(1400px, 96vw); max-width: none; max-height: 96vh; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); color: var(--text); padding: 20px; }
+dialog::backdrop { background: #000a; }
+#vhead { display: flex; gap: 12px; align-items: baseline; flex-wrap: wrap; }
+#vhead h2 { margin: 0; } #vhead .right { margin-left: auto; display: flex; gap: 8px; }
+#stage { margin: 12px 0; }
+#stage img { display: block; width: 100%; max-height: 62vh; object-fit: contain; background: #000; }
+#stage img.small { image-rendering: pixelated; }
+.stack { position: relative; } .stack img + img { position: absolute; inset: 0; height: 100%; }
+#stage input { width: 100%; padding: 0; margin-top: 10px; }
+dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin: 12px 0 0; }
+dt { color: var(--muted); font-size: 13px; } dd { margin: 0; font-size: 18px; font-variant-numeric: tabular-nums; }
+details { margin-top: 12px; } summary { cursor: pointer; }
+footer { height: 48px; }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<header><div>
+  <div class="top"><h1>vybe3d test bench</h1><span id="about" class="muted"></span><span id="verdict" role="status">Starting…</span></div>
+  <div id="progress"><div class="bar"><i style="width:0"></i></div><div id="now" class="muted"></div></div>
+</div></header>
+<main>
+  <section id="live" class="panel" hidden>
+    <ul id="recent" hidden></ul>
+    <div class="two" id="drawing" hidden>
+      <figure><figcaption>Bryce</figcaption><img id="liveTheirs" alt="Bryce's render"></figure>
+      <figure><figcaption>vybe3d, drawing now</figcaption><img id="liveOurs" alt="Our render so far"></figure>
+    </div>
+  </section>
+  <section class="tiles" id="tiles"></section>
+  <div id="notes"></div>
+  <section id="failures" hidden><h2>Failed code tests</h2><div id="failed"></div></section>
+  <section id="comparisons" hidden>
+    <h2>Render comparisons</h2>
+    <div class="controls">
+      <label>Show <select id="suite"><option value="">everything</option><option value="scenes">scenes</option><option value="materials">materials</option><option value="textures">textures</option></select></label>
+      <label>Only <select id="which"><option value="">all</option><option value="worse">worse than baseline</option><option value="better">better than baseline</option><option value="flag">flagged references</option><option value="error">errors</option></select></label>
+      <label>Sort by <select id="sort"><option value="score">lowest score</option><option value="change">biggest drop</option><option value="colour">lowest colour</option><option value="structure">lowest structure</option><option value="area">lowest area</option><option value="name">name</option><option value="seconds">slowest</option></select></label>
+      <label>Find <input id="find" type="search" size="16"></label>
+      <span id="count" class="muted"></span>
+    </div>
+    <div class="panel scroll" style="padding:0"><table id="cases">
+      <thead><tr><th>Bryce</th><th>vybe3d</th><th>Name</th><th class="score">Score</th><th class="n">Colour</th><th class="n">Structure</th><th class="n">Area</th><th class="n">Change</th></tr></thead>
+      <tbody></tbody>
+    </table></div>
+  </section>
+  <section id="earlier" hidden><h2>This run and earlier ones</h2><div class="panel scroll" style="padding:0"><table>
+    <thead><tr><th>Run</th><th>Commit</th><th class="n">Scenes</th><th class="n">Materials</th><th class="n">Textures</th></tr></thead><tbody></tbody></table></div>
+    <p class="muted">Mean scores of whole runs in the same mode.</p></section>
+  <section id="references" hidden><h2>Reference library</h2><details class="panel"><summary id="refcount"></summary><div class="scroll"><table>
+    <thead><tr><th>Scene</th><th>State</th><th>Size</th><th>Made with</th><th>Added</th></tr></thead><tbody></tbody></table></div></details></section>
+  <section><h2>How the score works</h2><div class="panel">
+    <p style="margin-top:0">Every render is compared with Bryce's own picture at the same size, by a fixed formula. 100 means identical.</p>
+    <ul>
+      <li><b>Colour</b>: how close the colours are, from the mean CIE ΔE (0 scores 100; 50 or more scores 0).</li>
+      <li><b>Structure</b>: whether shapes, edges and texture line up (SSIM of the brightness).</li>
+      <li><b>Area</b>: the share of the picture, in blocks, whose average colour is about right. Finds what's missing or misplaced.</li>
+      <li><b>Score</b>: the geometric mean of the three, so failing one can't be hidden by the others.</li>
+    </ul>
+    <p style="margin-bottom:0">Averages leave out flagged references. The older pixel figure is lenient: it's shown for comparison only. The full definition is in <code>docs/testing.md</code>.</p>
+  </div></section>
+</main>
+<footer></footer>
+<dialog id="viewer" aria-labelledby="vname">
+  <div id="vhead"><h2 id="vname"></h2><span id="vgroup" class="muted"></span>
+    <span class="right"><button id="prev">← Previous</button><button id="next">Next →</button><button id="close">Close</button></span></div>
+  <div class="controls" id="modes" style="margin:12px 0 0"></div>
+  <div id="stage"></div>
+  <div id="vnotes"></div>
+  <dl id="vscores"></dl>
+</dialog>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const POLL = 500, STALE = 15;
+let run = null, shown = [], viewing = null, mode = "side", drawn = "", blink = 0;
+
+// Everything goes in as text, never as HTML: names come from files.
+function el(tag, props = {}, ...children) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) k === "class" ? e.className = v : k === "style" ? e.style.cssText = v : e[k] = v;
+  e.append(...children.filter(c => c !== null && c !== undefined));
+  return e;
+}
+const one = v => v === null || v === undefined ? "–" : v.toFixed(1);
+const pic = (c, what) => encodeURI(`${c.files}-${what}.png`);
+const title = s => s[0].toUpperCase() + s.slice(1);
+const when = s => new Date(s * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+function lasted(s) { s = Math.max(0, Math.round(s)); return s < 60 ? `${s} s` : `${Math.floor(s / 60)} min ${s % 60} s`; }
+const change = c => c.scores && c.accepted !== null ? c.scores.score - c.accepted : null;
+function changeText(c) {
+  const d = change(c);
+  if (d === null) return el("span", { class: "muted" }, "new");
+  if (Math.abs(d) < 0.05) return el("span", { class: "muted" }, "0.0");
+  return el("span", { class: c.worse ? "bad" : d > 0.25 ? "good" : "muted" }, `${d > 0 ? "▲ +" : "▼ −"}${Math.abs(d).toFixed(1)}`);
+}
+const bar = v => el("div", { class: "bar" }, el("i", { style: `width:${Math.max(0, Math.min(100, v))}%` }));
+
+// Called by run.js each time it's loaded.
+function show(r) { run = r; header(); live(); tiles(); if (changed()) { failures(); table(); rest(); } }
+function changed() {
+  const t = run.tests, now = [run.finished, run.cases.filter(c => c.state !== "waiting" && c.state !== "running").length, t && t.failed.length, t && t.finished].join();
+  if (now === drawn) return false;
+  drawn = now; return true;
+}
+
+function totals() {
+  const t = run.tests, done = run.cases.filter(c => c.state === "done" || c.state === "error").length;
+  return { done: done + (t ? t.passed + t.ignored + t.failed.length : 0), all: run.cases.length + (t ? t.total : 0), cases: done };
+}
+function header() {
+  const failed = (run.tests ? run.tests.failed.length : 0), errors = run.cases.filter(c => c.state === "error").length, worse = run.cases.filter(c => c.worse).length;
+  $("about").textContent = `${when(run.started)} · commit ${run.commit} · ${run.mode}${run.whole ? "" : ", a selection"}`;
+  const bad = [failed && `${failed} failed`, errors && `${errors} couldn't render`, worse && `${worse} got worse`].filter(Boolean).join(", ");
+  const dead = !run.finished && Date.now() / 1000 - run.updated > STALE;
+  const v = $("verdict"), end = run.finished || (dead ? run.updated : Date.now() / 1000), took = lasted(end - run.started);
+  v.className = bad ? "bad" : run.finished ? "good" : dead ? "warn" : "";
+  v.textContent = run.finished ? (bad ? `✕ ${bad}` : "✓ Passed") + ` · ${took}` : dead ? `⚠ Stopped before the end${bad ? ` · ${bad}` : ""}` : `Running · ${took}${bad ? ` · ✕ ${bad}` : ""}`;
+  const n = totals();
+  $("progress").hidden = !!run.finished;
+  $("progress").querySelector("i").style.width = `${n.all ? 100 * n.done / n.all : 0}%`;
+  const c = run.cases.find(c => c.state === "running"), t = run.tests;
+  $("now").textContent = `${n.done} of ${n.all} · ` + (c ? `${title(c.suite)}: ${c.name}` : t && !t.finished ? (t.total ? "Code tests" : "Building the code tests…") : "");
+  document.title = run.finished ? `${bad ? "✕" : "✓"} vybe3d test bench` : `${n.all ? Math.floor(100 * n.done / n.all) : 0}% vybe3d test bench`;
+}
+
+// Swapped in once loaded, so the picture never flickers.
+function swap(img, src) {
+  if (img.dataset.want === src) return;
+  img.dataset.want = src;
+  const next = new Image();
+  next.onload = () => { if (img.dataset.want === src) img.src = src; };
+  next.src = src;
+}
+function live() {
+  const t = run.tests, c = run.cases.find(c => c.state === "running"), testing = t && !t.finished;
+  $("live").hidden = !!run.finished || !(testing || c);
+  $("recent").hidden = !testing;
+  if (testing) $("recent").replaceChildren(...(t.recent.length ? [...t.recent].reverse().map(n => {
+    const bad = t.failed.some(f => f.name === n);
+    return el("li", {}, el("span", { class: bad ? "bad" : "good" }, bad ? "✕ " : "✓ "), n);
+  }) : [el("li", { class: "muted" }, "The first tests appear here once they're built.")]));
+  $("drawing").hidden = !c;
+  if (c) { swap($("liveTheirs"), pic(c, "bryce")); swap($("liveOurs"), `live.png?${run.live}`); }
+}
+
+function tiles() {
+  const out = [], t = run.tests;
+  if (t) out.push(el("div", { class: "tile" }, "Code tests",
+    el("b", { class: t.failed.length ? "bad" : "" }, t.failed.length ? `${t.failed.length} failed` : `${t.passed} passed`),
+    el("small", {}, `${t.passed + t.ignored + t.failed.length} of ${t.total || "?"}${t.ignored ? `, ${t.ignored} ignored` : ""}`)));
+  for (const s of run.summaries) {
+    const all = run.cases.filter(c => c.suite === s.suite), left = all.filter(c => c.flag && c.scores).length;
+    // Like with like: only cases that count now and were accepted before.
+    const known = all.filter(c => !c.flag && change(c) !== null), d = known.length ? known.reduce((a, c) => a + change(c), 0) / known.length : null;
+    out.push(el("div", { class: "tile" }, `${title(s.suite)}: mean score`, el("b", {}, one(s.mean)), bar(s.mean),
+      el("small", { style: "margin-top:6px" }, `median ${one(s.median)}, lowest ${one(s.lowest)}, over ${s.cases} of ${all.length}${left ? ` (${left} flagged)` : ""}`),
+      el("small", {}, d === null ? "no baseline yet" : `${d >= 0 ? "+" : "−"}${Math.abs(d).toFixed(2)} against the baseline`),
+      el("small", {}, `old pixel figure ${one(s.pixel)}`)));
+  }
+  $("tiles").replaceChildren(...out);
+  $("notes").replaceChildren(...run.notes.map(n => el("p", { class: "warn" }, `⚠ ${n}`)));
+}
+
+function failures() {
+  const f = run.tests ? run.tests.failed : [];
+  $("failures").hidden = !f.length;
+  $("failed").replaceChildren(...f.map(x => el("details", { class: "panel", open: f.length < 4 }, el("summary", {}, el("span", { class: "bad" }, "✕ "), x.name), el("pre", {}, x.output || "No output yet."))));
+}
+
+const sorts = {
+  score: c => c.scores.score, colour: c => c.scores.colour, structure: c => c.scores.structure, area: c => c.scores.area,
+  change: c => change(c) ?? Infinity, seconds: c => -c.seconds,
+};
+function table() {
+  const finished = run.cases.filter(c => c.state === "done" || c.state === "error");
+  $("comparisons").hidden = !finished.length;
+  const suite = $("suite").value, which = $("which").value, find = $("find").value.trim().toLowerCase(), by = $("sort").value;
+  const keep = { "": () => true, worse: c => c.worse, better: c => change(c) > 0.25, flag: c => c.flag, error: c => c.state === "error" }[which];
+  shown = finished.filter(c => (!suite || c.suite === suite) && keep(c) && (!find || c.id.toLowerCase().includes(find)));
+  const key = c => c.scores ? sorts[by](c) : -Infinity;
+  shown.sort((a, b) => by !== "name" && key(a) !== key(b) ? (key(a) < key(b) ? -1 : 1) : a.name.localeCompare(b.name));
+  $("count").textContent = `${shown.length} of ${run.cases.length}`;
+  $("cases").tBodies[0].replaceChildren(...shown.map(c => {
+    const img = what => el("img", { loading: "lazy", src: pic(c, what), alt: "", onerror: e => e.target.style.visibility = "hidden" });
+    const notes = [c.error && el("small", { class: "bad" }, `✕ ${c.error}`), c.worse && el("small", { class: "bad" }, `✕ Worse than its baseline of ${one(c.accepted)}`),
+      c.flag && el("small", { class: "warn" }, `⚠ Left out: ${c.flag}`), c.skipped && el("small", { class: "warn" }, `⚠ ${c.skipped} object(s) vybe3d can't open yet`)].filter(Boolean);
+    const s = c.scores;
+    return el("tr", {}, el("td", {}, img("bryce")), el("td", {}, img("ours")),
+      el("td", { class: "name" }, el("button", { onclick: () => view(c) }, c.name), el("small", { class: "muted" }, `${title(c.suite)} · ${c.group}`), ...notes),
+      el("td", { class: "score" }, s ? one(s.score) : "–", s && bar(s.score)),
+      ...["colour", "structure", "area"].map(k => el("td", { class: "n" }, one(s && s[k]))), el("td", { class: "n" }, s ? changeText(c) : "–"));
+  }));
+}
+
+function rest() {
+  const mean = (r, s) => { const x = r.summaries.find(x => x.suite === s); return el("td", { class: "n" }, x ? one(x.mean) : "–"); };
+  const runs = [...(run.finished && run.whole && run.summaries.length ? [run] : []), ...run.earlier];
+  $("earlier").hidden = !run.finished || !runs.length;
+  $("earlier").querySelector("tbody").replaceChildren(...runs.map(r => el("tr", {},
+    el("td", {}, r === run ? "This run" : el("a", { href: `../${encodeURIComponent(r.id)}/index.html` }, when(r.started))), el("td", {}, r.commit),
+    mean(r, "scenes"), mean(r, "materials"), mean(r, "textures"))));
+  const refs = run.references, count = k => refs.filter(k).length, good = count(r => r.state === "good"), missing = count(r => r.state === "missing");
+  $("references").hidden = !refs.length;
+  $("refcount").textContent = `${good} good, ${missing} missing, ${refs.length - good - missing} broken, ${count(r => r.flag)} flagged`;
+  $("references").querySelector("tbody").replaceChildren(...refs.map(r => el("tr", {},
+    el("td", {}, r.id.replaceAll("__", " / "), r.flag && el("div", { class: "warn" }, `⚠ ${r.flag}`)),
+    el("td", { class: r.state === "good" ? "" : r.state === "missing" ? "warn" : "bad" }, r.state), el("td", {}, r.size), el("td", {}, r.origin), el("td", {}, r.added ? when(r.added) : ""))));
+}
+
+const MODES = { side: "Side by side", wipe: "Wipe", blink: "Blink", diff: "Difference" };
+function view(c) { viewing = c; paint(); if (!$("viewer").open) $("viewer").showModal(); }
+function step(by) { const i = shown.findIndex(c => c.id === viewing.id), next = shown[i + by]; if (next) view(next); }
+function paint() {
+  const c = viewing, i = shown.findIndex(x => x.id === c.id), s = c.scores;
+  clearInterval(blink);
+  $("vname").textContent = c.name; $("vgroup").textContent = `${title(c.suite)} · ${c.group}`;
+  $("prev").disabled = i <= 0; $("next").disabled = i < 0 || i >= shown.length - 1;
+  $("modes").replaceChildren(...Object.entries(MODES).map(([k, name], n) => {
+    const b = el("button", { onclick: () => { mode = k; paint(); } }, `${name} (${n + 1})`);
+    b.setAttribute("aria-pressed", k === mode); return b;
+  }));
+  const img = (what, alt) => el("img", { src: pic(c, what), alt, class: c.suite === "scenes" ? "" : "small" });
+  const figure = (name, i) => el("figure", {}, el("figcaption", {}, name), i);
+  const theirs = img("bryce", "Bryce's render"), ours = img("ours", "Our render"), stage = $("stage");
+  if (!s) stage.replaceChildren(el("p", { class: "bad" }, `✕ ${c.error}`));
+  else if (mode === "side") stage.replaceChildren(el("div", { class: "two" }, figure("Bryce", theirs), figure("vybe3d", ours)));
+  else if (mode === "diff") stage.replaceChildren(el("div", { class: "two" }, figure("Difference: black is the same, white is far off", img("diff", "Where they differ")), figure("vybe3d", ours)));
+  else if (mode === "blink") {
+    const cap = el("figcaption", {}, "Bryce"); ours.style.visibility = "hidden";
+    stage.replaceChildren(el("figure", {}, cap, el("div", { class: "stack" }, theirs, ours)));
+    blink = setInterval(() => { const on = ours.style.visibility === "hidden"; ours.style.visibility = on ? "" : "hidden"; cap.textContent = on ? "vybe3d" : "Bryce"; }, 700);
+  } else {
+    const range = el("input", { type: "range", min: 0, max: 100, step: 0.1, value: 50, ariaLabel: "Wipe" });
+    // Across the picture itself, which can be narrower than its box.
+    const cut = () => {
+      const box = ours.clientWidth, w = ours.naturalWidth ? Math.min(box, ours.clientHeight * ours.naturalWidth / ours.naturalHeight) : box;
+      ours.style.clipPath = `inset(0 0 0 ${(box - w) / 2 + w * range.value / 100}px)`;
+    };
+    range.oninput = cut; ours.onload = cut; ours.style.background = "none";
+    stage.replaceChildren(el("figure", {}, el("figcaption", {}, "Bryce on the left, vybe3d on the right"), el("div", { class: "stack" }, theirs, ours)), range);
+    cut();
+  }
+  $("vnotes").replaceChildren(...[c.worse && el("p", { class: "bad" }, `✕ Worse than its baseline of ${one(c.accepted)}`), c.flag && el("p", { class: "warn" }, `⚠ Left out of the averages: ${c.flag}`)].filter(Boolean));
+  const items = s ? [["Score", one(s.score)], ["Colour", one(s.colour)], ["Structure", one(s.structure)], ["Area", one(s.area)], ["Mean ΔE", s.delta_e.toFixed(2)], ["Old pixel figure", one(s.pixel)], ["Baseline", one(c.accepted)], ["Took", `${c.seconds.toFixed(1)} s`]] : [];
+  $("vscores").replaceChildren(...items.map(([k, v]) => el("div", {}, el("dt", {}, k), el("dd", {}, v))));
+}
+$("prev").onclick = () => step(-1); $("next").onclick = () => step(1); $("close").onclick = () => $("viewer").close();
+$("viewer").onclose = () => clearInterval(blink);
+$("viewer").onkeydown = e => {
+  if (e.target.type === "range") return;
+  if (e.key === "ArrowLeft") step(-1); else if (e.key === "ArrowRight") step(1);
+  else if (Object.keys(MODES)[+e.key - 1]) { mode = Object.keys(MODES)[+e.key - 1]; paint(); }
+};
+for (const id of ["suite", "which", "sort"]) $(id).onchange = table;
+$("find").oninput = table;
+
+// Loading run.js as a script works from disk, where fetch doesn't, so no server is needed.
+function poll() {
+  const s = el("script", { src: `run.js?${Date.now()}` });
+  const again = () => { s.remove(); if (!run || !run.finished) setTimeout(poll, POLL); };
+  s.onload = again; s.onerror = again;
+  document.head.append(s);
+}
+poll();
+</script>
+</body>
+</html>
