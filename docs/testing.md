@@ -28,7 +28,7 @@ it or share a report.**
 | Suite | Bryce's picture | Which |
 |---|---|---|
 | scenes | the original's render of a `.br3` scene, from the reference library | every scene with a reference |
-| materials | the thumbnail in a `.mat` preset, inside its sphere | presets shown in the standard preview scene |
+| materials | the original's Materials Lab picture of an installed preset (`prog/Presets`), inside its sphere | every preset captured (`refs materials`) |
 | textures | the thumbnail in a `.brt` preset | every preset |
 
 ## The score
@@ -67,6 +67,7 @@ one's scene, size, origin and date, with fingerprints of the picture and scene t
 ```sh
 make bench ARGS="refs list"                        # what's there, missing or broken
 make bench ARGS="refs render"                      # render missing CD scenes with your own Bryce
+make bench ARGS="refs materials"                   # capture the Materials Lab picture of each preset
 make bench ARGS="refs render --again storm"        # render again, and replace if it differs
 make bench ARGS="refs add shot.png --scene my.br3" # add your own; the scene is copied in
 make bench ARGS="refs remove storm"                # take one out

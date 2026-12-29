@@ -175,9 +175,13 @@ Every feature that is added, changed or removed comes with tests in the same cha
 - The functional spec is `re/extracted/cd/Bryce 3D User Guide/*.pdf`. Ignore DirectX5, the `.acv/.mpd/.uc/.csp/.sbk` driver files, and the third-party installers.
 
 ## Current state (2026-12-28)
+- Material references are the lab's own picture of all 388 installed presets (`make bench
+  ARGS="refs materials"`; docs/formats/preview.md). Under 50: mostly the unimplemented solid-texture
+  volume materials, deep water and glass (ours too bright), some three-component colour mixes
+  (`Lavender Blues`), clouds and fire.
 - Accuracy by `make bench` (score, docs/testing.md; not the older, lenient pixel figure): scenes 90.3 mean,
   93.2 median (52 trusted; `Et eggs` is flagged, its Wine reference is the odd one out,
-  docs/formats/scene.md), materials 53.8, textures 87.3 (median 100; some of the zeros are
+  docs/formats/scene.md), materials 81.1 (median 92.9), textures 87.3 (median 100; some of the zeros are
   presets whose saved preview is stale, e.g. `clay rock`). Lowest scenes: `sulfur planet` 50 (cloud bands, shaded side), `Kairock` 53 (rock
   relief and shadows: next to look at), `Storm` 62 (low cloud darkening, docs/formats/sky.md), `TheLight`
   68 (glow inside the sphere too bright), `boo lean-waist` 76, `VLX` 77 (light beams).

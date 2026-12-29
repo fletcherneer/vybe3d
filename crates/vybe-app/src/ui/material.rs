@@ -8,7 +8,7 @@ use vybe_core::material::{Channel, ObjectMaterial};
 use vybe_formats::material::{Material, TextureRef};
 use vybe_formats::texture::Texture;
 use vybe_render::Settings;
-use vybe_render::preview::PreviewScene;
+use vybe_render::preview;
 use vybe_render::surface::{FLAG_ADDITIVE, FLAG_BLEND_TRANSPARENCY, FLAG_GLOW, FLAG_NO_REFRACTION};
 use vybe_render::volume::{FLAG_BEAMS, FLAG_VOLUME};
 
@@ -225,11 +225,8 @@ fn render_preview(
     texture: vybe_render::scene::TextureLookup,
     tables: std::sync::Arc<vybe_materials::Tables>,
 ) -> Task<egui::ColorImage> {
-    let lit = PreviewScene {
-        sun: PREVIEW_SUN,
-        ..Default::default()
-    };
-    let (scene, camera) = lit.build(material, texture, tables);
+    let (mut scene, camera) = preview::build(material, texture, tables);
+    scene.lighting.sun_dir = preview::from_view(PREVIEW_SUN).normalize();
     let side = theme::MATERIAL_PREVIEW_PIXELS;
     Task::run(ctx, move || {
         let image = vybe_render::render(&scene, &camera, (side, side), &Settings::default());

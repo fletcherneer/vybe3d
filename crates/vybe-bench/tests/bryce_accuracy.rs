@@ -52,8 +52,8 @@ fn bryce_accuracy_of_scenes() {
 fn bryce_accuracy_of_materials() {
     let s = scores(Suite::Materials);
     if !s.is_empty() {
-        assert!(s.len() >= 120, "found {} standard previews", s.len());
-        assert!(mean(&s, |s| s.score) > 52.0);
+        assert!(s.len() >= 388, "only {} presets are captured", s.len());
+        assert!(mean(&s, |s| s.score) > 80.0);
     }
 }
 

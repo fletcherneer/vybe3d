@@ -219,7 +219,7 @@ and angles. Bryce's z runs opposite to vybe3d's.
 | 2 Parametric | (u, v, 1) across the shape's surface |
 | 3 Parametric Scaled | the same × the object's size × 0.5 |
 | 4 World Top | World Space as (x, z, z) |
-| 5 Spherical, 6 Cylindrical | (u, v, 1) of a sphere or cylinder around the object |
+| 5 Spherical, 6 Cylindrical | (t, v, 1): t = atan(−x/z)/2π, plus ½ where z ≤ 0 (−¼ to ¾), about the object's own y axis; v = 1 − acos(y/‖p‖)/π (spherical) or y's fraction of the object's height (cylindrical) |
 | 7 Reflection Map | from the normal: longitude atan(−x/z)/2π (−¼ to ¾), latitude (π − acos y)/π, 1 |
 | 8 Random | Fractal noise at 10 × the object-space point, again with x and y traded and z × −10, 1 |
 
@@ -229,7 +229,8 @@ R is the quaternion's matrix with rows (1−2(y²+z²), 2(xy+zw), 2(xz−yw)),
 
 The **altitude** the texture's filters and colour maps read is this point's y, so a World Space
 texture's altitude is the height in the world and an Object Space one's runs −½ to ½. The
-rendering path passes it that way (@0x5b10c0, with slope = 1 − |normal y|); confirmed by
+rendering path passes it that way (@0x5b10c0, with slope = 1 − |normal y| and
+orientation = 2 × normal x clamped to 0–1); confirmed by
 `sulfur planet`, whose ground only shows its speckle with the world height.
 
 ### Flat preview (@0x5b0b30, the `.brt` `txtprevcimage`)

@@ -25,6 +25,10 @@ wine reg add 'HKLM\Software\Wine\Drives' /v e: /d cdrom /f
   to Disk.
 - `make bench ARGS="refs render"` renders every CD scene that has no reference yet and adds it to
   the reference library (`docs/testing.md`).
+- `make bench ARGS="refs materials"` captures the Materials Lab's own picture of every installed
+  material preset with `re/bryce-wine/materials.sh`: it applies each in the preset browser and
+  takes the preview. About an hour for 388 presets; stopped, it carries on where it was. Don't
+  use the Bryce window meanwhile.
 
 Bryce runs on a nested X screen (Xephyr, display `:2`), shown as a window on your desktop: GNOME
 on Wayland won't let xdotool drive windows on the real desktop. The script waits for each window

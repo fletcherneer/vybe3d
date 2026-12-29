@@ -72,12 +72,18 @@ impl MappingSpace {
         match self.mapping {
             mode::WORLD => world,
             mode::WORLD_TOP => Vec3::new(world.x, world.z, world.z),
-            mode::PARAMETRIC | mode::PARAMETRIC_SCALED | mode::SPHERICAL | mode::CYLINDRICAL => {
-                let kind = match self.mapping {
-                    mode::SPHERICAL => PictureWrap::Sphere,
-                    mode::CYLINDRICAL => PictureWrap::Cylinder,
-                    _ => PictureWrap::around(self.shape),
-                };
+            // Round the object's own y axis (not its middle), and up it.
+            mode::SPHERICAL => {
+                let up = bryce.normalize_or(Vec3::Y).y.clamp(-1.0, 1.0);
+                Vec3::new(turn(bryce), 1.0 - up.acos() / std::f32::consts::PI, 1.0)
+            }
+            mode::CYLINDRICAL => {
+                let height = max.y - min.y;
+                let height = if height > 0.0 { height } else { 1.0 };
+                Vec3::new(turn(bryce), (p.y - min.y) / height, 1.0)
+            }
+            mode::PARAMETRIC | mode::PARAMETRIC_SCALED => {
+                let kind = PictureWrap::around(self.shape);
                 let center = (min + max) * 0.5;
                 let half = ((max - min) * 0.5).max(Vec3::splat(1e-6));
                 let (u, v) = surface_uv(kind, (p - center) / half);
@@ -108,6 +114,13 @@ impl MappingSpace {
             _ => gradient[2] = -gradient[2],
         }
     }
+}
+
+/// How far round the y axis a point in Bryce's axes is, from −¼ to ¾ of a turn: 0 towards its
+/// +z, ¼ towards its −x.
+fn turn(bryce: Vec3) -> f32 {
+    let turn = (-bryce.x).atan2(bryce.z) / std::f32::consts::TAU;
+    if turn < -0.25 { turn + 1.0 } else { turn }
 }
 
 /// The object-space bounding box of some points (a unit box around the origin if empty).
@@ -327,6 +340,29 @@ pub fn normal_point(normal: Vec3) -> Vec3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spherical_and_cylindrical_go_round_the_objects_axis_and_up_it() {
+        // An object standing on its origin: its middle is at y = 1.
+        let bounds = (Vec3::new(-1.0, 0.0, -1.0), Vec3::new(1.0, 2.0, 1.0));
+        let at = |mapping, p| MappingSpace::new(mapping, bounds).map(p);
+        // vybe3d's −z is Bryce's +z, where the turn starts.
+        for (p, round) in [
+            (Vec3::new(0.0, 0.5, -1.0), 0.0),
+            (Vec3::new(-1.0, 0.5, 0.0), 0.25),
+            (Vec3::new(0.0, 0.5, 1.0), 0.5),
+            (Vec3::new(1.0, 0.5, -1e-6), -0.25),
+        ] {
+            let m = at(mode::CYLINDRICAL, p);
+            assert!((m.x - round).abs() < 1e-4, "{p}: {m}");
+            assert_eq!((m.y, m.z), (0.25, 1.0), "{p}");
+        }
+        assert!((at(mode::SPHERICAL, Vec3::Y).y - 1.0).abs() < 1e-4);
+        assert!((at(mode::SPHERICAL, Vec3::X).y - 0.5).abs() < 1e-4);
+        // Flat things have no height to divide by.
+        let flat = MappingSpace::new(mode::CYLINDRICAL, (Vec3::ZERO, Vec3::ZERO));
+        assert!(flat.map(Vec3::ZERO).is_finite());
+    }
 
     #[test]
     fn bounds_cover_the_points() {

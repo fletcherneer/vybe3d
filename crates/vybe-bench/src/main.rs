@@ -85,6 +85,14 @@ enum Refs {
     Flag { name: String, why: String },
     /// Trust it again.
     Unflag { name: String },
+    /// Capture the Materials Lab's picture of every installed preset, with your own Bryce under
+    /// Wine (re/bryce-wine/materials.sh). Takes about an hour; stopped, it carries on where it
+    /// was.
+    Materials {
+        /// Capture them all again, not only the missing ones.
+        #[arg(long)]
+        again: bool,
+    },
     /// Render CD scenes with your own Bryce under Wine (re/bryce-wine) and add them: the
     /// missing ones, or those named.
     Render {
@@ -301,6 +309,7 @@ fn refs(paths: &Paths, cmd: Refs) -> Result<bool> {
             lib.set_flag(&id, None)?;
             println!("trusting {id}");
         }
+        Refs::Materials { again } => return capture_materials(paths, &lib, again),
         Refs::Render {
             names,
             width,
@@ -420,6 +429,100 @@ fn render_refs(
     Ok(failed == 0)
 }
 
+/// The preset libraries in the order Bryce's preset browser lists them.
+const BROWSER_ORDER: [&str; 13] = [
+    "Simple&Fast",
+    "Planes&Terrains",
+    "Rocks&Stones",
+    "Waters&Liquids",
+    "Clouds&Fogs",
+    "Wild&Fun",
+    "Complex fx",
+    "Miscellaneous",
+    "Glasses",
+    "Metals",
+    "Volume",
+    "Tutorial",
+    "User",
+];
+
+fn capture_materials(paths: &Paths, lib: &Library, again: bool) -> Result<bool> {
+    let mut counts = Vec::new();
+    for (row, name) in BROWSER_ORDER.iter().enumerate() {
+        let file = paths.data.join(format!("prog/Presets/{name}.mat"));
+        let data = std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
+        let presets = vybe_formats::material::read_library(&vybe_ccmf::CcmfFile::parse(data)?)
+            .with_context(|| format!("in {name}"))?;
+        counts.push((row, *name, presets.len()));
+    }
+    // The script writes here and skips what's there, so it can be stopped and run again.
+    let work = paths.bench.join("work/materials");
+    if again && work.exists() {
+        std::fs::remove_dir_all(&work)?;
+    }
+    // Bryce is only started if there's something to capture.
+    let ran = missing_captures(&work, &counts) == 0 || run_capture_script(paths, &work, &counts)?;
+    let (kept, wanted) = keep_captures(lib, &work, &counts)?;
+    println!("{kept} of {wanted} presets have a reference");
+    Ok(ran && kept == wanted)
+}
+
+fn run_capture_script(paths: &Paths, work: &Path, counts: &[(usize, &str, usize)]) -> Result<bool> {
+    let script = paths.root.join("re/bryce-wine/materials.sh");
+    let status = Command::new(&script)
+        .arg(work)
+        .args(
+            counts
+                .iter()
+                .filter(|c| c.2 > 0)
+                .map(|(row, _, n)| format!("{row}:{n}")),
+        )
+        .stdin(Stdio::null())
+        .status()
+        .with_context(|| format!("running {}", script.display()))?;
+    Ok(status.success())
+}
+
+/// The script's render of preset `i` of the library in the browser's `row`.
+fn capture_path(work: &Path, row: usize, i: usize) -> PathBuf {
+    work.join(format!("{row}_{i}-lab.png"))
+}
+
+fn missing_captures(work: &Path, counts: &[(usize, &str, usize)]) -> usize {
+    counts
+        .iter()
+        .flat_map(|&(row, _, n)| (0..n).map(move |i| capture_path(work, row, i)))
+        .filter(|p| !p.is_file())
+        .count()
+}
+
+/// Copies the script's renders into the library. Returns how many there were and should be.
+fn keep_captures(
+    lib: &Library,
+    work: &Path,
+    counts: &[(usize, &str, usize)],
+) -> Result<(usize, usize)> {
+    let (mut kept, mut wanted) = (0, 0);
+    for &(row, name, count) in counts {
+        for i in 0..count {
+            wanted += 1;
+            let from = capture_path(work, row, i);
+            if !from.is_file() {
+                continue;
+            }
+            let img = picture::read(&from)?;
+            ensure!(
+                !picture::blank(&img),
+                "{} is one flat colour, so the capture failed",
+                from.display()
+            );
+            picture::write_png(&lib.material_path(name, i), &img)?;
+            kept += 1;
+        }
+    }
+    Ok((kept, wanted))
+}
+
 fn render_with_bryce(paths: &Paths, scene: &Path, bmp: &Path, width: u32) -> Result<()> {
     let script = paths.root.join("re/bryce-wine/render.sh");
     let out = Command::new(&script)
@@ -451,6 +554,31 @@ mod tests {
         assert!(Cli::try_parse_from(["b", "refs", "add"]).is_err());
         let c = Cli::try_parse_from(["b", "run", "--suite", "scenes", "--quick", "storm"]).unwrap();
         assert!(matches!(c.cmd, Some(Cmd::Run(a)) if a.quick && a.only == ["storm"]));
+    }
+
+    #[test]
+    fn captures_go_into_the_library_by_preset() {
+        let dir = std::env::temp_dir().join(format!("vybe-bench-captures-{}", std::process::id()));
+        let lib = Library::open(&dir.join("references"), &dir).unwrap();
+        let mut img = vybe_render::Image::new(2, 1);
+        img.rgb.copy_from_slice(&[1, 2, 3, 4, 5, 6]);
+        picture::write_png(&dir.join("work/3_1-lab.png"), &img).unwrap();
+        let counts = [(3, "Waters", 2)];
+        assert_eq!(missing_captures(&dir.join("work"), &counts), 1);
+        assert_eq!(
+            keep_captures(&lib, &dir.join("work"), &counts).unwrap(),
+            (1, 2)
+        );
+        assert!(picture::read(&lib.material_path("Waters", 1)).unwrap() == img);
+        assert!(!lib.material_path("Waters", 0).exists());
+        // A flat picture means Bryce drew nothing.
+        picture::write_png(
+            &dir.join("work/3_0-lab.png"),
+            &vybe_render::Image::new(2, 1),
+        )
+        .unwrap();
+        assert!(keep_captures(&lib, &dir.join("work"), &counts).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

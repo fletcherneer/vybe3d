@@ -17,7 +17,7 @@ use vybe_formats::preview::Preview;
 use vybe_formats::texture::TexturePreset;
 use vybe_materials::texture::{preview_color, preview_point};
 use vybe_materials::{Tables, TextureEval};
-use vybe_render::preview::{PreviewScene, SIZE};
+use vybe_render::preview::{self, SIZE};
 use vybe_render::scene::RenderScene;
 use vybe_render::{Image, Progress, Settings, render_tiles};
 
@@ -51,6 +51,8 @@ enum Source {
     Scene,
     Material {
         library: String,
+        /// Its place in the library, which its reference goes by.
+        index: usize,
         preset: Box<MaterialPreset>,
     },
     Texture(Box<TexturePreset>),
@@ -134,18 +136,20 @@ pub fn find(paths: &Paths, library: &Library, suites: &[Suite]) -> Result<Vec<Ca
         }
     }
     if suites.contains(&Suite::Materials) {
-        for (library, f) in containers(&paths.cd(), "mat")? {
+        // The installed presets the original has been seen rendering (`refs materials`).
+        for (library_name, f) in containers(&paths.data.join("prog/Presets"), "mat")? {
             let presets = vybe_formats::material::read_library(&f)
-                .with_context(|| format!("in {library}"))?;
+                .with_context(|| format!("in {library_name}"))?;
             for (i, preset) in presets.into_iter().enumerate() {
-                if standard_scene(&preset) {
+                if library.material_path(&library_name, i).is_file() {
                     out.push(Case {
-                        id: format!("material/{library}/{i:02} {}", preset.name),
+                        id: format!("material/{library_name}/{i:02} {}", preset.name),
                         suite: Suite::Materials,
                         name: preset.name.clone(),
-                        group: library.clone(),
+                        group: library_name.clone(),
                         source: Source::Material {
-                            library: library.clone(),
+                            library: library_name.clone(),
+                            index: i,
                             preset: Box::new(preset),
                         },
                     });
@@ -205,22 +209,13 @@ fn containers(dir: &Path, extension: &str) -> Result<Vec<(String, CcmfFile)>> {
         .collect()
 }
 
-/// Thumbnails of Bryce's standard material scene (a sphere on grey ground under a blue sky)
-/// have its sky colour at the top left and its ground below. Others show close-ups, cylinders
-/// or terrains, which we can't set up.
-fn standard_scene(p: &MaterialPreset) -> bool {
-    p.preview
-        .as_ref()
-        .is_some_and(|pv| pv.pixel(2, 0) == [57, 90, 239] && pv.pixel(2, 60)[0].abs_diff(214) < 10)
-}
-
-/// Inside the sphere, as measured on the thumbnails (centre 48.5, 45.5; radius 33.5), less a
-/// margin for its antialiased edge.
+/// Inside the sphere in the Materials Lab's picture (centre 48, 47.8; radius 30.5), less a margin
+/// for its antialiased edge.
 fn sphere_mask() -> Vec<bool> {
     (0..SIZE * SIZE)
         .map(|i| {
             let (x, y) = ((i % SIZE) as f32 + 0.5, (i / SIZE) as f32 + 0.5);
-            (x - 48.5).hypot(y - 45.5) < 31.0
+            (x - 48.0).hypot(y - 47.8) < 29.0
         })
         .collect()
 }
@@ -262,26 +257,27 @@ impl Case {
         quick: bool,
     ) -> Result<Prepared<'a>> {
         let start = Instant::now();
-        let once = Settings {
-            samples: 1,
-            ..Default::default()
-        };
         let mut p = match &self.source {
             Source::Scene => self.prepare_scene(library, assets, quick)?,
-            Source::Material { library, preset } => {
-                let (scene, camera) = PreviewScene::default().build(
-                    &ObjectMaterial::from_preset(library, preset),
+            Source::Material {
+                library: name,
+                index,
+                preset,
+            } => {
+                let (scene, camera) = preview::build(
+                    &ObjectMaterial::from_preset(name, preset),
                     &|_, id| preset.texture(id).cloned(),
                     assets.tables.clone(),
                 );
                 Prepared {
-                    theirs: thumbnail(preset.preview.as_ref())?,
+                    theirs: picture::read(&library.material_path(name, *index))?,
                     mask: Some(sphere_mask()),
                     skipped: 0,
                     work: Work::Trace {
                         scene: Box::new(scene),
                         camera,
-                        settings: once,
+                        // Bryce anti-aliases its preview.
+                        settings: Settings::default(),
                     },
                     seconds: 0.0,
                 }
@@ -451,7 +447,7 @@ mod tests {
     fn the_mask_covers_the_sphere_only() {
         let m = sphere_mask();
         let at = |x: u32, y: u32| m[(y * SIZE + x) as usize];
-        assert!(at(48, 45) && at(48, 16) && !at(48, 10) && !at(0, 0));
+        assert!(at(48, 47) && at(48, 20) && !at(48, 16) && !at(0, 0));
     }
 
     #[test]

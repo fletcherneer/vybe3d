@@ -1,111 +1,105 @@
-//! The scene Bryce renders its material previews in: a sphere resting on a grey ground under a
-//! blue sky, lit by a sun from the upper left. Measured from the CD's preset thumbnails (the
-//! sphere's outline, the horizon and the shading of untextured spheres), not decoded.
+//! The scene Bryce's Materials Lab renders its preview in: a sphere just clear of a grey ground
+//! under a Soft Sky with a little haze, lit by a sun from the right. Read out of the running
+//! program, not measured from pictures (`docs/formats/preview.md`, "The Materials Lab's scene").
+//! Coordinates here are Bryce's with z flipped and 1 unit = [`BRYCE_UNIT`].
 
 use std::sync::Arc;
 
-use glam::Vec3;
+use glam::{Quat, Vec3};
 use vybe_core::camera::Camera;
 use vybe_core::material::ObjectMaterial;
 use vybe_core::mesh::Primitive;
-use vybe_core::scene::{DEFAULT_OBJECT_SCALE, Object, Scene};
+use vybe_core::scene::{BRYCE_UNIT, Object, Scene, SceneSky, Source, default_sun};
 use vybe_formats::Rgb;
 use vybe_formats::material::{ColorChannel, Material};
+use vybe_formats::sky::Sky;
 use vybe_materials::Tables;
 
-use crate::scene::{Lighting, RenderScene, TextureLookup};
-use crate::sky::Background;
+use crate::scene::{RenderScene, TextureLookup};
 
 /// Pixels along each side of Bryce's material previews.
 pub const SIZE: u32 = 96;
 
-/// The preview scene's settings. [`Default`] is the measured scene.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PreviewScene {
-    /// Vertical field of view, degrees.
-    pub fov_deg: f32,
-    /// The camera's distance from the sphere's centre, in sphere radii. It looks level.
-    pub distance: f32,
-    /// How far below the sphere's centre the camera is, in sphere radii: Bryce's sphere sits
-    /// a little above the middle of the picture.
-    pub eye_below: f32,
-    /// Unit vector towards the sun, in camera terms: x right, y up, z towards the camera.
-    pub sun: Vec3,
-    pub sun_intensity: f32,
-    /// The sky's ambient colour × intensity.
-    pub ambient: Vec3,
-    pub shadow_intensity: f32,
-    pub ground: Vec3,
-    pub zenith: Vec3,
-    pub horizon: Vec3,
+/// The sphere, in Bryce units.
+const RADIUS: f32 = 1.25;
+const CENTRE_HEIGHT: f32 = 1.26;
+/// The camera looks level, diagonally at the sphere, from this far along both x and z.
+const EYE_OFFSET: f32 = 3.25;
+const EYE_HEIGHT: f32 = 1.25;
+/// The camera's turn about the vertical: it looks diagonally across Bryce's axes.
+const YAW: f32 = std::f32::consts::FRAC_PI_4;
+/// Across the square picture.
+const FOV_DEG: f32 = 48.0;
+const GROUND: f32 = 0.498;
+
+/// The lab's sky: Soft Sky, haze and fog drawn, no clouds.
+const SKY_FLAGS: u32 = 0x3e00_0083;
+
+fn lab_sky() -> SceneSky {
+    let white = Rgb([1.0; 3]);
+    let blue = Rgb([0.2, 0.2, 1.0]);
+    let sky = Sky {
+        flags: SKY_FLAGS,
+        cloud_height: 36.133,
+        cumulus_color: Rgb([0.8; 3]),
+        cirrus_color: white,
+        base_color: blue,
+        horizon_color: white,
+        default_color: blue,
+        shadow_intensity: 0.9,
+        ambient_color: white,
+        ambient_intensity: 1.0,
+        haze_color: white,
+        haze_amount: 0.4,
+        fog_color: white,
+        base_illumination_scale: 1.0,
+        max_illumination_scale: 4.0,
+        ..Sky::default()
+    };
+    let mut sun = default_sun();
+    // 45° up, from the viewer's right. [`SunLight::direction`] has Bryce's z.
+    let d = std::f64::consts::FRAC_1_SQRT_2;
+    sun.direction = [d, d, 0.0];
+    SceneSky::new(None, sky, Some(sun))
 }
 
-impl Default for PreviewScene {
-    fn default() -> Self {
-        let c = |r: u8, g: u8, b: u8| Vec3::new(r.into(), g.into(), b.into()) / 255.0;
-        Self {
-            fov_deg: 55.0,
-            distance: 2.93,
-            eye_below: 0.08,
-            sun: Vec3::new(-0.633, 0.766, 0.112).normalize(),
-            sun_intensity: 0.9,
-            ambient: Vec3::splat(0.7),
-            shadow_intensity: 0.6,
-            ground: Vec3::ONE,
-            zenith: c(57, 90, 239),
-            horizon: c(247, 247, 255),
-        }
-    }
+/// The world direction of `v`, given as the preview's viewer sees it: x right, y up, z towards
+/// the viewer.
+pub fn from_view(v: Vec3) -> Vec3 {
+    Quat::from_rotation_y(YAW) * v
 }
 
-impl PreviewScene {
-    /// The scene with `material` on the sphere, and the camera to see it through.
-    pub fn build(
-        &self,
-        material: &ObjectMaterial,
-        texture: TextureLookup,
-        tables: Arc<Tables>,
-    ) -> (RenderScene, Camera) {
-        let mut scene = Scene::default();
-        let mut ball = Object::new("sphere", Primitive::Sphere.mesh(), DEFAULT_OBJECT_SCALE);
-        ball.material = material.clone();
-        scene.add(ball);
-        let r = DEFAULT_OBJECT_SCALE;
-        let camera = Camera {
-            yaw: 0.0,
-            pitch: 0.0,
-            distance: self.distance * r,
-            target: Vec3::new(0.0, r * (1.0 - self.eye_below), 0.0),
-            fov_deg: self.fov_deg,
-            shift: Default::default(),
-        };
-        // With yaw 0 the camera sits on +z looking down −z, so camera axes are world axes.
-        let sun = self.sun.normalize_or(Vec3::Y);
-        let ground = Material {
-            diffuse_color: ColorChannel {
-                color: Rgb(self.ground.to_array()),
-                ..Default::default()
-            },
+/// The scene with `material` on the sphere, and the camera to see it through.
+pub fn build(
+    material: &ObjectMaterial,
+    texture: TextureLookup,
+    tables: Arc<Tables>,
+) -> (RenderScene, Camera) {
+    let mut scene = Scene::default();
+    scene.sky = Some(lab_sky());
+    let mut ball = Object::new("sphere", Primitive::Sphere.mesh(), RADIUS * BRYCE_UNIT);
+    // Parametric textures follow the shape's surface, so it has to know it's a sphere.
+    ball.source = Source::Primitive(Primitive::Sphere);
+    ball.position.y = CENTRE_HEIGHT * BRYCE_UNIT;
+    ball.material = material.clone();
+    scene.add(ball);
+    let camera = Camera {
+        yaw: YAW,
+        pitch: 0.0,
+        distance: EYE_OFFSET * std::f32::consts::SQRT_2 * BRYCE_UNIT,
+        target: Vec3::new(0.0, EYE_HEIGHT * BRYCE_UNIT, 0.0),
+        fov_deg: FOV_DEG,
+        shift: Default::default(),
+    };
+    let ground = Material {
+        diffuse_color: ColorChannel {
+            color: Rgb([GROUND; 3]),
             ..Default::default()
-        };
-        let mut rs = RenderScene::new(&scene, texture, tables).with_ground(Some(ground));
-        rs.lighting = Lighting {
-            sun_dir: sun,
-            sun_color: Vec3::ONE,
-            sun_intensity: self.sun_intensity,
-            ambient: self.ambient,
-            shadow_intensity: self.shadow_intensity,
-            sky_light: None,
-        };
-        rs.background = Background {
-            sun_dir: sun,
-            zenith: self.zenith,
-            horizon: self.horizon,
-            haze_amount: 0.0,
-            ..Background::default()
-        };
-        (rs, camera)
-    }
+        },
+        ..Default::default()
+    };
+    let rs = RenderScene::new(&scene, texture, tables).with_ground(Some(ground));
+    (rs, camera)
 }
 
 #[cfg(test)]
@@ -114,13 +108,34 @@ mod tests {
     use crate::{Settings, render};
 
     #[test]
+    fn the_ball_is_known_to_be_a_sphere() {
+        let m = ObjectMaterial::with_color([1.0; 3]);
+        let (scene, _) = build(&m, &|_, _| None, Arc::new(Tables::fallback()));
+        assert_eq!(scene.objects[0].shape, Some(Primitive::Sphere));
+    }
+
+    #[test]
+    fn view_directions_follow_the_camera() {
+        let (_, camera) = build(
+            &ObjectMaterial::with_color([1.0; 3]),
+            &|_, _| None,
+            Arc::new(Tables::fallback()),
+        );
+        let towards_viewer = (camera.position() - camera.target).normalize();
+        assert!(from_view(Vec3::Z).distance(towards_viewer) < 1e-5);
+        assert!(from_view(Vec3::Y).distance(Vec3::Y) < 1e-5);
+        // Bryce's sun, 45 degrees up along its x, is up and to the viewer's right.
+        let sun = lab_sky().sun_dir();
+        assert!(sun.dot(from_view(Vec3::X)) > 0.4 && sun.y > 0.7);
+    }
+
+    #[test]
     fn the_sphere_fills_the_middle_and_rests_on_the_ground() {
         // Red in light and shade, so the outline stands out from sky, ground and shadow.
         let mut m = ObjectMaterial::with_color([1.0, 0.0, 0.0]);
         m.material.ambient_color.color = Rgb([1.0, 0.0, 0.0]);
         m.material.ambience.value = 1.0;
-        let (scene, cam) =
-            PreviewScene::default().build(&m, &|_, _| None, Arc::new(Tables::fallback()));
+        let (scene, cam) = build(&m, &|_, _| None, Arc::new(Tables::fallback()));
         let s = Settings {
             samples: 1,
             ..Default::default()
@@ -130,10 +145,10 @@ mod tests {
             let p = img.pixel(x, y);
             p[0] > 30 && p[1] < 30 && p[2] < 30
         };
-        // Measured on Bryce's previews: the outline spans x 15..82 and y 12..79.
-        assert!(red(48, 14) && !red(48, 10), "top");
-        assert!(red(48, 77) && !red(48, 82), "bottom");
-        assert!(red(17, 46) && !red(12, 46), "left");
-        assert!(red(80, 46) && !red(85, 46), "right");
+        // In Bryce's Materials Lab the outline spans x 18..77 and y 17..77.
+        assert!(red(48, 19) && !red(48, 15), "top");
+        assert!(red(48, 75) && !red(48, 80), "bottom");
+        assert!(red(20, 48) && !red(15, 48), "left");
+        assert!(red(75, 48) && !red(80, 48), "right");
     }
 }

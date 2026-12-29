@@ -106,6 +106,15 @@ impl Library {
         self.dir.join("renders").join(format!("{id}.png"))
     }
 
+    /// Where the original's Materials Lab picture of a preset goes: `index` is its place in
+    /// the installed preset library `library`.
+    pub fn material_path(&self, library: &str, index: usize) -> PathBuf {
+        self.dir
+            .join("materials")
+            .join(library)
+            .join(format!("{index:02}.png"))
+    }
+
     pub fn scene_path(&self, r: &Reference) -> Result<PathBuf> {
         Ok(match &r.scene {
             SceneFile::Cd(rel) => safe_join(&self.cd, rel)?,

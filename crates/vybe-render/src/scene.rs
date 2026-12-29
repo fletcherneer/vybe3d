@@ -247,6 +247,17 @@ impl RenderLight {
 /// Finds the procedural texture `id` an object's material refers to (in its preset's library).
 pub type TextureLookup<'a> = &'a dyn Fn(&ObjectMaterial, u32) -> Option<Texture>;
 
+/// What a texture's filters and colour maps are told about a surface with world normal `n`
+/// (@0x5b10c0): how steep it is, and how far it faces along x. The altitude comes from each
+/// texture's own mapped point.
+fn surface_env(n: Vec3) -> Env {
+    Env {
+        altitude: 0.0,
+        slope: f64::from((1.0 - n.y.abs()).clamp(0.0, 1.0)),
+        orientation: f64::from((2.0 * n.x).clamp(0.0, 1.0)),
+    }
+}
+
 /// Where an inside test gives up counting.
 const MAX_CROSSINGS: u32 = 64;
 /// How far under the ground it's tested for being open.
@@ -445,11 +456,7 @@ impl RenderScene {
             return Vec::new();
         }
         let local = object.to_object.transform_point3(p);
-        let env = Env {
-            altitude: 0.0,
-            slope: f64::from((1.0 - n.y.abs()).clamp(0.0, 1.0)),
-            orientation: f64::from(n.z.atan2(n.x) / std::f32::consts::TAU + 0.5),
-        };
+        let env = surface_env(n);
         let pictures = object
             .pictures
             .iter()
@@ -646,6 +653,17 @@ mod tests {
     use super::*;
     use vybe_core::mesh::Primitive;
     use vybe_core::scene::Object;
+
+    #[test]
+    fn orientation_is_how_far_a_surface_faces_along_x() {
+        let at = |x: f32, y: f32, z: f32| surface_env(Vec3::new(x, y, z));
+        assert_eq!(at(1.0, 0.0, 0.0).orientation, 1.0);
+        assert_eq!(at(-1.0, 0.0, 0.0).orientation, 0.0);
+        assert_eq!(at(0.25, 0.0, 0.9).orientation, 0.5);
+        // Its z plays no part, and the slope only takes y.
+        assert_eq!(at(0.25, 0.0, -0.9).orientation, 0.5);
+        assert_eq!(at(0.0, -1.0, 0.0).slope, 0.0);
+    }
 
     fn no_textures(_: &ObjectMaterial, _: u32) -> Option<Texture> {
         None
