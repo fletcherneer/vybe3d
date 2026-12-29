@@ -331,7 +331,14 @@ mod tests {
         let open = Vec3::new(60.0, 0.0, 60.0);
         let look = |p: Vec3, settings: &Settings| {
             let from = p + Vec3::new(0.0, 5.0, 0.0);
-            scene.trace(from, -Vec3::Y, settings, 0, Vec3::ONE, 1.0)
+            scene.trace(
+                from,
+                -Vec3::Y,
+                settings,
+                0,
+                Vec3::ONE,
+                crate::shade::Medium::AIR,
+            )
         };
         let s = quick();
         assert!(look(shadowed, &s).length() < look(open, &s).length() * 0.8);
@@ -352,7 +359,14 @@ mod tests {
         let (scene, _) = sphere_scene(mirror.clone());
         // Straight down onto the top of the sphere: the mirror shows the sky above.
         let from = Vec3::new(0.0, 40.0, 0.0);
-        let seen = scene.trace(from, -Vec3::Y, &quick(), 0, Vec3::ONE, 1.0);
+        let seen = scene.trace(
+            from,
+            -Vec3::Y,
+            &quick(),
+            0,
+            Vec3::ONE,
+            crate::shade::Medium::AIR,
+        );
         let sky = scene.background.color(Vec3::ZERO, Vec3::Y);
         assert!((seen - sky).length() < 0.05, "{seen} vs {sky}");
         let off = Settings {
@@ -362,7 +376,14 @@ mod tests {
         // Black, but for a little haze.
         assert!(
             scene
-                .trace(from, -Vec3::Y, &off, 0, Vec3::ONE, 1.0)
+                .trace(
+                    from,
+                    -Vec3::Y,
+                    &off,
+                    0,
+                    Vec3::ONE,
+                    crate::shade::Medium::AIR
+                )
                 .length()
                 < 0.05
         );
@@ -377,13 +398,13 @@ mod tests {
             Vec3::new(-40.0, 10.0, 0.0),
             Vec3::new(1.0, -0.1, 0.0).normalize(),
         );
-        let through = scene.trace(from, dir, &quick(), 0, Vec3::ONE, 1.0);
+        let through = scene.trace(from, dir, &quick(), 0, Vec3::ONE, crate::shade::Medium::AIR);
         let empty = RenderScene::new(
             &Scene::default(),
             &no_textures,
             Arc::new(Tables::fallback()),
         );
-        let behind = empty.trace(from, dir, &quick(), 0, Vec3::ONE, 1.0);
+        let behind = empty.trace(from, dir, &quick(), 0, Vec3::ONE, crate::shade::Medium::AIR);
         assert!((through - behind).length() < 0.05, "{through} vs {behind}");
     }
 
@@ -404,7 +425,7 @@ mod tests {
             &flat,
             0,
             Vec3::ONE,
-            1.0,
+            crate::shade::Medium::AIR,
         );
         assert!(c.length() < 0.05, "only haze: {c}");
     }

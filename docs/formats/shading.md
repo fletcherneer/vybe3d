@@ -36,15 +36,36 @@ doesn't refract or reflect what's behind it, whatever its index: measured, not f
 code, from the spotlight beams of `Calypso SpaceBase`, through which Bryce shows the towers
 undistorted. Flag 0x8 turns refraction off (index 1).
 
-Material flag 0x2 (blend transparency): the surface's own light doesn't simply add to what
-comes through it. Bryce traces straight through the surface before lighting (@0x5e3f40, the
-tests of bit 2). The exact combination there isn't decoded; vybe3d scales the surface's own
-light by 1 − transparency and leaves reflection and transmission as they are. Evidence: with
-it `random spheres` (a nearly clear ground plane with this flag) goes from a render error of
-40.5 to 4.6, and three other CD scenes improve.
+## Blend transparency (material flag 0x2, @0x5e3f40)
+Before lighting, Bryce traces straight through the surface and keeps that colour. If the ray
+is leaving the object (it was already inside it), that colour is the whole result: from inside,
+a blend surface isn't there. Otherwise it keeps the record's transparency *t* aside and sets it
+to 0, so there is no transmitted ray, no Fresnel reflection and no light from behind; the
+surface is lit and reflects as if solid; and at the end
 
-A material whose transparency comes from a texture behaves the same way without the flag
-(measured: in `sulfur planet`, Bryce shows the black sky through the cloud plane's thin parts).
+    colour = colour + t × (behind − colour)
+
+No tint, refraction or refraction index plays a part. This is how most cloud presets work.
+
+## Without refraction (material flag 0x8)
+The transmitted ray is traced and added as above (index 1), and then the same colour, going
+straight on, is mixed in again by the transparency: colour + t × (behind − colour). A clear
+surface therefore loses its own light instead of adding it to what shows through, which keeps
+glass like `Bright Bubble` from washing out to white. (vybe3d traces the ray once for both.)
+
+## Inside an object (@0x5e3f40)
+A ray that starts inside an object (after being transmitted into it) has its result multiplied,
+over the length it travels there, by two things from that object's material:
+- its **volume colour** (material +0x328), or white with flag 0x8. With flag 0x4000 the tint
+  sets in with distance: white + (colour − white) × min(1, 0.03·*d*²). Flag 0x8000 fades it by
+  height (not implemented).
+- a **density** factor max(*m*, 1 − (1 − *m*)·0.02·*d*) with *m* = e^(−2·(index − 1)); 1 when
+  the index is 1 or less, or with any of the flags 0x2, 0x4 or 0x100–0x400. A ray that gets
+  away without hitting anything gets *m*.
+
+*d* is in Bryce units. Shadow rays get both too (not with flags 0x2000 or 0x80); vybe3d applies
+them where a shadow ray leaves an object. This is where water gets its colour: `Deep Blue` and
+`Oasis` have white-ish transparent colours and a blue volume colour.
 
 ## Surface record
 Filled from the material (in-memory channel offsets in brackets):

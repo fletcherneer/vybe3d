@@ -17,8 +17,8 @@ pub const FLAG_TEXTURED: u32 = 0x40;
 pub const FLAG_GLOW: u32 = 0x4;
 /// Material flag: no refraction.
 pub const FLAG_NO_REFRACTION: u32 = 0x8;
-/// Blend transparency: the surface's own light fades as it gets more see-through, instead of
-/// adding to what shows through it.
+/// Blend transparency: the surface is shaded as if solid, then mixed with what's straight
+/// behind it by its transparency.
 pub const FLAG_BLEND_TRANSPARENCY: u32 = 0x2;
 /// Material flag: the surface's light adds to what's straight behind it.
 pub const FLAG_ADDITIVE: u32 = 0x2000;

@@ -86,7 +86,7 @@ Their order and names (from the `Mat_e*` table), with what the Material Lab call
 | 11 | `Metallic` | metallicity |
 | 12 | `HTDensity` | volume base density |
 | 13 | `MatFlags` | flags (word 1) |
-| 14 | `VolC` | volume colour |
+| 14 | `VolC` | volume colour; for surfaces too, it tints what's inside (shading.md) |
 | 15 | `Refract` | refraction |
 | 16–18 | `HTEdge`, `HTSharp`, `HTQuality` | volume edge, sharpness, quality |
 

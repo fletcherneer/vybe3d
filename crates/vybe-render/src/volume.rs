@@ -372,7 +372,7 @@ mod tests {
                 &settings,
                 0,
                 Vec3::ONE,
-                1.0,
+                crate::shade::Medium::AIR,
             )
         };
         let sky = empty.background.color(Vec3::new(0.0, 0.0, 40.0), -Vec3::Z);

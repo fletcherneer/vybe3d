@@ -3,14 +3,14 @@
 
 use glam::Vec3;
 use vybe_core::scene::BRYCE_UNIT;
-use vybe_formats::material::{Material, Source as ChannelSource, TextureRef};
+use vybe_formats::material::{Material, TextureRef};
 use vybe_materials::Sample;
 
 use crate::bvh::Hit;
 use crate::scene::{HOLE_DEPTH, RenderObject, RenderScene};
 use crate::surface::{
-    FLAG_ADDITIVE, FLAG_BLEND_TRANSPARENCY, FLAG_FUZZY, FUZZY_COVER, FUZZY_FALLOFF, Surface,
-    Textures,
+    FLAG_ADDITIVE, FLAG_BLEND_TRANSPARENCY, FLAG_FUZZY, FLAG_NO_REFRACTION, FUZZY_COVER,
+    FUZZY_FALLOFF, Surface, Textures,
 };
 use crate::volume::{FLAG_BEAMS, FLAG_VOLUME};
 
@@ -39,6 +39,71 @@ impl Default for Settings {
             max_depth: 8,
             samples: 2,
         }
+    }
+}
+
+/// Volume colour fades in with distance rather than tinting from the surface on.
+const FLAG_TINT_BY_DISTANCE: u32 = 0x4000;
+/// Materials whose insides don't dim a ray (blend transparency, glow and the volume modes).
+const FLAGS_UNDIMMED: u32 = 0x2 | 0x4 | 0x700;
+/// Materials shadow rays cross without picking up the inside's colour.
+const FLAGS_CLEAR_TO_SHADOWS: u32 = 0x2080;
+/// How fast density dims: the floor is e^(−k·(index − 1)).
+const DENSITY_DIMMING: f32 = 2.0;
+/// The share of the way down to that floor covered per Bryce unit travelled.
+const DIMMING_PER_UNIT: f32 = 0.02;
+/// With [`FLAG_TINT_BY_DISTANCE`], the share of the tint reached per unit of distance squared.
+const TINT_PER_UNIT_SQUARED: f32 = 0.03;
+
+/// What a ray travelling inside an object keeps of what it brings back (@0x5e3f40).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Medium {
+    /// Refraction index, for bending at the next surface.
+    index: f32,
+    /// The material's volume colour.
+    tint: Vec3,
+    /// The least the material's density dims a ray to.
+    floor: f32,
+    tint_by_distance: bool,
+}
+
+impl Medium {
+    pub const AIR: Self = Self {
+        index: 1.0,
+        tint: Vec3::ONE,
+        floor: 1.0,
+        tint_by_distance: false,
+    };
+
+    /// The inside of an object of material `m`, bending rays by `index`.
+    fn inside(m: &Material, index: f32) -> Self {
+        let dense = m.flags & FLAGS_UNDIMMED == 0 && m.refraction > 1.0;
+        Self {
+            index,
+            tint: if m.flags & FLAG_NO_REFRACTION != 0 {
+                Vec3::ONE
+            } else {
+                Vec3::from_array(m.volume_color.0)
+            },
+            floor: if dense {
+                (-DENSITY_DIMMING * (m.refraction - 1.0)).exp()
+            } else {
+                1.0
+            },
+            tint_by_distance: m.flags & FLAG_TINT_BY_DISTANCE != 0,
+        }
+    }
+
+    /// The dimming and the colour over `distance` (our units; `f32::MAX` if the ray gets away).
+    fn over(&self, distance: f32) -> (f32, Vec3) {
+        let d = distance / BRYCE_UNIT;
+        let dim = (1.0 - (1.0 - self.floor) * DIMMING_PER_UNIT * d).max(self.floor);
+        let tint = if self.tint_by_distance {
+            Vec3::ONE.lerp(self.tint, (d * d * TINT_PER_UNIT_SQUARED).min(1.0))
+        } else {
+            self.tint
+        };
+        (dim, tint)
     }
 }
 
@@ -230,10 +295,11 @@ impl RenderScene {
         settings: &Settings,
         depth: u32,
         weight: Vec3,
-        medium: f32,
+        medium: Medium,
     ) -> Vec3 {
         let Some(h) = self.hit(origin, dir) else {
-            return self.background.color(origin, dir);
+            let (dim, tint) = medium.over(f32::MAX);
+            return dim * tint * self.background.color(origin, dir);
         };
         let view = -dir;
         if let Some(object) = h.object.filter(|_| is_volume(h.material)) {
@@ -253,7 +319,7 @@ impl RenderScene {
             let c = matter.over(behind, object.material.flags & FLAG_ADDITIVE != 0);
             return self.background.atmosphere(c, origin, dir, h.t);
         }
-        let (s, normal) = self.surface(&h, settings);
+        let (mut s, normal) = self.surface(&h, settings);
         let n = face_viewer(normal, h.shading, view);
         let outward = if h.geometric.dot(view) < 0.0 {
             -h.geometric
@@ -261,6 +327,28 @@ impl RenderScene {
             h.geometric
         };
         let eps = offset(h.point);
+        // Blend transparency (@0x5e3f40): the surface is lit and reflects as if it were solid,
+        // then is mixed with what's straight behind it. From inside it isn't there at all.
+        let blend = (h.material.flags & FLAG_BLEND_TRANSPARENCY != 0 && settings.transparency)
+            .then(|| {
+                let t = std::mem::take(&mut s.transparency).clamp(0.0, 1.0);
+                let entering = h.geometric.dot(dir) < 0.0;
+                let inside = if entering {
+                    Medium::inside(h.material, medium.index)
+                } else {
+                    Medium::AIR
+                };
+                let from = h.point - outward * clearance(&h);
+                let behind = if depth < settings.max_depth {
+                    self.trace(from, dir, settings, depth + 1, weight, inside)
+                } else {
+                    self.background.color(from, dir)
+                };
+                (t, behind, entering)
+            });
+        if let Some((_, behind, false)) = blend {
+            return behind;
+        }
         // An additive surface starts from what's straight behind it (@0x5e3f40).
         let mut c = if h.material.flags & FLAG_ADDITIVE != 0 && depth < settings.max_depth {
             self.trace(
@@ -274,15 +362,7 @@ impl RenderScene {
         } else {
             Vec3::ZERO
         };
-        let mut lit = self.light(&s, h.point + outward * eps, n, view, settings);
-        // A transparency that comes from a texture blends too: what lets light through there
-        // shows that much less of itself (measured: sulfur planet's clouds over a black sky).
-        let blends = h.material.flags & FLAG_BLEND_TRANSPARENCY != 0
-            || h.material.transparency.source != ChannelSource::Own;
-        if blends && settings.transparency {
-            lit *= 1.0 - s.transparency.clamp(0.0, 1.0);
-        }
-        c += lit;
+        c += self.light(&s, h.point + outward * eps, n, view, settings);
         let u = n.dot(view).abs();
         if depth < settings.max_depth {
             if settings.reflections {
@@ -297,15 +377,25 @@ impl RenderScene {
             if settings.transparency {
                 let (tint, amount) = s.transmission_at(u);
                 let w = tint * amount;
-                if (w * weight).element_sum() / 3.0 > MIN_WEIGHT {
+                // Without refraction the surface also fades into what's straight behind it.
+                let fade = if h.material.flags & FLAG_NO_REFRACTION != 0 {
+                    s.transparency.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                if (w * weight).element_sum() / 3.0 > MIN_WEIGHT || fade > 0.0 {
                     let entering = h.geometric.dot(dir) < 0.0;
                     let index = if s.refraction > 0.0 {
                         s.refraction
                     } else {
                         1.0
                     };
-                    let next = if entering { index } else { 1.0 };
-                    let ratio = medium / next;
+                    let next = if entering {
+                        Medium::inside(h.material, index)
+                    } else {
+                        Medium::AIR
+                    };
+                    let ratio = medium.index / next.index;
                     let through = if settings.refraction && ratio != 1.0 {
                         refract(dir, n, ratio)
                     } else {
@@ -320,9 +410,15 @@ impl RenderScene {
                     let step = if side < 0.0 { clearance(&h) } else { eps };
                     let from = h.point + outward * (step * side);
                     let medium = if side < 0.0 { next } else { medium };
-                    c += w * self.trace(from, through, settings, depth + 1, w * weight, medium);
+                    let carried = (w + Vec3::splat(fade)).min(Vec3::ONE) * weight;
+                    let behind = self.trace(from, through, settings, depth + 1, carried, medium);
+                    c += w * behind;
+                    c = c.lerp(behind, fade);
                 }
             }
+        }
+        if let Some((t, behind, _)) = blend {
+            c = c.lerp(behind, t);
         }
         if h.material.flags & FLAG_FUZZY != 0 && depth < settings.max_depth {
             let cover = FUZZY_COVER * u.min(1.0).powi(FUZZY_FALLOFF);
@@ -330,6 +426,8 @@ impl RenderScene {
             let behind = self.trace(from, dir, settings, depth + 1, weight, medium);
             c = behind.lerp(c, cover);
         }
+        let (dim, tint) = medium.over(h.t);
+        c *= dim * tint;
         self.background.atmosphere(c, origin, dir, h.t)
     }
 
@@ -433,7 +531,7 @@ impl RenderScene {
 
     /// What a camera ray sees: [`trace`](Self::trace), plus any volume the camera is inside.
     pub(crate) fn primary(&self, origin: Vec3, dir: Vec3, settings: &Settings) -> Vec3 {
-        let seen = self.trace(origin, dir, settings, 0, Vec3::ONE, 1.0);
+        let seen = self.trace(origin, dir, settings, 0, Vec3::ONE, Medium::AIR);
         self.around(origin, dir, settings, seen)
     }
 
@@ -482,6 +580,12 @@ impl RenderScene {
             }
             amount *= s.shadow_transparency(n.dot(dir).abs());
             color *= s.transparent;
+            // Leaving an object: the ray has crossed its inside.
+            if h.geometric.dot(dir) > 0.0 && h.material.flags & FLAGS_CLEAR_TO_SHADOWS == 0 {
+                let (dim, tint) = Medium::inside(h.material, 1.0).over(h.t);
+                amount *= dim;
+                color *= tint;
+            }
             if amount <= 0.0 {
                 return (Vec3::ZERO, 0.0);
             }
@@ -542,16 +646,17 @@ mod tests {
             m.transparency.value = 0.0;
             let from = Vec3::new(3.0, 4.0, 2.0);
             let dir = Vec3::new(0.6, -0.8, 0.0);
-            with(vec![wall]).trace(from, dir, &Settings::default(), 0, Vec3::ONE, 1.0)
+            with(vec![wall]).trace(from, dir, &Settings::default(), 0, Vec3::ONE, Medium::AIR)
         };
         assert!((seen(FLAG_FUZZY) - seen(0)).length() > 1e-3);
     }
 
     #[test]
-    fn blend_transparency_fades_the_surfaces_own_light() {
+    fn blend_transparency_mixes_the_solid_surface_with_whats_behind() {
         use vybe_core::plane::PlaneKind;
         use vybe_core::scene::Object;
-        let seen = |flags: u32, transparency: f32, source: ChannelSource| {
+        let dir = Vec3::new(0.6, -0.8, 0.0);
+        let seen = |flags: u32, transparency: f32| {
             let mut glass = Object::plane(PlaneKind::Ground);
             let m = &mut glass.material.material;
             m.flags = flags;
@@ -560,24 +665,117 @@ mod tests {
             m.specularity.value = 0.0;
             m.reflection.value = 0.0;
             m.transparency.value = transparency;
-            m.transparency.source = source;
+            m.refraction = 1.5;
+            m.transparent_color.color = vybe_formats::Rgb([0.0; 3]);
+            let rs = with(vec![glass]);
+            let settings = Settings::default();
+            let from = Vec3::new(30.0, 40.0, 20.0);
+            let below = rs.background.color(Vec3::new(60.0, 0.0, 20.0), dir);
+            let look = |from, dir| rs.trace(from, dir, &settings, 0, Vec3::ONE, Medium::AIR);
+            let under = look(Vec3::new(0.0, -20.0, 0.0), Vec3::Y);
+            let sky = rs.background.color(Vec3::ZERO, Vec3::Y);
+            (look(from, dir), below, under, sky)
+        };
+        let (solid, ..) = seen(0, 0.0);
+        let (c, below, under, sky) = seen(FLAG_BLEND_TRANSPARENCY, 0.75);
+        // Neither the black tint nor the refraction index plays a part.
+        assert!(
+            (c - solid.lerp(below, 0.75)).length() < 0.02,
+            "{c} {solid} {below}"
+        );
+        // Seen from underneath, the surface isn't there.
+        assert!((under - sky).length() < 0.02, "{under} {sky}");
+    }
+
+    #[test]
+    fn what_is_inside_an_object_takes_on_its_volume_colour() {
+        use vybe_core::plane::PlaneKind;
+        use vybe_core::scene::Object;
+        let dir = Vec3::new(0.6, -0.8, 0.0);
+        let seen = |flags: u32| {
+            let mut water = Object::plane(PlaneKind::Ground);
+            let m = &mut water.material.material;
+            m.flags = flags;
+            m.diffusion.value = 0.0;
+            m.ambience.value = 0.0;
+            m.specularity.value = 0.0;
+            m.reflection.value = 0.0;
+            m.transparency.value = 1.0;
+            m.refraction = 1.0;
+            m.transparent_color.color = vybe_formats::Rgb([1.0; 3]);
+            m.volume_color = vybe_formats::Rgb([0.0, 0.0, 1.0]);
+            let rs = with(vec![water]);
+            let settings = Settings::default();
+            let from = Vec3::new(30.0, 40.0, 20.0);
+            let through = rs.trace(from, dir, &settings, 0, Vec3::ONE, Medium::AIR);
+            // Light on its way up out of the water.
+            let (color, amount) = rs.shadow(Vec3::new(0.0, -20.0, 0.0), Vec3::Y, 50.0, &settings);
+            (through, color * amount)
+        };
+        let (through, light) = seen(0);
+        assert!(
+            through.x < 0.01 && through.y < 0.01 && through.z > 0.1,
+            "{through}"
+        );
+        assert_eq!(light, Vec3::Z);
+        // No refraction means no tint either.
+        let (through, light) = seen(FLAG_NO_REFRACTION);
+        assert!(through.x > 0.1, "{through}");
+        assert_eq!(light, Vec3::ONE);
+        // Some materials only leave their shadows clear.
+        let (through, light) = seen(0x80);
+        assert!(through.x < 0.01 && light == Vec3::ONE, "{through} {light}");
+    }
+
+    #[test]
+    fn without_refraction_a_clear_surface_fades_into_whats_behind() {
+        use vybe_core::plane::PlaneKind;
+        use vybe_core::scene::Object;
+        let dir = Vec3::new(0.6, -0.8, 0.0);
+        let seen = |flags: u32| {
+            let mut glass = Object::plane(PlaneKind::Ground);
+            let m = &mut glass.material.material;
+            m.flags = flags;
+            m.diffusion.value = 0.0;
+            m.ambience.value = 1.0;
+            m.specularity.value = 0.0;
+            m.reflection.value = 0.0;
+            m.transparency.value = 1.0;
             m.refraction = 1.0;
             m.transparent_color.color = vybe_formats::Rgb([0.0; 3]);
-            let dir = Vec3::new(0.6, -0.8, 0.0);
             let rs = with(vec![glass]);
-            let from = Vec3::new(3.0, 4.0, 2.0);
-            rs.trace(from, dir, &Settings::default(), 0, Vec3::ONE, 1.0)
+            let from = Vec3::new(30.0, 40.0, 20.0);
+            let below = rs.background.color(Vec3::new(60.0, 0.0, 20.0), dir);
+            let settings = Settings::default();
+            let c = rs.trace(from, dir, &settings, 0, Vec3::ONE, Medium::AIR);
+            (c, below)
         };
-        // Tinted black, so only the surface's own light shows.
-        let own = ChannelSource::Own;
-        let solid = seen(0, 0.0, own);
-        assert!(solid.min_element() > 0.0, "{solid}");
-        assert!((seen(0, 0.75, own) - solid).length() < 1e-4, "adds in full");
-        let blended = seen(FLAG_BLEND_TRANSPARENCY, 0.75, own);
-        assert!(blended.length() < solid.length() * 0.5, "{blended} {solid}");
-        // The same without the flag when the transparency is a texture's.
-        let textured = seen(0, 0.75, ChannelSource::Column(0));
-        assert!((textured - blended).length() < 1e-4, "{textured} {blended}");
+        // Wholly clear: the surface's own light goes, and even a black tint hides nothing.
+        let (c, below) = seen(FLAG_NO_REFRACTION);
+        assert!((c - below).length() < 0.02, "{c} {below}");
+        let (c, below) = seen(0);
+        assert!((c - below).length() > 0.1, "{c} {below}");
+    }
+
+    #[test]
+    fn dense_insides_dim_a_ray_and_some_tints_set_in_with_distance() {
+        let mut m = Material {
+            refraction: 1.5,
+            volume_color: vybe_formats::Rgb([0.0, 0.5, 1.0]),
+            ..Default::default()
+        };
+        let floor = (-1.0f32).exp();
+        let near = |m: &Material, units: f32| Medium::inside(m, 1.5).over(units * BRYCE_UNIT);
+        assert!((near(&m, 10.0).0 - (1.0 - (1.0 - floor) * 0.2)).abs() < 1e-5);
+        assert_eq!(near(&m, 1000.0).0, floor);
+        assert_eq!(Medium::inside(&m, 1.5).over(f32::MAX).0, floor);
+        // A glowing or blended surface isn't dense.
+        m.flags = FLAG_BLEND_TRANSPARENCY;
+        assert_eq!(near(&m, 10.0).0, 1.0);
+        m.flags = FLAG_TINT_BY_DISTANCE;
+        assert_eq!(near(&m, 0.0).1, Vec3::ONE);
+        assert_eq!(near(&m, 100.0).1, Vec3::new(0.0, 0.5, 1.0));
+        assert_eq!(Medium::AIR.over(f32::MAX), (1.0, Vec3::ONE));
     }
 
     #[test]
@@ -598,7 +796,7 @@ mod tests {
         let dir = Vec3::new(0.6, -0.8, 0.0);
         let from = Vec3::new(30.0, 40.0, 20.0);
         // Half of what's below shows through: meeting the plane again would halve it again.
-        let seen = rs.trace(from, dir, &settings, 0, Vec3::ONE, 1.0);
+        let seen = rs.trace(from, dir, &settings, 0, Vec3::ONE, Medium::AIR);
         let below = rs.background.color(Vec3::new(60.0, 0.0, 20.0), dir);
         assert!((seen - below * 0.5).length() < 0.02, "{seen} {below}");
         // Likewise for the light from a lamp under the ground.
