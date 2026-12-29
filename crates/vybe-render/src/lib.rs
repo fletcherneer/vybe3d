@@ -6,6 +6,7 @@
 //! Build a [`RenderScene`] from a vybe3d scene, then render it in square tiles with
 //! [`render_tiles`] (every thread working on its own), or the whole image with [`render`].
 
+pub mod adaptive;
 pub mod bvh;
 pub mod mapping;
 pub mod moon;

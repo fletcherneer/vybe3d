@@ -186,6 +186,29 @@ The object holds shapes cut from its textured density, each sample lit like a su
 
 The result is laid over what's behind as for clouds.
 
+## Sampling and anti-aliasing
+
+A pixel's ray goes through its **top left corner**: image point (*x*, *y*), not (*x*+½, *y*+½).
+A scene rendered to disk (@0x428090) traces every pixel; its sampling mode 0, the one seen in
+use, adds no offset (mode 1 aims at the centre, others take several rays; @0x5d8c50).
+
+**Edge pass** (render flag 0x2000, on by default; @0x4285ca for disk, @0x5ec5e1 for previews).
+A pixel whose colour and its right, lower and lower-right neighbours' differ pairwise by more
+than **20** levels in any channel takes seven more rays, at these offsets from its corner:
+(½,0), (¼,¼), (¾,¼), (0,½), (½,½), (¼,¾), (¾,¾). It becomes the mean of the eight. The first
+pass's colours are the ones compared. The last row and column are left alone. Colours are
+clipped to 0..1 per ray and cut down (not rounded) to 8 bits.
+
+**Materials Lab previews** (@0x5ed4a0) don't trace every pixel. Starting from 4 × 4 cells, the
+four corners are traced; if any two differ by more than 20 levels the cell is halved, its
+quarters visited top left, top right, bottom right, bottom left, down to single pixels.
+Otherwise it is filled bilinearly in steps of 1/256 (top and bottom edges first), and a filled
+pixel is never traced later. So thin detail that misses the corners vanishes: fine stripes come
+out dashed. The edge pass follows.
+
+Checked by logging the surface points a preview shades: they project to exactly these pixel
+positions, in this order.
+
 ## Value channels with a filled slot
 A value channel whose source word says "its own value" but whose first texture slot is filled
 is textured all the same (18 volume presets store reflection, bump and metallicity that way).

@@ -3,8 +3,8 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow};
@@ -17,9 +17,10 @@ use vybe_formats::preview::Preview;
 use vybe_formats::texture::TexturePreset;
 use vybe_materials::texture::{preview_color, preview_point};
 use vybe_materials::{Tables, TextureEval};
+use vybe_render::adaptive::{render_disk, render_preview};
 use vybe_render::preview::{self, SIZE};
 use vybe_render::scene::RenderScene;
-use vybe_render::{Image, Progress, Settings, render_tiles};
+use vybe_render::{Image, Settings};
 
 use crate::library::Library;
 use crate::{Paths, picture};
@@ -71,10 +72,6 @@ pub struct Case {
     pub group: String,
     source: Source,
 }
-
-/// Samples per pixel along each side for material previews. Bryce anti-aliases them finely:
-/// presets with thin detail keep gaining up to about this.
-const PREVIEW_SAMPLES: u32 = 4;
 
 /// A finished render and what it's compared with.
 pub struct Pair {
@@ -252,10 +249,17 @@ pub struct Prepared<'a> {
 }
 
 enum Work<'a> {
-    Trace {
+    /// A material preview, sampled as Bryce samples its own.
+    Preview {
         scene: Box<RenderScene>,
         camera: Camera,
-        settings: Settings,
+    },
+    /// A scene, sampled as Bryce renders to disk.
+    Disk {
+        scene: Box<RenderScene>,
+        camera: Camera,
+        /// Whether to anti-alias the edges.
+        edges: bool,
     },
     Texture(&'a TexturePreset, &'a Tables),
 }
@@ -285,14 +289,9 @@ impl Case {
                     theirs: picture::read(&library.material_path(name, *index))?,
                     mask: Some(sphere_mask()),
                     skipped: 0,
-                    work: Work::Trace {
+                    work: Work::Preview {
                         scene: Box::new(scene),
                         camera,
-                        // Bryce anti-aliases its preview.
-                        settings: Settings {
-                            samples: PREVIEW_SAMPLES,
-                            ..Default::default()
-                        },
                     },
                     seconds: 0.0,
                 }
@@ -336,13 +335,10 @@ impl Case {
             theirs,
             mask: None,
             skipped: opened.skipped.len(),
-            work: Work::Trace {
+            work: Work::Disk {
                 scene: Box::new(scene),
                 camera,
-                settings: Settings {
-                    samples: if quick { 1 } else { 2 },
-                    ..Default::default()
-                },
+                edges: !quick,
             },
             seconds: 0.0,
         })
@@ -354,21 +350,17 @@ impl Prepared<'_> {
         watch.reference(&self.theirs);
         let size = (self.theirs.width, self.theirs.height);
         let ours = match &self.work {
-            Work::Trace {
+            Work::Disk {
                 scene,
                 camera,
-                settings,
-            } => {
-                let ours = Mutex::new(Image::new(size.0, size.1));
-                render_tiles(scene, camera, size, settings, |news| {
-                    if let Progress::Done(tile, rgb) = news {
-                        let mut img = ours.lock().unwrap_or_else(|e| e.into_inner());
-                        img.put_tile(tile, &rgb);
-                        watch.drawn(&img);
-                    }
-                    true
-                });
-                ours.into_inner().unwrap_or_else(|e| e.into_inner())
+                edges,
+            } => render_disk(scene, camera, size, &Settings::default(), *edges, |image| {
+                watch.drawn(image)
+            }),
+            Work::Preview { scene, camera } => {
+                let ours = render_preview(scene, camera, size, &Settings::default());
+                watch.drawn(&ours);
+                ours
             }
             Work::Texture(preset, tables) => {
                 let ours = render_texture(preset, tables, size.0);

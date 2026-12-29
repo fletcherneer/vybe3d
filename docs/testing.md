@@ -31,8 +31,8 @@ it or share a report.**
 | materials | the original's Materials Lab picture of an installed preset (`prog/Presets`), inside its sphere | every preset captured (`refs materials`) |
 | textures | the original's evaluator's picture of a `.brt` preset (`refs textures`), else the thumbnail saved in it | every preset |
 
-Material previews are rendered with 4 × 4 samples per pixel (`PREVIEW_SAMPLES`), since Bryce
-anti-aliases them finely.
+Scenes and materials are sampled as Bryce samples them (`formats/shading.md`, "Sampling"),
+which the app's own renders don't do: they have their own anti-aliasing setting.
 
 A few presets' pictures depend on what Bryce drew before them (a texture warp with no
 amplitude, `formats/texture.md`), so `refs materials` captures each of those in a Bryce session
