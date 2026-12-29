@@ -158,6 +158,7 @@ fn flat(t: &Texture, tables: &Tables, side: usize) -> egui::ColorImage {
                 altitude: up,
                 slope: across,
                 orientation: 0.0,
+                ..Default::default()
             };
             let p = [PREVIEW_SPAN * across, PREVIEW_SPAN * up, 0.0];
             let s = eval.sample(tables, p, &env);

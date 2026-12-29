@@ -62,7 +62,10 @@ fn bryce_accuracy_of_textures() {
     let s = scores(Suite::Textures);
     if !s.is_empty() {
         assert_eq!(s.len(), 194);
-        assert!(mean(&s, |s| s.score) > 85.0);
+        // Against the evaluator's own pictures (`refs textures`); the CD's saved thumbnails,
+        // used where those haven't been drawn, are often out of date.
+        let drawn = Paths::of_repository().bench.join("references/textures");
+        assert!(mean(&s, |s| s.score) > if drawn.is_dir() { 99.0 } else { 85.0 });
     }
 }
 

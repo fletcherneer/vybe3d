@@ -8,7 +8,7 @@ use vybe_bench::baseline::Baseline;
 use vybe_bench::cases::Suite;
 use vybe_bench::library::{Library, Status};
 use vybe_bench::run::{self, Options};
-use vybe_bench::{Paths, metric, picture};
+use vybe_bench::{Paths, metric, oracle, picture};
 
 /// Tests vybe3d and measures its renders against Bryce's own (docs/testing.md).
 #[derive(Parser)]
@@ -93,6 +93,8 @@ enum Refs {
         #[arg(long)]
         again: bool,
     },
+    /// Draw every texture preset with your own Bryce's texture evaluator (re/texture-oracle).
+    Textures,
     /// Render CD scenes with your own Bryce under Wine (re/bryce-wine) and add them: the
     /// missing ones, or those named.
     Render {
@@ -310,6 +312,7 @@ fn refs(paths: &Paths, cmd: Refs) -> Result<bool> {
             println!("trusting {id}");
         }
         Refs::Materials { again } => return capture_materials(paths, &lib, again),
+        Refs::Textures => oracle::capture(paths, &lib)?,
         Refs::Render {
             names,
             width,
@@ -448,35 +451,58 @@ const BROWSER_ORDER: [&str; 13] = [
 
 fn capture_materials(paths: &Paths, lib: &Library, again: bool) -> Result<bool> {
     let mut counts = Vec::new();
+    let mut alone = Vec::new();
     for (row, name) in BROWSER_ORDER.iter().enumerate() {
         let file = paths.data.join(format!("prog/Presets/{name}.mat"));
         let data = std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
         let presets = vybe_formats::material::read_library(&vybe_ccmf::CcmfFile::parse(data)?)
             .with_context(|| format!("in {name}"))?;
         counts.push((row, *name, presets.len()));
+        alone.extend(
+            presets
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| {
+                    m.textures
+                        .iter()
+                        .any(|(_, t)| vybe_materials::TextureEval::new(t).history_bound())
+                })
+                .map(|(i, _)| (row, i)),
+        );
     }
     // The script writes here and skips what's there, so it can be stopped and run again.
     let work = paths.bench.join("work/materials");
     if again && work.exists() {
         std::fs::remove_dir_all(&work)?;
     }
+    // A few presets look different depending on what Bryce drew before them: each of those
+    // gets a session to itself, first, so the rest of the run finds it done.
+    let mut ran = true;
+    for (row, i) in alone {
+        if !capture_path(&work, row, i).is_file() {
+            ran &= run_capture_script(paths, &work, &[format!("{row}@{i}")])?;
+        }
+    }
     // Bryce is only started if there's something to capture.
-    let ran = missing_captures(&work, &counts) == 0 || run_capture_script(paths, &work, &counts)?;
+    if missing_captures(&work, &counts) > 0 {
+        let specs: Vec<String> = counts
+            .iter()
+            .filter(|c| c.2 > 0)
+            .map(|(row, _, n)| format!("{row}:{n}"))
+            .collect();
+        ran &= run_capture_script(paths, &work, &specs)?;
+    }
     let (kept, wanted) = keep_captures(lib, &work, &counts)?;
     println!("{kept} of {wanted} presets have a reference");
     Ok(ran && kept == wanted)
 }
 
-fn run_capture_script(paths: &Paths, work: &Path, counts: &[(usize, &str, usize)]) -> Result<bool> {
+/// Runs one Bryce session: `ROW:COUNT` captures a whole library, `ROW@N` one preset.
+fn run_capture_script(paths: &Paths, work: &Path, specs: &[String]) -> Result<bool> {
     let script = paths.root.join("re/bryce-wine/materials.sh");
     let status = Command::new(&script)
         .arg(work)
-        .args(
-            counts
-                .iter()
-                .filter(|c| c.2 > 0)
-                .map(|(row, _, n)| format!("{row}:{n}")),
-        )
+        .args(specs)
         .stdin(Stdio::null())
         .status()
         .with_context(|| format!("running {}", script.display()))?;

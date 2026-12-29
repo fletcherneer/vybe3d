@@ -1,6 +1,7 @@
 //! Volumes: a material in one of these modes fills its object instead of covering it with a
-//! surface. Clouds are matter (Bryce @0x5e7ce0); light beams are whatever the lamps light up
-//! inside (@0x5e9f20). `docs/formats/shading.md` "Volumes".
+//! surface. Clouds are matter (Bryce @0x5e7ce0); solids are shapes cut from a textured density
+//! and lit like surfaces (@0x5e8610); light beams are whatever the lamps light up inside
+//! (@0x5e9f20). `docs/formats/shading.md` "Volumes".
 
 use glam::Vec3;
 use vybe_core::mesh::Primitive;
@@ -8,11 +9,20 @@ use vybe_formats::material::TextureRef;
 use vybe_materials::Sample;
 
 use crate::scene::{RenderObject, RenderScene};
-use crate::shade::Settings;
+use crate::shade::{Settings, face_viewer};
 use crate::surface::{FLAG_ADDITIVE, FLAG_TEXTURED, Surface, Textures};
 
 /// Material flag: the object is a cloud volume (clouds, fire, smoke).
 pub const FLAG_VOLUME: u32 = 0x100;
+/// Material flag: a solid cut from a textured density, lit like a surface wherever it is.
+pub const FLAG_SOLID: u32 = 0x200;
+/// The material flags that march through the object instead of covering it with a surface.
+pub const MARCHED: u32 = FLAG_VOLUME | FLAG_SOLID | FLAG_BEAMS;
+/// How far apart, in object radii, a solid volume's density is read to find which way it
+/// faces.
+const NORMAL_STEP: f32 = 0.001;
+/// A solid volume's step counts this many times per object radius (@0x5e8610).
+const SOLID_PER_RADIUS: f32 = 40.0;
 /// Material flag: a light volume, showing the beams of the lamps and the sun inside it.
 pub const FLAG_BEAMS: u32 = 0x400;
 
@@ -29,16 +39,16 @@ const EDGE_FLOOR: f32 = 5.0;
 /// The quality setting's step, in object radii: 0.001 + 0.999·e^(8·log₁₀ quality).
 const MIN_STEP: f32 = 0.001;
 const STEP_CURVE: f32 = 8.0;
-/// Samples along one ray, at least and at most. Bryce has no lower limit; a coarse step leaves
-/// bands in a small picture.
-const SAMPLES: (f32, f32) = (24.0, 192.0);
 /// A step's opacity is 1 − (1 − a)^(length × this), with the length in object radii.
 const DENSITY_PER_RADIUS: f32 = 20.0;
+/// A limit on the samples along one ray, far beyond what any setting asks for.
+const MAX_STEPS: usize = 4096;
 /// The march stops once the matter is this opaque.
 const SOLID: f32 = 0.999;
 
 /// What a ray meets on its way through a volume: the colour its samples add up to (already
-/// weighted by how much each hides), and how much it hides in all. Bryce doesn't light it.
+/// weighted by how much each hides), and how much it hides in all. Only solids and light
+/// volumes are lit.
 pub(crate) struct Matter {
     pub color: Vec3,
     pub alpha: f32,
@@ -61,10 +71,24 @@ fn step(quality: f32) -> f32 {
     MIN_STEP + (1.0 - MIN_STEP) * (STEP_CURVE * quality.clamp(1e-10, 1.0).log10()).exp()
 }
 
+/// Where Bryce samples `span` of a ray with steps of `step`, and how long a step each sample
+/// stands for (@0x5e8610): from the way in, the last one cut to end on the way out.
+fn steps(span: f32, step: f32) -> impl Iterator<Item = (f32, f32)> {
+    std::iter::successors(Some((0.0, step)), move |&(at, step)| {
+        let step = step.min(span - at);
+        (step > 0.0).then_some((at + step, step))
+    })
+    .take(MAX_STEPS)
+}
+
 /// How much of its opacity matter keeps `depth` inside the object's surface.
 fn edge_fade(edge: f32, depth: f32) -> f32 {
     let rate = (EDGE_RATE * (1.0 - edge.clamp(0.0, 3.0))).exp() + EDGE_FLOOR;
     1.0 - (-rate * depth.max(0.0)).exp()
+}
+
+fn sample_of(samples: &[(TextureRef, Sample)], r: TextureRef) -> Option<Sample> {
+    samples.iter().find(|(t, _)| *t == r).map(|(_, s)| *s)
 }
 
 /// How far inside `shape` the point `q` is, where `q` runs −1..1 over the object's bounds.
@@ -90,6 +114,9 @@ impl RenderScene {
         dir: Vec3,
         length: f32,
         settings: &Settings,
+        // Whether the colour is wanted: a shadow ray only needs the opacity, which also spares
+        // a solid volume from lighting itself over and over.
+        colored: bool,
     ) -> Matter {
         let m = &object.material;
         let beams = m.flags & FLAG_BEAMS != 0;
@@ -98,49 +125,85 @@ impl RenderScene {
         let half = ((object.local_max - object.local_min) * 0.5).max(Vec3::splat(1e-6));
         let inside = |p: Vec3| (object.to_object.transform_point3(p) - centre) / half;
         let span = (inside(entry + dir * length) - inside(entry)).length();
-        let count = (span / step(m.volume_quality))
-            .clamp(SAMPLES.0, SAMPLES.1)
-            .ceil();
-        let dt = span / count;
 
-        let plain = Surface::from_material(m).diffuse;
-        let (mut color, mut alpha) = (Vec3::ZERO, 0.0f32);
-        for i in 0..count as u32 {
-            let p = entry + dir * (length * (i as f32 + 0.5) / count);
+        let solid = m.flags & FLAG_SOLID != 0;
+        // The textures at a point, and how much matter is there.
+        let read = |p: Vec3| -> (Vec<(TextureRef, Sample)>, f32) {
             let fade = edge_fade(m.volume_edge, depth(object.shape, inside(p)));
             if fade <= 0.0 {
-                continue;
+                return (Vec::new(), 0.0);
             }
             let samples = if textured {
-                self.sample_textures(object, p, Vec3::Y)
+                self.sample_textures(object, p, -dir)
             } else {
                 Vec::new()
             };
-            let lookup = |r: TextureRef| -> Option<Sample> {
-                samples.iter().find(|(t, _)| *t == r).map(|(_, s)| *s)
+            let lookup = |r: TextureRef| sample_of(&samples, r);
+            let a = Textures {
+                sample: &lookup,
+                height: 0.0,
+            }
+            .opacity(m)
+                * fade;
+            let a = if a <= 0.0 {
+                0.0
+            } else {
+                a.powf(m.volume_sharpness.max(0.0)).min(1.0)
             };
+            (samples, a)
+        };
+        let surface = |samples: &[(TextureRef, Sample)]| {
+            let lookup = |r: TextureRef| sample_of(samples, r);
             let tex = Textures {
                 sample: &lookup,
                 height: 0.0,
             };
-            let mut a = tex.opacity(m) * fade;
+            if textured {
+                Surface::textured(m, &tex).0
+            } else {
+                Surface::from_material(m)
+            }
+        };
+        let from_object = object.to_object.inverse();
+        let (mut color, mut alpha) = (Vec3::ZERO, 0.0f32);
+        // Sampled where Bryce samples, bands and all: presets count on them.
+        for (at, dt) in steps(span, step(m.volume_quality)) {
+            let p = entry + dir * (length * at / span.max(f32::MIN_POSITIVE));
+            let (samples, a) = read(p);
             if a <= 0.0 {
                 continue;
             }
-            a = a.powf(m.volume_sharpness.max(0.0)).min(1.0);
-            let diffuse = if textured {
-                Surface::textured(m, &tex).0.diffuse
-            } else {
-                plain
-            };
-            let (diffuse, a, rate) = if beams {
+            let (seen, a, rate) = if beams {
                 let (tint, lit) = self.lit(p, settings);
-                (diffuse * tint, (lit * a).min(1.0), BEAM_DENSITY_PER_RADIUS)
+                let seen = surface(&samples).diffuse * tint;
+                (seen, (lit * a).min(1.0), BEAM_DENSITY_PER_RADIUS)
+            } else if solid {
+                let seen = if colored {
+                    // Towards where the matter thins out: that's the way its surface faces.
+                    // Bryce steps back along its own axes (its z runs the other way), and
+                    // where the density is flat there's no normal, so no direct light.
+                    let back = [Vec3::X, Vec3::Y, Vec3::NEG_Z];
+                    let thinner = back.map(|axis| {
+                        let by = from_object.transform_vector3(axis * half * NORMAL_STEP);
+                        read(p - by).1 - a
+                    });
+                    let thinner = Vec3::new(thinner[0], thinner[1], -thinner[2]);
+                    let n = (object.normal_matrix * (thinner / half)).normalize_or_zero();
+                    // Turned to the viewer, like a surface's.
+                    let n = face_viewer(n, n, -dir);
+                    // Lit as something opaque: Bryce zeroes transparency and reflection.
+                    let mut lit = surface(&samples);
+                    lit.transparency = 0.0;
+                    self.light(&lit, p, n, -dir, settings)
+                } else {
+                    Vec3::ZERO
+                };
+                (seen, a, SOLID_PER_RADIUS)
             } else {
-                (diffuse, a, DENSITY_PER_RADIUS)
+                (surface(&samples).diffuse, a, DENSITY_PER_RADIUS)
             };
             let w = (1.0 - alpha) * (1.0 - (1.0 - a).powf(dt * rate));
-            color += diffuse * w;
+            color += seen * w;
             alpha += w;
             if alpha > SOLID {
                 alpha = 1.0;
@@ -198,7 +261,7 @@ impl RenderScene {
         let mut c = seen;
         for object in &self.objects {
             let m = &object.material;
-            if m.flags & (FLAG_VOLUME | FLAG_BEAMS) == 0 {
+            if m.flags & MARCHED == 0 {
                 continue;
             }
             let centre = (object.local_min + object.local_max) * 0.5;
@@ -211,7 +274,7 @@ impl RenderScene {
             let Some(length) = self.distance(origin, dir) else {
                 continue;
             };
-            let matter = self.matter(object, origin, dir, length, settings);
+            let matter = self.matter(object, origin, dir, length, settings, true);
             c = matter.over(c, m.flags & FLAG_ADDITIVE != 0);
         }
         c
@@ -228,6 +291,19 @@ mod tests {
         assert!((step(1.0) - 1.0).abs() < 1e-6);
         assert!(step(0.2) < 0.005);
         assert!(step(0.0) >= MIN_STEP && step(-3.0) >= MIN_STEP);
+    }
+
+    #[test]
+    fn a_solid_is_sampled_from_the_way_in_to_the_way_out() {
+        let at: Vec<_> = steps(1.0, 0.4).collect();
+        assert_eq!(
+            at.iter().map(|s| s.0).collect::<Vec<_>>(),
+            [0.0, 0.4, 0.8, 1.0]
+        );
+        assert!((at[3].1 - 0.2).abs() < 1e-6 && at[1].1 == 0.4);
+        // Nothing to cross still ends.
+        assert_eq!(steps(0.0, 0.4).count(), 1);
+        assert_eq!(steps(1.0, 1e-9).count(), MAX_STEPS);
     }
 
     #[test]
@@ -265,7 +341,14 @@ mod tests {
         let object = &thick.objects[0];
         let through = |x: f32, y: f32| {
             let entry = Vec3::new(x, y, (100.0 - x * x - y * y).max(0.0).sqrt());
-            thick.matter(object, entry, -Vec3::Z, 2.0 * entry.z, &Settings::default())
+            thick.matter(
+                object,
+                entry,
+                -Vec3::Z,
+                2.0 * entry.z,
+                &Settings::default(),
+                true,
+            )
         };
         let (middle, rim) = (through(0.0, 0.0).alpha, through(9.8, 0.0).alpha);
         assert!(middle > 0.9 && rim < middle * 0.8, "{middle} {rim}");
@@ -277,8 +360,34 @@ mod tests {
             -Vec3::Z,
             20.0,
             &Settings::default(),
+            true,
         );
         assert_eq!(m.alpha, 0.0);
+    }
+
+    #[test]
+    fn a_solid_volume_is_lit_and_a_cloud_is_not() {
+        let entry = Vec3::new(0.0, 0.0, 10.0);
+        let through = |s: &RenderScene, colored| {
+            s.matter(
+                &s.objects[0],
+                entry,
+                -Vec3::Z,
+                20.0,
+                &Settings::default(),
+                colored,
+            )
+        };
+        let mut solid = cloud(0.0);
+        solid.objects[0].material.flags ^= FLAG_VOLUME | FLAG_SOLID;
+        let cloud = cloud(0.0);
+        let (lit, flat) = (through(&solid, true), through(&cloud, true));
+        assert!(lit.alpha > 0.99 && flat.alpha > 0.9);
+        // Lit by the sun from one side, so not the cloud's even, unlit white.
+        assert!(lit.color.max_element() < flat.color.max_element() - 0.05);
+        // A shadow ray wants only the opacity.
+        let shadow = through(&solid, false);
+        assert_eq!((shadow.alpha, shadow.color), (lit.alpha, Vec3::ZERO));
     }
 
     #[test]
@@ -303,6 +412,7 @@ mod tests {
                 textures: false,
                 ..Default::default()
             },
+            true,
         );
         assert!(m.alpha > 0.0 && m.alpha < 1.0, "{}", m.alpha);
         let white = Surface::from_material(&thin.objects[0].material).diffuse;
@@ -343,7 +453,7 @@ mod tests {
         let settings = Settings::default();
         let march = |s: &RenderScene| {
             let entry = Vec3::new(0.0, 0.0, 10.0);
-            s.matter(&s.objects[0], entry, -Vec3::Z, 20.0, &settings)
+            s.matter(&s.objects[0], entry, -Vec3::Z, 20.0, &settings, true)
         };
         let (lit, unlit) = (march(&scene(true)), march(&scene(false)));
         // The red lamp tints and brightens the haze; a lamp that isn't visible doesn't.

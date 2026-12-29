@@ -11,6 +11,9 @@ pub struct Env {
     pub altitude: f64,
     pub slope: f64,
     pub orientation: f64,
+    /// The surface normal in Bryce's axes, zero where there's no surface. See
+    /// [`TextureEval::sample`].
+    pub normal: [f64; 3],
 }
 
 /// What a texture gives at a point.
@@ -37,10 +40,18 @@ struct Prepared {
 pub struct TextureEval {
     texture: Texture,
     components: Vec<Prepared>,
+    warp: Option<(Option<Kernel>, [f64; 9], f64)>,
+    /// Some component makes a bump: the warp then takes Bryce's other path (@0x5a5970).
+    bumped: bool,
+    /// A bump with a warp kernel but no amplitude: Bryce never writes its neighbour points,
+    /// and reads the texture at the origin instead.
+    unplaced: bool,
 }
 
 /// Phase amplitudes are stored ×10.
 const PHASE_AMPLITUDE: f64 = 0.1;
+/// The texture-wide warp's amplitude is stored ×3600.
+const WARP_AMPLITUDE: f64 = 1.0 / 3600.0;
 /// Bump samples are taken this far back along each noise axis.
 const BUMP_STEP: f64 = 0.001;
 /// Finishing modes that aren't 1 or 5 blend this much of the final colour map in.
@@ -72,10 +83,29 @@ impl TextureEval {
                 }),
             })
             .collect();
+        let bumped = texture
+            .components
+            .iter()
+            .any(|c| c.bump_setting != 0 && c.outputs & OUT_BUMP != 0);
         Self {
             texture: texture.clone(),
             components,
+            bumped,
+            unplaced: bumped && texture.warp.noise.kernel != 0 && texture.warp.amplitude == 0,
+            warp: (texture.warp.noise.kernel != 0 && texture.warp.amplitude != 0).then(|| {
+                (
+                    noise::kernel(texture.warp.noise.kernel),
+                    texture.warp.matrix(),
+                    f64::from(texture.warp.amplitude) * WARP_AMPLITUDE,
+                )
+            }),
         }
+    }
+
+    /// True when Bryce's bump of this texture reads points it never wrote: what it shows then
+    /// depends on the textures Bryce drew before it. We draw it as a fresh session does.
+    pub fn history_bound(&self) -> bool {
+        self.unplaced
     }
 
     pub fn texture(&self) -> &Texture {
@@ -105,8 +135,31 @@ impl TextureEval {
         let Some(a) = self.components.first() else {
             return out;
         };
+        // The point and its three bump neighbours, each moved by the texture-wide warp.
+        let at: [[f64; 3]; 4] = std::array::from_fn(|i| {
+            if i > 0 && self.unplaced {
+                return [0.0; 3];
+            }
+            let mut q = p;
+            if i > 0 {
+                q[i - 1] += BUMP_STEP;
+            }
+            match self.warp {
+                Some((k, ref m, amp)) => displace(tables, k, m, amp, &t.warp.noise, self.bumped, q),
+                None => q,
+            }
+        });
+        // Bryce only writes a component's slope when its bump output setting is on;
+        // otherwise it keeps what its memory held, which while rendering is the surface
+        // normal. Presets that finish from the slope (mode 4) get their colours from that.
+        let stale = if t.finish == 4 && t.components.len() > 1 {
+            env.normal
+        } else {
+            [0.0; 3]
+        };
+        out.gradient = stale;
         // Component A's point, as its noise leaves it: the noise colour maps read it.
-        let pa = eval_component(tables, a, p, env, &mut out);
+        let pa = eval_component(tables, a, &at, env, &mut out);
         if a.c.outputs & OUT_COLOR != 0 {
             out.color = map_color(&a.c.map, a.c.map.colors[0], out.value, env, tables, pa);
         }
@@ -114,9 +167,22 @@ impl TextureEval {
             let Some(next) = self.components.get(i + 1) else {
                 break;
             };
-            let mut other = Sample::default();
-            eval_component(tables, next, p, env, &mut other);
-            combine(&mut out, &other, &next.c.map, comb, env, tables, pa);
+            let mut other = Sample {
+                gradient: stale,
+                ..Sample::default()
+            };
+            eval_component(tables, next, &at, env, &mut other);
+            // The component before this one says which colour space the result is in.
+            let before = &self.components[i].c.map;
+            combine(
+                &mut out,
+                &other,
+                [before, &next.c.map],
+                comb,
+                env,
+                tables,
+                pa,
+            );
         }
         if t.finish & 1 != 0 {
             out.value = filter(out.value, &t.final_filter, env);
@@ -137,7 +203,7 @@ impl TextureEval {
 fn eval_component(
     tables: &Tables,
     pc: &Prepared,
-    p: [f64; 3],
+    at: &[[f64; 3]; 4],
     env: &Env,
     out: &mut Sample,
 ) -> [f64; 3] {
@@ -145,26 +211,18 @@ fn eval_component(
     let (dims, mode, detail) = (c.noise.dims, c.noise.mode, c.noise.detail);
     let value_at = |q: [f64; 3]| {
         let q = match pc.phase {
-            Some((k, ref m, amp)) => displace(tables, k, m, amp, &c.phase, q),
+            Some((k, ref m, amp)) => displace(tables, k, m, amp, &c.phase, false, q),
             None => q,
         };
         let value = noise::octaves(tables, pc.kernel, q, dims, mode, detail);
         let left = noise::left_at(pc.kernel, q, mode, detail);
         (filter(value, &c.filter, env), left)
     };
-    let q = mul(&pc.matrix, p);
-    let (value, left) = value_at(q);
+    let (value, left) = value_at(mul(&pc.matrix, at[0]));
     out.value = value;
     if c.bump_setting != 0 && c.outputs & OUT_BUMP != 0 {
-        let m = &pc.matrix;
-        let g: [f64; 3] = std::array::from_fn(|axis| {
-            let back = [
-                q[0] - m[axis] * -BUMP_STEP,
-                q[1] - m[3 + axis] * -BUMP_STEP,
-                q[2] - m[6 + axis] * -BUMP_STEP,
-            ];
-            value_at(back).0 - out.value
-        });
+        let g: [f64; 3] =
+            std::array::from_fn(|axis| value_at(mul(&pc.matrix, at[axis + 1])).0 - out.value);
         let len = (0.5 / f64::from(detail + 1) + g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt();
         out.gradient = g.map(|v| v / len);
     }
@@ -178,6 +236,8 @@ fn displace(
     m: &[f64; 9],
     amp: f64,
     n: &vybe_formats::texture::Noise,
+    // Turn the point itself from axis to axis, not what the noise left of it.
+    untouched: bool,
     mut q: [f64; 3],
 ) -> [f64; 3] {
     if k.is_none() {
@@ -187,7 +247,11 @@ fn displace(
     // Each axis reads the point as the last reading left it, turned one place on.
     for q in q.iter_mut().take(usize::from(n.dims.min(2)) + 1) {
         *q += noise::octaves(tables, k, r, n.dims, n.mode, n.detail) * amp;
-        let [x, y, z] = noise::left_at(k, r, n.mode, n.detail);
+        let [x, y, z] = if untouched {
+            r
+        } else {
+            noise::left_at(k, r, n.mode, n.detail)
+        };
         r = [y, z, x];
     }
     q
@@ -445,7 +509,7 @@ fn normal_color(g: [f64; 3]) -> [u8; 3] {
 fn combine(
     acc: &mut Sample,
     other: &Sample,
-    map: &ColorMap,
+    [before, map]: [&ColorMap; 2],
     c: &Combination,
     env: &Env,
     tables: &Tables,
@@ -470,29 +534,40 @@ fn combine(
     };
     // The colour sub-modes: what stands for each side before the mode merges them.
     if (1..=6).contains(&c.color) {
+        // When the two maps work in different colour spaces, the result so far is converted
+        // into the new component's before anything merges with it (@0x5a73fa). Sub-mode 6
+        // replaces it anyway.
+        let space = |m: &ColorMap| m.word;
+        let into = |colour: [u8; 3]| match (space(before) == space(map), space(map)) {
+            (true, _) => colour,
+            (false, 0) => hls_to_rgb(colour),
+            (false, _) => rgb_to_hls(colour),
+        };
+        // Sub-mode 3 gives A's side B's value before the merge compares them.
+        let va = if c.color == 3 { vb } else { va };
         // Mode 1 ("colour over") maps B's value from A's colour; the others from B's first colour.
         let base = if c.mode == 1 && c.color == 1 {
-            acc.color
+            into(acc.color)
         } else {
             map.colors[0]
         };
         let mapped = map_color(map, base, vb, env, tables, pa);
         let grey = |v: f64| [(v * 255.0).clamp(0.0, 255.0) as u8; 3];
         let (a, b) = match c.color {
-            2 => (grey(va), mapped),
+            2 => (into(grey(va)), mapped),
             // B as grey, and its value carries on as A's.
             3 => {
                 acc.value = vb;
-                (acc.color, grey(vb))
+                (into(acc.color), grey(vb))
             }
             // A's colour is its slope, as a normal map draws it.
-            4 => (normal_color(acc.gradient), mapped),
+            4 => (into(normal_color(acc.gradient)), mapped),
             // B's slope replaces A's and colours B's side.
             5 => {
                 acc.gradient = other.gradient;
-                (acc.color, normal_color(other.gradient))
+                (into(acc.color), normal_color(other.gradient))
             }
-            _ => (acc.color, mapped),
+            _ => (into(acc.color), mapped),
         };
         acc.color = match (c.color, c.mode) {
             (1, 1) | (6, _) => mapped,
@@ -644,6 +719,7 @@ pub fn preview_point(x: usize, y: usize, n: usize) -> ([f64; 3], Env) {
         altitude: v,
         slope: u,
         orientation: 1.0 - u,
+        ..Default::default()
     };
     ([u * 0.2, v * 0.2, 0.0], env)
 }
@@ -676,6 +752,7 @@ mod tests {
             altitude: 1.0,
             slope: 0.5,
             orientation: 0.0,
+            ..Default::default()
         };
         assert_eq!(filter(0.5, &flat(10, 1.0, 0.0), &hill), 0.5);
         assert_eq!(filter(0.5, &flat(9, 1.0, 0.5), &hill), 0.5);
@@ -740,7 +817,15 @@ mod tests {
                 value: vb,
                 gradient: [0.0; 3],
             };
-            combine(&mut acc, &b, &flowers, &over, &Env::default(), &t, [0.0; 3]);
+            combine(
+                &mut acc,
+                &b,
+                [&flowers, &flowers],
+                &over,
+                &Env::default(),
+                &t,
+                [0.0; 3],
+            );
             acc.color
         };
         assert_eq!(mix(0.0), green, "no flower: the foliage shows");
@@ -815,6 +900,165 @@ mod tests {
     }
 
     #[test]
+    fn a_later_component_without_a_bump_setting_reads_the_surface_normal() {
+        // Two components combined by taking B's slope, finished from the slope (mode 4).
+        let mut tex = Texture {
+            outputs: OUT_COLOR | OUT_ALPHA,
+            finish: 4,
+            ..Default::default()
+        };
+        tex.components = vec![Component::default(), Component::default()];
+        tex.combine[0] = Combination {
+            mode: 4,
+            color: 0,
+            bump: 1,
+            alpha: 0,
+        };
+        let env = Env {
+            normal: [0.0, 1.0, 0.0],
+            ..Default::default()
+        };
+        let s = TextureEval::new(&tex).sample(&Tables::fallback(), [0.3, 0.2, 0.1], &env);
+        assert!((s.value - 2.5 / 3.0).abs() < 1e-9, "{}", s.value);
+        // Off a surface there's nothing there.
+        let flat =
+            TextureEval::new(&tex).sample(&Tables::fallback(), [0.3, 0.2, 0.1], &Env::default());
+        assert!((flat.value - 0.5).abs() < 1e-9, "{}", flat.value);
+    }
+
+    #[test]
+    fn a_warp_moves_the_point_before_the_components_read_it() {
+        let t = Tables::fallback();
+        let values = |texture: &Texture| -> Vec<f64> {
+            let eval = TextureEval::new(texture);
+            (0..20)
+                .map(|s| {
+                    let p = [f64::from(s) * 0.013, 0.37, 0.1];
+                    eval.sample(&t, p, &Env::default()).value
+                })
+                .collect()
+        };
+        let plain = simple();
+        let mut warped = simple();
+        warped.warp.noise = Noise {
+            kernel: 6,
+            dims: 2,
+            mode: 0,
+            detail: 1,
+        };
+        warped.warp.scales = [8; 3];
+        warped.warp.stored_matrix = warped.warp.matrix();
+        assert_eq!(values(&warped), values(&plain), "no amplitude, no warp");
+        warped.warp.amplitude = 300;
+        assert_ne!(values(&warped), values(&plain));
+        let mut no_kernel = warped.clone();
+        no_kernel.warp.noise.kernel = 0;
+        assert_eq!(values(&no_kernel), values(&plain));
+        // A kernel with no amplitude, under a bump: the neighbours are all the origin, so
+        // the gradient is the same along every axis.
+        let mut unplaced = warped.clone();
+        unplaced.warp.amplitude = 0;
+        unplaced.components[0].outputs |= OUT_BUMP;
+        unplaced.components[0].bump_setting = 1;
+        let g = TextureEval::new(&unplaced)
+            .sample(&t, [0.11, 0.37, 0.1], &Env::default())
+            .gradient;
+        assert!(g[0] != 0.0 && g[0] == g[1] && g[1] == g[2], "{g:?}");
+        assert!(TextureEval::new(&unplaced).history_bound());
+        assert!(!TextureEval::new(&warped).history_bound());
+        // With a bump the warp turns the point itself between axes, not what its noise left.
+        let mut bumped = warped.clone();
+        bumped.components[0].outputs |= OUT_BUMP;
+        bumped.components[0].bump_setting = 1;
+        assert_ne!(values(&bumped), values(&warped));
+    }
+
+    #[test]
+    fn colours_change_space_between_maps_that_disagree() {
+        let t = Tables::fallback();
+        let (green, black) = ([0, 200, 0], [0, 0, 0]);
+        let map = |word| ColorMap {
+            mode: 0,
+            word,
+            colors: [black; 3],
+        };
+        // Averaged with the second map's first colour (black), so the result shows which space
+        // the colour so far was in.
+        let average = Combination {
+            mode: 2,
+            color: 1,
+            ..Default::default()
+        };
+        let mix = |before: u32, next: u32| {
+            let mut acc = Sample {
+                color: green,
+                ..Default::default()
+            };
+            let maps = [&map(before), &map(next)];
+            let other = Sample::default();
+            combine(
+                &mut acc,
+                &other,
+                maps,
+                &average,
+                &Env::default(),
+                &t,
+                [0.0; 3],
+            );
+            acc.color
+        };
+        let halved = |c: [u8; 3]| c.map(|v| v / 2);
+        assert_eq!(mix(0, 0), halved(green));
+        assert_eq!(mix(64, 64), halved(green), "the same space: left alone");
+        assert_eq!(mix(0, 64), halved(rgb_to_hls(green)));
+        assert_eq!(mix(64, 0), halved(hls_to_rgb(green)));
+    }
+
+    #[test]
+    fn b_as_grey_gives_both_sides_its_value() {
+        let t = Tables::fallback();
+        let mut acc = Sample {
+            color: [10, 20, 30],
+            value: 0.3,
+            ..Default::default()
+        };
+        let other = Sample {
+            value: 0.9,
+            ..Default::default()
+        };
+        // Sub-mode 3 gives A the value of B before the comparison, and ties go to A: A's
+        // colour shows whether the higher or the lower value is asked for.
+        let lower = Combination {
+            mode: 5,
+            color: 3,
+            ..Default::default()
+        };
+        let higher = Combination { mode: 4, ..lower };
+        let m = ColorMap::default();
+        for c in [lower, higher] {
+            let mut a = acc;
+            combine(&mut a, &other, [&m, &m], &c, &Env::default(), &t, [0.0; 3]);
+            assert_eq!((a.color, a.value), ([10, 20, 30], 0.9), "mode {}", c.mode);
+        }
+        // Without it the higher value's side shows.
+        let plain = Combination {
+            mode: 4,
+            color: 2,
+            ..Default::default()
+        };
+        combine(
+            &mut acc,
+            &other,
+            [&m, &m],
+            &plain,
+            &Env::default(),
+            &t,
+            [0.0; 3],
+        );
+        assert_eq!(acc.color, m.colors[0]);
+    }
+
+    #[test]
     fn combining_values() {
         let t = Tables::fallback();
         let e = Env::default();
@@ -833,7 +1077,7 @@ mod tests {
                 alpha,
                 ..Default::default()
             };
-            combine(acc, &other, &m, &c, &e, &t, [0.0; 3]);
+            combine(acc, &other, [&m, &m], &c, &e, &t, [0.0; 3]);
             acc.value
         };
         assert!((run(&mut acc.clone(), 2, 0) - 0.5).abs() < 1e-12);

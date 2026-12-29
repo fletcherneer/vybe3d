@@ -27,8 +27,8 @@ What works today:
   buttons to jump between them; skies are one grid. Hovering a material made for cloud or water
   planes, or for volumes, says so, and the status line notes when a material is on something it wasn't made for
 - **Textures:** the procedural textures in Bryce's materials are drawn in the viewport (colour,
-  ambient glow, highlight colour, bumps and see-through patterns like clouds). Most of the CD's textures match Bryce's
-  own previews closely; the few that convert between colour spaces still differ. The viewport softens very fine detail
+  ambient glow, highlight colour, bumps and see-through patterns like clouds). The CD's texture presets come out
+  as Bryce's own texture engine makes them. The viewport softens very fine detail
 - **Your own pictures:** put a PNG, JPEG or BMP image on any shape, model, terrain or plane, with
   **Add picture…** in Properties. Wrap it around the shape or lay it flat, choose how many times
   it repeats, and cut away its transparent parts. It shows in the viewport and in renders.
@@ -54,8 +54,8 @@ What works today:
 - **Viewport:** a real-time preview with shadows (not Bryce's renderer)
 - **Ray-traced rendering:** Render → Render (Ctrl+R) ray traces the view on the CPU using
   Bryce's shading, appearing in tiles from the middle outwards: highlights, reflections, glass that bends light, see-through shadows and
-  textured channels. Cloud, fire and smoke materials fill their object (the live view shows
-  it solid), and light-beam materials show shafts of light from the sun and visible lamps. Esc goes back to the live view. Tested against Bryce's own material previews
+  textured channels. Cloud, fire and smoke materials fill their object, solid-volume materials
+  cut shapes out of it (the live view shows both as plain solids), and light-beam materials show shafts of light from the sun and visible lamps. Esc goes back to the live view. Tested against Bryce's own material previews
   and close to most of them. Radial lights and spotlights from Bryce scenes light the render
   (vybe3d can't add lights itself yet). Cloud layers use the sky's own cloud textures, and cast shadows where the sky says to. The sky, haze
   and fog follow Bryce's formulas, with its moon (using the
@@ -92,7 +92,6 @@ Still to come, roughly in this order:
 
 - Importing 3DS and 3DMF models, which Bryce could
 - Saving your own materials to the library, and the rest of the texture editor
-- The other volume material (shapes cut from solid textures)
 - The rest of the Terrain Editor: zooming into part of a map, colour mapping and animation
 - The rest of the renderer: stars, lights, soft shadows, anti-aliasing options
 - Animation and video export

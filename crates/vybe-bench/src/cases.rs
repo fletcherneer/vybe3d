@@ -55,7 +55,11 @@ enum Source {
         index: usize,
         preset: Box<MaterialPreset>,
     },
-    Texture(Box<TexturePreset>),
+    Texture {
+        library: String,
+        index: usize,
+        preset: Box<TexturePreset>,
+    },
 }
 
 pub struct Case {
@@ -67,6 +71,10 @@ pub struct Case {
     pub group: String,
     source: Source,
 }
+
+/// Samples per pixel along each side for material previews. Bryce anti-aliases them finely:
+/// presets with thin detail keep gaining up to about this.
+const PREVIEW_SAMPLES: u32 = 4;
 
 /// A finished render and what it's compared with.
 pub struct Pair {
@@ -168,7 +176,11 @@ pub fn find(paths: &Paths, library: &Library, suites: &[Suite]) -> Result<Vec<Ca
                         suite: Suite::Textures,
                         name: preset.name.clone(),
                         group: library.clone(),
-                        source: Source::Texture(Box::new(preset)),
+                        source: Source::Texture {
+                            library: library.clone(),
+                            index: i,
+                            preset: Box::new(preset),
+                        },
                     });
                 }
             }
@@ -277,13 +289,20 @@ impl Case {
                         scene: Box::new(scene),
                         camera,
                         // Bryce anti-aliases its preview.
-                        settings: Settings::default(),
+                        settings: Settings {
+                            samples: PREVIEW_SAMPLES,
+                            ..Default::default()
+                        },
                     },
                     seconds: 0.0,
                 }
             }
-            Source::Texture(preset) => Prepared {
-                theirs: thumbnail(preset.preview.as_ref())?,
+            Source::Texture {
+                library: name,
+                index,
+                preset,
+            } => Prepared {
+                theirs: texture_picture(library, name, *index, preset.preview.as_ref())?,
                 mask: None,
                 skipped: 0,
                 work: Work::Texture(preset, &assets.tables),
@@ -405,6 +424,20 @@ pub fn each<'a>(
     });
 }
 
+/// The original's evaluator's picture of a texture preset where it's been drawn (`refs
+/// textures`), else the thumbnail saved with it, which is often older than the preset.
+fn texture_picture(
+    library: &Library,
+    name: &str,
+    index: usize,
+    saved: Option<&Preview>,
+) -> Result<Image> {
+    match library.texture_path(name, index) {
+        p if p.is_file() => picture::read(&p),
+        _ => thumbnail(saved),
+    }
+}
+
 fn thumbnail(p: Option<&Preview>) -> Result<Image> {
     p.map(picture::from_preview).context("it has no thumbnail")
 }
@@ -427,6 +460,22 @@ fn render_texture(preset: &TexturePreset, tables: &Tables, side: u32) -> Image {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_drawn_texture_reference_replaces_the_saved_thumbnail() {
+        let dir = std::env::temp_dir().join(format!("vybe-bench-tex-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let library = Library::open(&dir, &dir).unwrap();
+        assert!(texture_picture(&library, "Lib", 3, None).is_err());
+        let mut img = Image::new(2, 2);
+        img.rgb[0] = 7;
+        picture::write_png(&library.texture_path("Lib", 3), &img).unwrap();
+        assert_eq!(
+            texture_picture(&library, "Lib", 3, None).unwrap().rgb,
+            img.rgb
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn ids_are_made_unique_the_same_way_every_time() {

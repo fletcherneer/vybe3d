@@ -10,7 +10,7 @@ use vybe_formats::texture::Texture;
 use vybe_render::Settings;
 use vybe_render::preview;
 use vybe_render::surface::{FLAG_ADDITIVE, FLAG_FUZZY, FLAG_GLOW, FLAG_NO_REFRACTION};
-use vybe_render::volume::{FLAG_BEAMS, FLAG_VOLUME};
+use vybe_render::volume::{FLAG_BEAMS, FLAG_SOLID, FLAG_VOLUME, MARCHED};
 
 use super::texture::TextureEditor;
 use super::{color_edit, section, theme};
@@ -319,6 +319,12 @@ fn controls(ui: &mut egui::Ui, m: &mut Material, textures: &[(TextureRef, String
             });
             ui.end_row();
         }
+        if tints_inside(m) {
+            let hint = "Colours what's seen through the object, and its shadow";
+            ui.label("Inside").on_hover_text(hint);
+            color_edit(ui, &mut m.volume_color.0);
+            ui.end_row();
+        }
     });
     section(ui, "Surface", |ui| {
         for (channel, label) in [
@@ -381,6 +387,11 @@ fn controls(ui: &mut egui::Ui, m: &mut Material, textures: &[(TextureRef, String
                 "A cloud, fire or smoke filling the object",
             ),
             (
+                FLAG_SOLID,
+                "Solid volume",
+                "A shape cut from the density texture inside the object, lit like a surface",
+            ),
+            (
                 FLAG_BEAMS,
                 "Light beams",
                 "Shows the beams of the sun and visible lamps inside the object",
@@ -391,7 +402,7 @@ fn controls(ui: &mut egui::Ui, m: &mut Material, textures: &[(TextureRef, String
             ui.end_row();
         }
     });
-    if m.flags & (FLAG_VOLUME | FLAG_BEAMS) != 0 {
+    if m.flags & MARCHED != 0 {
         section(ui, "Volume", |ui| {
             ui.label("Colour");
             color_edit(ui, &mut m.volume_color.0);
@@ -414,6 +425,15 @@ fn controls(ui: &mut egui::Ui, m: &mut Material, textures: &[(TextureRef, String
             }
         });
     }
+}
+
+/// Whether the volume colour shows on a material with a surface: light has to get inside, and
+/// not by a route that skips the tint. (Volume materials have it among their own settings.)
+fn tints_inside(m: &Material) -> bool {
+    let clear = m.transparency.value > 0.0
+        || m.transparency.source.is_textured()
+        || m.flags & FLAG_GLOW != 0;
+    clear && m.flags & (MARCHED | FLAG_NO_REFRACTION | FLAG_FUZZY) == 0
 }
 
 /// A checkbox for one bit of the material's flags.
@@ -463,6 +483,59 @@ mod tests {
         let middle = |i: &egui::ColorImage| i.pixels()[side / 2 * side + side / 2];
         assert!(middle(&red).r() > middle(&red).b());
         assert!(middle(&blue).b() > middle(&blue).r());
+    }
+
+    /// Every piece of text the controls draw for `m`.
+    fn words(m: &mut Material) -> Vec<String> {
+        fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        let mut found = Vec::new();
+        // The first frames only measure.
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| controls(ui, m, &[]));
+            out.textures_delta.clear();
+            found.clear();
+            out.shapes
+                .iter()
+                .for_each(|s| collect(&s.shape, &mut found));
+        }
+        found
+    }
+
+    #[test]
+    fn the_inside_colour_is_offered_where_it_shows() {
+        let offered = |flags: u32, transparency: f32| {
+            let mut m = Material {
+                flags,
+                ..Default::default()
+            };
+            m.transparency.value = transparency;
+            let before = m.clone();
+            let shown = words(&mut m).iter().any(|w| w == "Inside");
+            assert_eq!(m, before);
+            shown
+        };
+        assert!(offered(0, 0.5));
+        assert!(offered(FLAG_GLOW, 0.0));
+        assert!(!offered(0, 0.0), "nothing gets in");
+        for skips in [
+            FLAG_NO_REFRACTION,
+            FLAG_FUZZY,
+            FLAG_VOLUME,
+            FLAG_SOLID,
+            FLAG_BEAMS,
+        ] {
+            assert!(!offered(skips, 0.5), "{skips:#x}");
+        }
+        let mut textured = Material::default();
+        textured.transparency.source = vybe_formats::material::Source::Column(0);
+        assert!(tints_inside(&textured));
     }
 
     #[test]

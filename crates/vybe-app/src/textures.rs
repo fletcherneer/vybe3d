@@ -108,6 +108,7 @@ fn bake(
                     // The surface's slope and facing aren't known inside a volume.
                     slope: 0.5,
                     orientation: 0.5,
+                    ..Default::default()
                 };
                 let s = eval.sample(
                     tables,

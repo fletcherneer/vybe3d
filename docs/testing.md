@@ -29,7 +29,14 @@ it or share a report.**
 |---|---|---|
 | scenes | the original's render of a `.br3` scene, from the reference library | every scene with a reference |
 | materials | the original's Materials Lab picture of an installed preset (`prog/Presets`), inside its sphere | every preset captured (`refs materials`) |
-| textures | the thumbnail in a `.brt` preset | every preset |
+| textures | the original's evaluator's picture of a `.brt` preset (`refs textures`), else the thumbnail saved in it | every preset |
+
+Material previews are rendered with 4 × 4 samples per pixel (`PREVIEW_SAMPLES`), since Bryce
+anti-aliases them finely.
+
+A few presets' pictures depend on what Bryce drew before them (a texture warp with no
+amplitude, `formats/texture.md`), so `refs materials` captures each of those in a Bryce session
+of its own (`materials.sh` takes `ROW@N` for one preset).
 
 ## The score
 
@@ -68,6 +75,7 @@ one's scene, size, origin and date, with fingerprints of the picture and scene t
 make bench ARGS="refs list"                        # what's there, missing or broken
 make bench ARGS="refs render"                      # render missing CD scenes with your own Bryce
 make bench ARGS="refs materials"                   # capture the Materials Lab picture of each preset
+make bench ARGS="refs textures"                    # draw each texture with your Bryce's evaluator
 make bench ARGS="refs render --again storm"        # render again, and replace if it differs
 make bench ARGS="refs add shot.png --scene my.br3" # add your own; the scene is copied in
 make bench ARGS="refs remove storm"                # take one out

@@ -32,20 +32,23 @@ The texture block reader is @0x5a1120. In memory the block lives at object offse
 | 2 | outputs the texture produces: bit 0 alpha, bit 1 colour, bit 2 bump |
 | 3 | how A and B combine (combination enum below) |
 | 4 | how (A+B) and C combine |
-| 5 | an enum (0–30) |
-| 6–11 | six ints (floats in memory): three pairs, usually (20, 20, 20) or (360, 360, 360) |
+| 5 | warp noise word, packed like a component's k2 (kernel 0 = none) |
+| 6 | warp amplitude (int; ÷ 3600 when used) |
+| 7, 8 | warp angles a, b (degrees) |
+| 9–11 | warp scales s0, s1, s2 |
 | 12–15 | final filter: kind, n, a (f32), b (f32), as in the component filter |
 | 16–20 | final colour map: mode, a word, three colours (as in the component map) |
 | 0x15 | component A, 0x44 words (below) |
 | 0x59 | component B |
 | 0x9d | component C |
 | 0xe1 | runtime output colour; 0xe2–0xe9 runtime gradient and value (ignored) |
-| 0xea–0xff | runtime matrix block (ignored) |
+| 0xea–0xfb | warp matrix, 9 f64 (derived; some presets have none saved) |
+| 0xfc–0xff | runtime: warp kernel, wrapper, detail, dims |
 | 0x100, 0x102, 0x104 | A+B combination: colour, bump and alpha sub-modes (params 6–8 of @0x5a7180) |
 | 0x101, 0x103, 0x105 | (A+B)+C combination: colour, bump and alpha sub-modes |
 | 0x106 | finishing mode, 0–5 (@0x5a7e50) |
 | 0x107 | colour space: 0/4 = RGB, 1 and 2 = HLS conversions (@0x5cbb40 / @0x5cbd60) |
-| 0x108 | runtime OR of the components' bump flags (ignored) |
+| 0x108 | OR of the components' bump flags: 4 exactly when one outputs a bump (all 585 CD textures). Picks the warp's path |
 | 0x10f | channel handle |
 
 ### Component (0x44 words; k = word in the component)
@@ -62,7 +65,7 @@ The texture block reader is @0x5a1120. In memory the block lives at object offse
 | 12–14 | phase scales (degrees: ×1/360) |
 | 15–18 | filter: kind (u32), n (i32), a (f32), b (f32) |
 | 19 | colour-map mode |
-| 20 | colour-map word (0 on the CD's simple maps) |
+| 20 | colour space the map's colours are combined in: 0 RGB, 64 HLS (step 6) |
 | 21–23 | three colours, `0x00RRGGBB` |
 | 24–41 | the noise matrix, 9 f64 (derived, recomputed on load) |
 | 42–45 | runtime: kernel, mode wrapper, detail, dims |
@@ -73,14 +76,24 @@ The texture block reader is @0x5a1120. In memory the block lives at object offse
 
 **Phase matrix** (@0x5b07e0): the same construction with a = k10 + 90°, b = k11 and scales k12–14 / 360.
 
+**Warp matrix:** the same construction with a = word 7 + 90°, b = word 8 and scales words 9–11 as they are.
+
 ## Evaluation (@0x5a8170)
 For a point p (texture space):
+
+0. **Warp** (@0x5a6570, taken when word 0xfc holds a kernel). If the amplitude (word 6) isn't 0, the point is moved before any component reads it, the same way as a component's phase (step 2) but with the warp's matrix and noise, and amp = word 6 / 3600. Without a bump (word 0x108 = 0, @0x5a5830) each further axis reads the point the noise left behind, as in a phase. With one (@0x5a5970) the point and its three neighbours (+0.001 along each axis) are each warped, and each further axis turns the untouched noise-space point instead. Found by tracing the running program: its values at traced points match only with this step.
+
+   A kernel with amplitude 0 still takes this path, and then neither routine writes the three bump neighbour points: they keep what was there, zeros until some warped texture has run. So the bump of such a texture compares the value at the origin of texture space with the value at the point, the same on all three axes. `Mud and Snow` and other presets look the way they do because of it; vybe3d reproduces the from-start case.
+
 1. Each component transforms p by its matrix (@0x5a60b0). For bump, it also makes three points offset by −0.001 × each matrix column.
 2. **Phase** (@0x5a5830). If the amplitude is non-zero and a phase kernel is set, let q = P·p (the phase matrix). Then x += amp·N(q), y += amp·N(q.y, q.z, q.x) when dims ≥ 1, and z += amp·N(q.z, q.x, q.y) when dims = 2. Here N is the phase kernel run through its own mode wrapper, with amp = k9·0.1.
 3. value = filter(mode(kernel, M·p, dims, detail)) (@0x5a68a0).
 4. **Bump**: g = (v(px) − v, v(py) − v, v(pz) − v) / √(0.5/(detail+1) + |…|²).
 5. If component A has the colour bit, its colour is map(value).
-6. Combine A with B (@0x5a7180) using word 3 and words 0x100/0x102/0x104, then C with words 4 and 0x101/0x103/0x105.
+6. Combine A with B (@0x5a7180) using word 3 and words 0x100/0x102/0x104, then C with words 4 and 0x101/0x103/0x105. Two details of the colour sub-modes 1–5:
+   - If the new component's map and the one before it (A's, then B's) differ in word 20, the colour that stands for the result so far is first converted into the new map's space: HLS→RGB when the new word is 0, else RGB→HLS (@0x5a73fa).
+   - Sub-mode 3 ("B as grey") gives the result B's value *before* the two sides are merged, so modes that compare values see them equal.
+   - **Unwritten slopes.** A component writes its slope only when its bump setting (k1) is on. B and C are evaluated into stack buffers that are never cleared, so otherwise their slope is whatever was there, and while rendering that is the surface normal (traced: the result is a unit vector matching the point's latitude, and value = (x + y + z + 1.5)/3 matches to all digits). A's slope lives in the texture's own block, so it keeps the previous result. Where the finishing mode is 4 (colour and value from the slope), presets such as *Christmas Ball #7* are in effect coloured by the normal; vybe3d supplies the normal in that case only. The standalone evaluator (`re/texture-oracle`) has zeros there, as has Bryce's own flat preview.
 7. If bit 0 of the finishing mode (word 0x106) is set, the final filter (words 12–15) is applied to the value. Then the finishing mode runs (@0x5a7e50).
 8. Colour space: when word 2 has the colour bit, mode 2 converts the colour from HLS and mode 1 converts it to HLS.
 
@@ -218,10 +231,12 @@ and angles. Bryce's z runs opposite to vybe3d's.
 | 1 World Space | world position in Bryce units × 0.5 |
 | 2 Parametric | (u, v, 1) across the shape's surface |
 | 3 Parametric Scaled | the same × the object's size × 0.5 |
-| 4 World Top | World Space as (x, z, z) |
+| 4 World Top | World Space; after placement y takes z |
 | 5 Spherical, 6 Cylindrical | (t, v, 1): t = atan(−x/z)/2π, plus ½ where z ≤ 0 (−¼ to ¾), about the object's own y axis; v = 1 − acos(y/‖p‖)/π (spherical) or y's fraction of the object's height (cylindrical) |
 | 7 Reflection Map | from the normal: longitude atan(−x/z)/2π (−¼ to ¾), latitude (π − acos y)/π, 1 |
 | 8 Random | Fractal noise at 10 × the object-space point, again with x and y traded and z × −10, 1 |
+
+In modes 2–10 the third coordinate is then set to 1, after the scale, rotation and offset below (the last store of each case in @0x55f440), so their textures are read on the plane z = 1 whatever the z scale.
 
 The mapped point m then becomes scale × (R·m) + offset (@0x5c9360, @0x5c8e20, @0x5c8e80), where
 R is the quaternion's matrix with rows (1−2(y²+z²), 2(xy+zw), 2(xz−yw)),

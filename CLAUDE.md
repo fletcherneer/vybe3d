@@ -123,6 +123,8 @@ crates/
                dependency is only there for its `wayland-csd-adwaita` title bar (GNOME draws none)
 docs/formats/  one markdown spec per reverse-engineered format
 re/ghidra/     headless analysis scripts (analyze.sh, ExportDecompiled.java)
+re/texture-oracle/ runs the texture evaluator of the user's own `Bryce 3D.exe` (32-bit harness):
+               ground truth for vybe-materials
 re/bryce-wine/ runs the user's own installed Bryce under Wine in a nested X server (Xephyr) and drives
                Render to Disk with xdotool: reference renders for tests (render.sh, README)
 re/wine/       (gitignored) the Wine prefix: never commit it
@@ -174,19 +176,23 @@ Every feature that is added, changed or removed comes with tests in the same cha
 - The `*.rsrc` files beside CD files are Mac resource forks (Finder type/creator, e.g. `Bbsk`/`Bry3`). They carry no payload we need.
 - The functional spec is `re/extracted/cd/Bryce 3D User Guide/*.pdf`. Ignore DirectX5, the `.acv/.mpd/.uc/.csp/.sbk` driver files, and the third-party installers.
 
-## Current state (2026-12-28)
+## Current state (2026-12-29)
 - Material references are the lab's own picture of all 388 installed presets (`make bench
-  ARGS="refs materials"`; docs/formats/preview.md). Under 50: mostly the unimplemented solid-texture
-  volume materials (flag 0x200) and some three-component colour mixes (`Lavender Blues`). Flag
-  0x2 is the Fuzzy shading mode (docs/formats/shading.md), not a plain blend.
-- Accuracy by `make bench` (score, docs/testing.md; not the older, lenient pixel figure): scenes 90.9 mean,
-  93.5 median (52 trusted; `Et eggs` is flagged, its Wine reference is the odd one out,
-  docs/formats/scene.md), materials 86.1 (median 95.1), textures 87.3 (median 100; some of the zeros are
-  presets whose saved preview is stale, e.g. `clay rock`). Lowest scenes: `sulfur planet` 52 (cloud bands, shaded side), `Kairock` 53 (rock
-  relief and shadows: next to look at), `Storm` 62 (low cloud darkening, docs/formats/sky.md), `boo lean-waist` 76, `VLX` 77 (light beams).
+  ARGS="refs materials"`; docs/formats/preview.md).
+- Accuracy by `make bench` (score, docs/testing.md; not the older, lenient pixel figure): scenes
+  93.4 mean, 96.7 median (52 trusted; `Et eggs` is flagged, its Wine reference is the odd one out,
+  docs/formats/scene.md), materials 95.0 (median 96.9), textures 100.0 (all 194). Texture
+  references are the user's own Bryce's evaluator (`make bench ARGS="refs textures"`,
+  re/texture-oracle): many CD thumbnails are older than their preset.
+- Goal (the maintainer's): every case at 95 or better. Don't loosen the metric to get there.
+  Known gaps: Bryce's adaptive anti-aliasing (thin lines come out dashed: `Terrain Editor #7`,
+  `#10`, 57–72), `World in a Glass` 52, picture and city-map materials, scenes `Et eggs`,
+  `Storm` (low cloud darkening, docs/formats/sky.md), `sulfur planet` (cloud bands).
+- Reverse engineer before fitting: trace Bryce under Wine (`winedbg`, breakpoints in the
+  renderer) and compare values at the same points; that found every recent fix.
 - Not done: stars, 3DS/3DMF import, CI.
 - A new computer needs the CD again (`make extract`) and, for reference renders, Bryce under Wine
-  (re/bryce-wine/README.md, then `make bench ARGS="refs render"`): none of that is in git.
+  (re/bryce-wine/README.md, then `make bench ARGS="refs render"`; `refs textures` needs only gcc): none of that is in git.
 - Run tests without `--release` too: overflow and egui checks only happen in debug builds.
 
 ## Conventions

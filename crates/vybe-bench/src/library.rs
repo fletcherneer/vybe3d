@@ -115,6 +115,14 @@ impl Library {
             .join(format!("{index:02}.png"))
     }
 
+    /// Where the original's evaluator's picture of a texture preset goes (`refs textures`).
+    pub fn texture_path(&self, library: &str, index: usize) -> PathBuf {
+        self.dir
+            .join("textures")
+            .join(library)
+            .join(format!("{index:02}.png"))
+    }
+
     pub fn scene_path(&self, r: &Reference) -> Result<PathBuf> {
         Ok(match &r.scene {
             SceneFile::Cd(rel) => safe_join(&self.cd, rel)?,

@@ -68,6 +68,7 @@ pub struct Filter {
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ColorMap {
     pub mode: u32,
+    /// The colour space the map's colours are combined in: 0 RGB, 64 HLS.
     pub word: u32,
     pub colors: [[u8; 3]; 3],
 }
@@ -105,6 +106,32 @@ pub struct Combination {
     pub alpha: u32,
 }
 
+/// Noise that moves the point before any component reads it (header words 5–11, matrix at
+/// word 0xea; @0x5a6570). None when the amplitude or the kernel is 0.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Warp {
+    pub noise: Noise,
+    /// ÷ 3600 is how far the noise moves the point.
+    pub amplitude: i32,
+    pub angles: [i32; 2],
+    pub scales: [i32; 3],
+    /// The noise matrix saved with the texture.
+    pub stored_matrix: [f64; 9],
+}
+
+impl Warp {
+    /// The matrix into the noise's space: like a component's, with the first angle turned 90°.
+    pub fn matrix(&self) -> [f64; 9] {
+        let built = rotation_matrix(
+            f64::from(self.angles[0]) + 90.0,
+            f64::from(self.angles[1]),
+            self.scales.map(f64::from),
+        );
+        pick(&self.stored_matrix, built, 1.0)
+    }
+}
+
 /// A decoded procedural texture.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -120,6 +147,9 @@ pub struct Texture {
     pub rotation: [f64; 4],
     /// `OUT_*` bits: what the texture produces.
     pub outputs: u32,
+    /// Turbulence applied to the whole texture.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub warp: Warp,
     /// One to three components.
     pub components: Vec<Component>,
     /// How B joins A, then how C joins the result.
@@ -338,6 +368,13 @@ impl Texture {
             offset: std::array::from_fn(|i| p.f64(OFFSET + 8 * i)),
             rotation: std::array::from_fn(|i| p.f64(ROTATION + 8 * i)),
             outputs: p.u32(word(2)),
+            warp: Warp {
+                noise: Noise::from_word(p.u32(word(5))),
+                amplitude: int(6) as i32,
+                angles: [int(7) as i32, int(8) as i32],
+                scales: [int(9) as i32, int(10) as i32, int(11) as i32],
+                stored_matrix: matrix(0xea),
+            },
             components: COMPONENTS[..count].iter().map(|&b| component(b)).collect(),
             combine: [combination(0), combination(1)],
             final_filter: filter(12),
@@ -470,6 +507,12 @@ mod tests {
         put(&mut d, w(2), OUT_ALPHA | OUT_COLOR);
         put(&mut d, w(3), 6);
         put(&mut d, w(4), 9);
+        // The warp: RND Continuous, 2D, mode 1, detail 4.
+        put(&mut d, w(5), ((10 + 4) << 8) | (6 << 2) | 1);
+        for (i, v) in [200, 30, 45, 51, 52, 53].into_iter().enumerate() {
+            put(&mut d, w(6 + i), v);
+        }
+        put64(&mut d, w(0xea), 1.5);
         put(&mut d, w(12), 7);
         put(&mut d, w(14), 2.5f32.to_bits());
         put(&mut d, w(16), 4);
@@ -534,6 +577,23 @@ mod tests {
             assert_eq!(t.final_map.mode, 4);
             assert_eq!(t.final_map.colors[0], [0x12, 0x34, 0x56]);
             assert_eq!((t.finish, t.color_space), (5, 2));
+            let warp = Warp {
+                noise: Noise {
+                    kernel: 6,
+                    dims: 1,
+                    mode: 1,
+                    detail: 4,
+                },
+                amplitude: 200,
+                angles: [30, 45],
+                scales: [51, 52, 53],
+                stored_matrix: {
+                    let mut m = [0.0; 9];
+                    m[0] = 1.5;
+                    m
+                },
+            };
+            assert_eq!(t.warp, warp);
             let a = &t.components[0];
             assert_eq!(a.outputs, OUT_COLOR | OUT_BUMP);
             assert_eq!(
@@ -621,6 +681,20 @@ mod tests {
             };
             assert_eq!(c.matrix(), built);
         }
+    }
+
+    #[test]
+    fn the_warp_matrix_turns_the_first_angle_and_is_rebuilt_when_not_saved() {
+        let warp = Warp {
+            angles: [30, 45],
+            scales: [51, 51, 51],
+            stored_matrix: [f64::NAN; 9],
+            ..Default::default()
+        };
+        assert_eq!(
+            warp.matrix(),
+            rotation_matrix(120.0, 45.0, [51.0, 51.0, 51.0])
+        );
     }
 
     #[test]

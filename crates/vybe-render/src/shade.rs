@@ -2,6 +2,7 @@
 //! coming through (`docs/formats/shading.md`).
 
 use glam::Vec3;
+use vybe_core::mesh::Primitive;
 use vybe_core::scene::BRYCE_UNIT;
 use vybe_formats::material::{Material, TextureRef};
 use vybe_materials::Sample;
@@ -9,7 +10,7 @@ use vybe_materials::Sample;
 use crate::bvh::Hit;
 use crate::scene::{HOLE_DEPTH, RenderObject, RenderScene};
 use crate::surface::{FLAG_ADDITIVE, FLAG_FUZZY, FLAG_NO_REFRACTION, Surface, Textures};
-use crate::volume::{FLAG_BEAMS, FLAG_VOLUME};
+use crate::volume::{FLAG_BEAMS, MARCHED};
 
 /// What to compute, like Bryce's render options.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -113,12 +114,29 @@ const MAX_SHADOW_LAYERS: u32 = 16;
 /// Turns a surface's (bumped) normal to the viewer's side before lighting. The side is
 /// judged by the normal without its bump: at a grazing angle a bump can tip the normal away,
 /// and turning that one over would leave the ground facing down and unlit.
-fn face_viewer(normal: Vec3, unbumped: Vec3, view: Vec3) -> Vec3 {
+pub(crate) fn face_viewer(normal: Vec3, unbumped: Vec3, view: Vec3) -> Vec3 {
     if unbumped.dot(view) < 0.0 {
         -normal
     } else {
         normal
     }
+}
+
+/// Whether a cube face, by its object-space normal, is one Bryce's normal points into: its
+/// cube gives every face the positive axis, bumps that and only then turns it to the viewer
+/// (traced), so the bump of the other three faces comes out mirrored. Bryce's z runs the
+/// other way from ours.
+fn on_negative_face(normal: Vec3) -> bool {
+    let n = normal * Vec3::new(1.0, 1.0, -1.0);
+    let a = n.abs();
+    let along = if a.x >= a.y && a.x >= a.z {
+        n.x
+    } else if a.y >= a.z {
+        n.y
+    } else {
+        n.z
+    };
+    along < 0.0
 }
 
 /// How far a new ray starts off the surface, per unit of distance from the origin (and at
@@ -298,7 +316,12 @@ impl RenderScene {
         let n = if bump == Vec3::ZERO {
             h.shading
         } else {
-            let left = obj.bump_left(h.t / BRYCE_UNIT);
+            let mut left = obj.bump_left(h.t / BRYCE_UNIT);
+            if obj.shape == Some(Primitive::Cube)
+                && on_negative_face(obj.normal_matrix.inverse() * h.shading)
+            {
+                left = -left;
+            }
             (h.shading - (obj.normal_matrix * bump) * left).normalize_or(h.shading)
         };
         (s, n)
@@ -334,7 +357,7 @@ impl RenderScene {
                 return behind;
             }
             let length = self.hit(beyond, dir).map_or(0.0, |exit| exit.t);
-            let matter = self.matter(object, h.point, dir, length, settings);
+            let matter = self.matter(object, h.point, dir, length, settings, true);
             let c = matter.over(behind, object.material.flags & FLAG_ADDITIVE != 0);
             return self.background.atmosphere(c, origin, dir, h.t);
         }
@@ -457,7 +480,14 @@ impl RenderScene {
 
     /// Bryce's lighting at a point (@0x5e2680): the sun and the other lights, then ambient and
     /// sky light. `n` faces the viewer, `v` points to it; `p` is already lifted off the surface.
-    fn light(&self, s: &Surface, p: Vec3, n: Vec3, v: Vec3, settings: &Settings) -> Vec3 {
+    pub(crate) fn light(
+        &self,
+        s: &Surface,
+        p: Vec3,
+        n: Vec3,
+        v: Vec3,
+        settings: &Settings,
+    ) -> Vec3 {
         let l = &self.lighting;
         let mut c = Vec3::ZERO;
         if s.diffusion > 0.0 || s.specularity > 0.0 {
@@ -591,7 +621,7 @@ impl RenderScene {
                 // Light volumes cast no shadows.
                 if h.geometric.dot(dir) < 0.0 && h.material.flags & FLAG_BEAMS == 0 {
                     let length = self.hit(beyond, dir).map_or(0.0, |exit| exit.t);
-                    let matter = self.matter(object, h.point, dir, length, settings);
+                    let matter = self.matter(object, h.point, dir, length, settings, false);
                     amount *= 1.0 - matter.alpha;
                     if amount <= 0.0 {
                         return (Vec3::ZERO, 0.0);
@@ -681,7 +711,7 @@ fn opacity_over(chord: f32, own: f32, t: f32) -> f32 {
 }
 
 fn is_volume(m: &Material) -> bool {
-    m.flags & (FLAG_VOLUME | FLAG_BEAMS) != 0
+    m.flags & MARCHED != 0
 }
 
 /// `d` bent through a surface with normal `n` (facing back along `d`) at index ratio
@@ -708,6 +738,15 @@ mod tests {
         assert_eq!(face_viewer(tipped, Vec3::Y, view), tipped);
         // Seen from below, the whole surface turns over.
         assert_eq!(face_viewer(tipped, Vec3::Y, -view - Vec3::Y), -tipped);
+    }
+
+    #[test]
+    fn a_cubes_faces_towards_negative_axes_are_the_ones_bryce_points_inwards() {
+        // Bryce's axes are ours with z flipped.
+        for n in [Vec3::X, Vec3::Y, Vec3::NEG_Z] {
+            assert!(!on_negative_face(n), "{n}");
+            assert!(on_negative_face(-n), "{n}");
+        }
     }
 
     #[test]

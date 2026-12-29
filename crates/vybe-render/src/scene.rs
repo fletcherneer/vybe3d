@@ -19,7 +19,7 @@ use vybe_materials::{Env, Sample, Tables, TextureEval, noise};
 
 use crate::bvh::{Bvh, Triangle};
 use crate::mapping::{
-    MappingSpace, PictureFrame, bounds, is_world_mapping, mode as mapping, normal_point,
+    MappingSpace, PictureFrame, bounds, is_world_mapping, mode as mapping, normal_point, place,
     texture_point,
 };
 use crate::sky::Background;
@@ -70,7 +70,7 @@ impl ObjectTexture {
     /// its object-space normal.
     fn point(&self, tables: &Tables, local: Vec3, world: Vec3, normal: Vec3) -> [f64; 3] {
         let texture = self.eval.texture();
-        let place = |m: Vec3| texture.place(m.to_array().map(f64::from));
+        let place = |m: Vec3| place(self.mapping, texture, m);
         match self.mapping {
             mapping::NORMAL => place(normal_point(normal)),
             mapping::RANDOM => place(random_point(tables, self.bounds, local)),
@@ -255,6 +255,7 @@ fn surface_env(n: Vec3) -> Env {
         altitude: 0.0,
         slope: f64::from((1.0 - n.y.abs()).clamp(0.0, 1.0)),
         orientation: f64::from((2.0 * n.x).clamp(0.0, 1.0)),
+        normal: [n.x, n.y, -n.z].map(f64::from),
     }
 }
 
@@ -473,13 +474,26 @@ impl RenderScene {
                     ..env
                 };
                 let mut sample = t.eval.sample(&self.tables, at, &env);
-                sample.gradient = t.eval.texture().unturn(sample.gradient);
-                t.space.orient(&mut sample.gradient);
-                // A world texture's slope is already the world's: undo what shading does to
-                // an object-space one, or large objects would have next to no bump.
-                if t.world {
-                    sample.gradient = keep_in_world(object.normal_matrix, sample.gradient);
+                let turned = t.space.tangents(local, own);
+                if let Some(tangents) = turned {
+                    // The slope along u and along v; along the third axis there's nowhere to go.
+                    let model = object.to_object.inverse();
+                    let [u, v] = tangents.map(|d| {
+                        let d = t.eval.texture().unturn(d.to_array().map(f64::from));
+                        model
+                            .transform_vector3(Vec3::from_array(d.map(|c| c as f32)))
+                            .normalize_or_zero()
+                    });
+                    let g = sample.gradient.map(|c| c as f32);
+                    sample.gradient = (u * g[0] + v * g[1]).to_array().map(f64::from);
+                } else {
+                    sample.gradient = t.eval.texture().unturn(sample.gradient);
+                    t.space.orient(&mut sample.gradient);
                 }
+                // Bryce adds the slope straight to the normal in the world, in every mapping
+                // mode (@0x561540): undo what shading does to an object-space one, or large
+                // objects would have next to no bump.
+                sample.gradient = keep_in_world(object.normal_matrix, sample.gradient);
                 (t.reference, sample)
             })
             .chain(pictures)
@@ -726,7 +740,7 @@ mod tests {
     }
 
     #[test]
-    fn a_world_textures_bump_does_not_shrink_with_the_object() {
+    fn a_textures_bump_does_not_shrink_with_the_object() {
         let normal_matrix =
             |scale: Vec3| Mat3::from_mat4(Mat4::from_scale(scale).inverse().transpose());
         for scale in [Vec3::ONE, Vec3::splat(30.0), Vec3::new(2.0, 40.0, -3.0)] {

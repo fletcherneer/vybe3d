@@ -235,6 +235,22 @@ impl Material {
             volume_sharpness: p.f32(word(VOLUME + 5)),
             volume_quality: p.f32(word(VOLUME + 6)),
         };
+        // Bryce applies a value channel's filled slot whatever its source word says (volume
+        // presets rely on it), so say what it does.
+        for c in [
+            &mut m.diffusion,
+            &mut m.ambience,
+            &mut m.specularity,
+            &mut m.transparency,
+            &mut m.reflection,
+            &mut m.bump,
+            &mut m.metallicity,
+            &mut m.volume_density,
+        ] {
+            if c.source == Source::Own && c.textures[0].is_some() {
+                c.source = Source::Column(0);
+            }
+        }
         if m.flags & VOLUME_MODES == 0 {
             let d = Self::default();
             m.volume_density.value = d.volume_density.value;
@@ -475,6 +491,22 @@ mod tests {
             (plain.refraction, plain.volume_color),
             (m.refraction, m.volume_color)
         );
+    }
+
+    #[test]
+    fn a_value_channels_filled_slot_is_in_use_whatever_its_source_says() {
+        let mut d = payload(false);
+        let put = |d: &mut Vec<u8>, w: usize, v: u32| {
+            d[word(w)..word(w) + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        let refl = VALUE_CHANNELS + VALUE_STRIDE * 4;
+        put(&mut d, refl + 6, 0);
+        put(&mut d, COLOR_CHANNELS + 6, 0);
+        let m = Material::decode(&d).unwrap();
+        assert_eq!(m.reflection.source, Source::Column(0));
+        // Colours keep what the file says, and an empty slot stays the channel's own.
+        assert_eq!(m.diffuse_color.source, Source::Own);
+        assert_eq!(m.specularity.source, Source::Own);
     }
 
     #[test]

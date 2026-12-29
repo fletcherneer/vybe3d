@@ -3,10 +3,10 @@
 # under Wine: the original's own render of each, in the scene docs/formats/preview.md describes.
 # Local only: the pictures are Bryce output and must never be committed.
 #
-#   re/bryce-wine/materials.sh OUTDIR ROW:COUNT...
+#   re/bryce-wine/materials.sh OUTDIR ROW:COUNT|ROW@N...
 #
 # ROW is a library's place in the preset browser's list (0 = the first), COUNT how many presets it
-# holds; `make bench ARGS="refs materials"` works them out. For preset N of ROW it writes
+# holds; ROW@N captures preset N alone. `make bench ARGS="refs materials"` works them out. For preset N of ROW it writes
 # OUTDIR/ROW_N-browse.png (the browser's thumbnail, which says which preset it is) and
 # OUTDIR/ROW_N-lab.png (the render). Pairs already there are skipped. Don't use the Bryce window
 # while this runs.
@@ -80,8 +80,12 @@ settle() {
 }
 
 for spec in "$@"; do
-  row=${spec%:*} count=${spec#*:}
-  for n in $(seq 0 $((count - 1))); do
+  if [[ $spec == *@* ]]; then
+    row=${spec%@*} first=${spec#*@} last=${spec#*@}
+  else
+    row=${spec%:*} first=0 last=$((${spec#*:} - 1))
+  fi
+  for n in $(seq "$first" "$last"); do
     name=$out/${row}_$n
     [ -s "$name-lab.png" ] && continue
     click 461 321; sleep 1 # the preset browser

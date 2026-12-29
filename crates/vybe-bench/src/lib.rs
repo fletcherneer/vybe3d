@@ -10,6 +10,7 @@ pub mod cases;
 pub mod code;
 pub mod library;
 pub mod metric;
+pub mod oracle;
 pub mod picture;
 pub mod run;
 

@@ -147,22 +147,49 @@ Each channel with a texture source reads the texture in its column:
   max(0, diffusion − value). vybe3d keeps the second, as Bryce does.
 - **Bump** (@0x561540): the normal becomes normalize(n − 20·bump·∇), with ∇ the texture's
   gradient. World space runs z the other way in vybe3d, so ∇'s z is mirrored with it.
+  In Object and World Space ∇ is used as it is. In the other modes (@0x5b10c0) it is
+  ∇.x·T1 + ∇.y·T2, with T1 and T2 the unit directions on the surface in which u and v grow
+  (turned by the texture's rotation); ∇.z has no direction and is dropped. vybe3d measures T1
+  and T2 for Parametric, Parametric Scaled, Spherical and Cylindrical.
   Which side of a surface faces the viewer is judged without the bump (measured: `boo
   lean-waist` and `disco rock` have no black specks where bumps tip past a grazing view).
   Material flag 0x10 fades the bump with distance, by 2^(−1.4427·s·d·k): s the bump texture's
   x scale, d the ray's length to the hit in Bryce units, k 0.00016 for a procedural texture and
-  0.0004 for a picture. For a World Space
-  texture ∇ is applied to the world normal as it is, whatever the object's size (checked
-  against Bryce's renders of `Kairock` and `disco rock`, whose relief vanishes if the object's
-  scale is applied). Object Space textures still shrink their bump with the object's size,
-  which matches Bryce's material previews better.
+  0.0004 for a picture. `20·bump·∇` comes off the normal as it is in every mapping mode: the
+  object's scale is never applied to it (@0x561540).
+  A cube's normal is the **positive** axis of the face that was hit, whichever side of the cube
+  it is on: the bump comes off that, and the result is then turned to the viewer. So on the -x,
+  -y and -z faces the bump's tilt is mirrored (traced on a default cube and on `Kairock`, whose
+  rocks are bumps on such a face). Spheres have outward normals.
 
 Sources 2 and 4 (the blends of `material.md`) mix the column-A and column-B results: source 2
 by (point height / scene height)², source 4 by column C's value clamped to 0..1.
 
 ## Not decoded yet
-Light gels, volume modes 0x200/0x400, soft shadows and blurred reflections, and the sky's
+Light gels, soft shadows and blurred reflections, and the sky's
 moon and rings (`sky.md`).
+
+## Solid volumes (@0x5e8610, material flag 0x200)
+The object holds shapes cut from its textured density, each sample lit like a surface.
+- **Steps.** Samples start where the ray enters and go on every *step* (the clouds' formula,
+  from the quality setting) in the object's own space; the last step is cut to end on the way
+  out. Coarse settings therefore leave contour bands, which presets rely on.
+- **Opacity** per sample as for clouds (steps 1–4 below); a step then adds
+  1 − (1 − *a*)^(40·step) of what is still visible, stopping at 0.999.
+- **Textures** are read with the normal set towards the viewer (minus the ray's direction).
+- **Normal.** *a* is read again 0.001 object units back along each of Bryce's axes; the normal
+  is (a(p−δx) − a, a(p−δy) − a, a(p−δz) − a), normalised, turned to the viewer. Where the
+  density is flat it is zero, so the sample gets ambient light only.
+- **Lighting.** Transparency and reflection are set to 0, then the usual surface lighting
+  applies (traced: points, normals, channels and results match to about six digits).
+  Reflection's texture still cuts specularity to diffusion − *t*.
+
+The result is laid over what's behind as for clouds.
+
+## Value channels with a filled slot
+A value channel whose source word says "its own value" but whose first texture slot is filled
+is textured all the same (18 volume presets store reflection, bump and metallicity that way).
+vybe3d's decoder reports such a channel as using column A.
 
 ## Volumes (@0x5e7ce0, material flag 0x100)
 The object holds matter rather than having a surface. Samples are taken along the ray from
@@ -200,6 +227,6 @@ turn. A light volume casts no shadow.
 Two things differ from a plain reading of the code and are measured against the CD scene `VLX`:
 only visible lights (flag 0x200) make beams, and their beams dim as 1/(*d* + 1) even with the
 squared-falloff flag, which the same lamp does obey on surfaces. With them the render error goes
-from 53.9 to about 19; following the flags literally gives 74. vybe3d leaves out step 3, and
-takes at least 24 samples. Light volumes (below) are the 0x400 mode. The 0x200 mode (shapes cut from a solid
-texture) isn't implemented: it renders as a surface.
+from 53.9 to about 19; following the flags literally gives 74. vybe3d leaves out step 3. All
+three kinds of volume are sampled at Bryce's own places (below); spacing clouds evenly and
+finely instead loses the bands that fire and cloud presets count on. Light volumes (below) are the 0x400 mode. 

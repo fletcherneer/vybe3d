@@ -14,6 +14,8 @@ pub mod mode {
     pub const WORLD: u32 = 1;
     pub const PARAMETRIC: u32 = 2;
     pub const PARAMETRIC_SCALED: u32 = 3;
+    /// The highest mode Bryce has (Object Front).
+    pub const LAST: u32 = 10;
     pub const WORLD_TOP: u32 = 4;
     pub const SPHERICAL: u32 = 5;
     pub const CYLINDRICAL: u32 = 6;
@@ -71,7 +73,7 @@ impl MappingSpace {
         let world = bryce / DEFAULT_OBJECT_SCALE * HALF;
         match self.mapping {
             mode::WORLD => world,
-            mode::WORLD_TOP => Vec3::new(world.x, world.z, world.z),
+            mode::WORLD_TOP => world,
             // Round the object's own y axis (not its middle), and up it.
             mode::SPHERICAL => {
                 let up = bryce.normalize_or(Vec3::Y).y.clamp(-1.0, 1.0);
@@ -103,12 +105,42 @@ impl MappingSpace {
         }
     }
 
+    /// In the modes wrapped round a surface, the unit directions on it, at object-space point
+    /// `p` with normal `n`, in which the mapping's u and v grow: the axes a bump gradient is
+    /// found along (@0x5b10c0). `None` for the other modes, and where u and v have no
+    /// direction (a pole).
+    pub fn tangents(&self, p: Vec3, n: Vec3) -> Option<[Vec3; 2]> {
+        if !matches!(
+            self.mapping,
+            mode::PARAMETRIC | mode::PARAMETRIC_SCALED | mode::SPHERICAL | mode::CYLINDRICAL
+        ) {
+            return None;
+        }
+        let a = n.try_normalize()?.any_orthonormal_vector();
+        let b = n.normalize().cross(a);
+        let step = (self.bounds.1 - self.bounds.0).max_element().max(1e-3) * TANGENT_STEP;
+        let here = self.map(p);
+        // How u and v change along a direction, taking the short way round where they wrap.
+        let along = |d: Vec3| {
+            let m = self.map(p + d * step) - here;
+            [m.x - m.x.round(), m.y - m.y.round()]
+        };
+        let (da, db) = (along(a), along(b));
+        let det = da[0] * db[1] - db[0] * da[1];
+        if det == 0.0 || !det.is_finite() {
+            return None;
+        }
+        let u = (a * db[1] - b * da[1]) / det;
+        let v = (b * da[0] - a * db[0]) / det;
+        Some([u.try_normalize()?, v.try_normalize()?])
+    }
+
     /// Turns a texture's bump gradient, found along the mapping's axes, to run along the
     /// points': a mirrored axis mirrors its slope too.
     pub fn orient(&self, gradient: &mut [f64; 3]) {
         match self.mapping {
             mode::WORLD_TOP => {
-                *gradient = [gradient[0], 0.0, -(gradient[1] + gradient[2])];
+                *gradient = [gradient[0], 0.0, -gradient[1]];
             }
             mode::PARAMETRIC | mode::PARAMETRIC_SCALED | mode::SPHERICAL | mode::CYLINDRICAL => {}
             _ => gradient[2] = -gradient[2],
@@ -322,8 +354,22 @@ const PICTURE_EDGE: f32 = 1.0 / 512.0;
 /// Where an object-space point falls in texture space: into mapping space, then placed by the
 /// texture's base block ([`Texture::place`]).
 pub fn texture_point(p: Vec3, space: &MappingSpace, texture: &Texture) -> [f64; 3] {
-    texture.place(space.map(p).to_array().map(f64::from))
+    place(space.mapping, texture, space.map(p))
 }
+
+/// The mapped point `m` as `texture` is evaluated at it: scaled, turned and moved, then, in
+/// every mode but Object and World Space, with the third coordinate set to 1 (@0x55f440).
+pub fn place(mapping: u32, texture: &Texture, m: Vec3) -> [f64; 3] {
+    let [x, y, z] = texture.place(m.to_array().map(f64::from));
+    match mapping {
+        mode::WORLD_TOP => [x, z, 1.0],
+        mode::PARAMETRIC..=mode::LAST => [x, y, 1.0],
+        _ => [x, y, z],
+    }
+}
+
+/// How far apart, in the object's largest extent, the points a tangent is measured from are.
+const TANGENT_STEP: f32 = 1e-4;
 
 /// Where the mapping of mode [`mode::NORMAL`] puts an object-space normal: its longitude
 /// (−¼ to ¾ of a turn) and latitude (0 pointing down, 1 up), in Bryce's left-handed axes.
@@ -416,13 +462,61 @@ mod tests {
         let b = (Vec3::splat(-1.0), Vec3::splat(1.0));
         let space = MappingSpace::new(mode::PARAMETRIC, b).on(Some(Primitive::Sphere), Vec3::ONE);
         let p = texture_point(Vec3::Z, &space, &by([2.0, 4.0, 3.0]));
-        assert!(near(p, [1.5, 2.0, 3.0]), "{p:?}");
+        // The third coordinate is 1 whatever the texture's z scale.
+        assert!(near(p, [1.5, 2.0, 1.0]), "{p:?}");
         // Scaled grows the pattern's count with the object.
         let size = Vec3::splat(DEFAULT_OBJECT_SCALE * 4.0);
         let scaled =
             MappingSpace::new(mode::PARAMETRIC_SCALED, b).on(Some(Primitive::Sphere), size);
         let q = texture_point(Vec3::Z, &scaled, &by([2.0, 4.0, 3.0]));
-        assert!(near(q, [3.0, 4.0, 6.0]), "{q:?}");
+        assert!(near(q, [3.0, 4.0, 1.0]), "{q:?}");
+    }
+
+    #[test]
+    fn only_object_and_world_space_keep_the_third_coordinate() {
+        let t = by([2.0, 3.0, 0.125]);
+        let m = Vec3::new(1.0, 2.0, 4.0);
+        assert!(near(place(mode::OBJECT, &t, m), [2.0, 6.0, 0.5]));
+        assert!(near(place(mode::WORLD, &t, m), [2.0, 6.0, 0.5]));
+        for mapping in [2, 3, 5, 6, 7, 8, 9, 10] {
+            assert!(near(place(mapping, &t, m), [2.0, 6.0, 1.0]), "{mapping}");
+        }
+        // From above: the scaled z stands in for y.
+        assert!(near(place(mode::WORLD_TOP, &t, m), [2.0, 0.5, 1.0]));
+    }
+
+    #[test]
+    fn tangents_run_the_way_u_and_v_grow() {
+        let b = (Vec3::splat(-1.0), Vec3::splat(1.0));
+        let space = MappingSpace::new(mode::PARAMETRIC, b).on(Some(Primitive::Sphere), Vec3::ONE);
+        for p in [
+            Vec3::X,
+            Vec3::Z,
+            Vec3::new(0.6, 0.0, -0.8),
+            Vec3::new(-0.6, 0.6, 0.5),
+        ] {
+            let p = p.normalize();
+            let [u, v] = space.tangents(p, p).unwrap();
+            // Round the sphere and up it, both along the surface.
+            assert!(
+                u.dot(p).abs() < 0.01 && v.dot(p).abs() < 0.01,
+                "{p}: {u} {v}"
+            );
+            assert!(u.y.abs() < 0.01 && v.y > 0.5, "{p}: {u} {v}");
+            let ahead = texture_point((p + u * 0.01).normalize(), &space, &by([1.0; 3]));
+            let here = texture_point(p, &space, &by([1.0; 3]));
+            assert!(ahead[0] > here[0], "{p}");
+        }
+        // No direction at a pole, and none in the modes that use the slope as it is.
+        assert!(space.tangents(Vec3::Y, Vec3::Y).is_none());
+        assert!(space.tangents(Vec3::X, Vec3::ZERO).is_none());
+        for mapping in [mode::OBJECT, mode::WORLD, mode::WORLD_TOP] {
+            assert!(
+                MappingSpace::new(mapping, b)
+                    .tangents(Vec3::X, Vec3::X)
+                    .is_none()
+            );
+        }
     }
 
     #[test]
@@ -445,7 +539,7 @@ mod tests {
         assert!(near(world, [0.5, 1.0, -1.5]), "{world:?}");
         // From above, height plays no part.
         let top = texture_point(p, &MappingSpace::new(mode::WORLD_TOP, b), &by([1.0; 3]));
-        assert!(near(top, [0.5, -1.5, -1.5]), "{top:?}");
+        assert!(near(top, [0.5, -1.5, 1.0]), "{top:?}");
     }
 
     #[test]
@@ -458,7 +552,7 @@ mod tests {
         };
         assert_eq!(slope(mode::OBJECT), [1.0, 2.0, -3.0]);
         assert_eq!(slope(mode::WORLD), [1.0, 2.0, -3.0]);
-        assert_eq!(slope(mode::WORLD_TOP), [1.0, 0.0, -5.0]);
+        assert_eq!(slope(mode::WORLD_TOP), [1.0, 0.0, -2.0]);
         assert_eq!(slope(mode::PARAMETRIC), [1.0, 2.0, 3.0]);
     }
 
