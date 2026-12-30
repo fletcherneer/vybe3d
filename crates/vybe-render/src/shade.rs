@@ -415,14 +415,10 @@ impl RenderScene {
         } else {
             Vec3::ZERO
         };
-        // A plane lit through itself isn't shadowed by itself too: its shadow test starts on
-        // the far side. (Traced for planes only.)
+        // As Bryce does, the shadow test starts off the surface on the light's side: lit
+        // through itself, a plane isn't in its own way and a solid's far wall is.
         let front = h.point + outward * eps;
-        let behind = if h.object.is_some_and(|o| o.plane) {
-            h.point - outward * clearance(&h)
-        } else {
-            front
-        };
+        let behind = h.point - outward * clearance(&h);
         c += self.light(&s, [front, behind], outward, n, view, settings);
         let u = n.dot(view).abs();
         if depth < settings.max_depth {
@@ -1138,5 +1134,49 @@ mod tests {
         assert!(rs.lighting.sun_dir.y > 0.0);
         let (with, without) = (seen(true), seen(false));
         assert!((with - without).length() < 1e-5, "{with} {without}");
+    }
+
+    #[test]
+    fn a_solid_lit_through_itself_is_shadowed_by_its_far_wall_only() {
+        use vybe_core::mesh::Primitive;
+        // A half-clear ball, seen with the sun straight behind it.
+        let mut ball = vybe_core::scene::Object::new("ball", Primitive::Sphere.mesh(), 10.0);
+        ball.source = vybe_core::scene::Source::Primitive(Primitive::Sphere);
+        ball.position.y = 200.0;
+        let m = &mut ball.material.material;
+        m.transparency.value = 0.5;
+        m.transparent_color.color = vybe_formats::Rgb([1.0; 3]);
+        m.refraction = 1.0;
+        m.ambience.value = 0.0;
+        m.specularity.value = 0.0;
+        let centre = ball.position;
+        let tables = std::sync::Arc::new(vybe_materials::Tables::fallback());
+        let seen = |diffusion: f32, shadows: bool| {
+            let mut ball = ball.clone();
+            ball.material.material.diffusion.value = diffusion;
+            let mut scene = vybe_core::scene::Scene::default();
+            scene.add(ball);
+            let rs = RenderScene::new(&scene, &|_, _| None, tables.clone());
+            let sun = rs.lighting.sun_dir;
+            let settings = Settings {
+                shadows,
+                ..Settings::default()
+            };
+            (
+                rs.primary(centre - sun * 100.0, sun, &settings),
+                rs.lighting.shadow_intensity,
+            )
+        };
+        let (behind, k) = seen(0.0, true);
+        let (with, without) = (seen(1.0, true).0 - behind, seen(1.0, false).0 - behind);
+        // The near wall's light crosses the far wall once: half, plus what a shadow lets
+        // by anyway. The far wall, seen from inside, has nothing between it and the sun.
+        let near = 0.5 + (1.0 - k) * 0.5;
+        let expected = without * (near + 0.5) / 1.5;
+        assert!(k > 0.0 && without.max_element() > 0.01, "{k} {without}");
+        assert!(
+            (with - expected).length() < 0.01 * without.length(),
+            "{with} {expected}"
+        );
     }
 }

@@ -104,10 +104,11 @@ intensity *I* at the point, unit vector **l** towards it:
   surface): the shadow test gives a colour **S** and amount *s* (1 = unblocked). With *k* the
   shadow strength, the light becomes *I*·(*s* + (1 − *k*)(1 − *s*)) and **L**·(**S** +
   (1 − *k*)(1 − **S**)). *k* = 0 skips the test; at *k* = 1 the shadow is complete.
-  A plane lit through itself is not shadowed by itself as well (traced on `sulfur planet`'s
-  cloud plane, lit from above and seen from below: the sun arrives times the transparency
-  only). Open: whether closed shapes do the same. Applying it to them moves material previews
-  both ways (about a dozen up to 0.9 better, five up to 1.0 worse), so it needs a trace.
+  The shadow ray starts at the hit point, moved along the surface's own normal to the light's
+  side (@0x5e7070). So a plane lit through itself is not in its own way (traced on
+  `sulfur planet`'s cloud plane), and a solid lit through itself is shadowed by its far wall
+  only (traced on a `Glass Bubble` sphere in the Materials Lab: the test returns exactly its
+  transparency).
 - **Diffuse** = **D** · diffusion · *c*.
 - **Specular**, per colour channel *i*: with the mirror of **l**, r = 2*c*n − l, and the view
   vector v, *e*ᵢ = 255·(1 − haloᵢ) and the term is max(r·v, 0)^*e*ᵢ. It is multiplied by the
