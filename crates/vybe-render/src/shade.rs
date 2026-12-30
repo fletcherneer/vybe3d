@@ -65,6 +65,9 @@ pub struct Medium {
     /// The least the material's density dims a ray to.
     floor: f32,
     tint_by_distance: bool,
+    /// How far the ray had already come, which haze and fog count from. Only a ray sent on
+    /// through a fuzzy surface brings it along.
+    travelled: f32,
 }
 
 impl Medium {
@@ -73,6 +76,7 @@ impl Medium {
         tint: Vec3::ONE,
         floor: 1.0,
         tint_by_distance: false,
+        travelled: 0.0,
     };
 
     /// The inside of an object of material `m`, bending rays by `index`.
@@ -91,6 +95,7 @@ impl Medium {
                 1.0
             },
             tint_by_distance: m.flags & FLAG_TINT_BY_DISTANCE != 0,
+            travelled: 0.0,
         }
     }
 
@@ -348,8 +353,11 @@ impl RenderScene {
         settings: &Settings,
         depth: u32,
         weight: Vec3,
-        medium: Medium,
+        mut medium: Medium,
     ) -> Vec3 {
+        // Taken off, so that rays which turn here start from nothing.
+        let travelled = std::mem::take(&mut medium.travelled);
+        let eye = origin - dir * travelled;
         let Some(h) = self.hit(origin, dir) else {
             let (dim, tint) = medium.over(f32::MAX);
             return dim * tint * self.background.color(origin, dir);
@@ -370,7 +378,7 @@ impl RenderScene {
             let length = self.hit(beyond, dir).map_or(0.0, |exit| exit.t);
             let matter = self.matter(object, h.point, dir, length, settings, true);
             let c = matter.over(behind, object.material.flags & FLAG_ADDITIVE != 0);
-            return self.background.atmosphere(c, origin, dir, h.t);
+            return self.background.atmosphere(c, eye, dir, travelled + h.t);
         }
         let (mut s, normal) = self.surface(&h, settings);
         let n = face_viewer(normal, h.shading, view);
@@ -391,6 +399,11 @@ impl RenderScene {
                 Medium::AIR
             };
             let from = h.point - outward * clearance(&h);
+            // Straight on, so it's hazed as if the surface weren't there (@0x5e3f40).
+            let inside = Medium {
+                travelled: travelled + h.t,
+                ..inside
+            };
             let behind = if depth < settings.max_depth {
                 self.trace(from, dir, settings, depth + 1, weight, inside)
             } else {
@@ -489,12 +502,15 @@ impl RenderScene {
                 }
             }
         }
-        if let Some((opacity, behind, _)) = blend {
-            c = behind.lerp(c, opacity);
-        }
         let (dim, tint) = medium.over(h.t);
         c *= dim * tint;
-        self.background.atmosphere(c, origin, dir, h.t)
+        let c = self.background.atmosphere(c, eye, dir, travelled + h.t);
+        // The surface takes its haze before it's mixed in: what's behind has its own, and
+        // where the object is thin it shows exactly as it is (@0x5e3f40).
+        match blend {
+            Some((opacity, behind, _)) => behind.lerp(c, opacity),
+            None => c,
+        }
     }
 
     /// Bryce's lighting at a point (@0x5e2680): the sun and the other lights, then ambient and
@@ -886,6 +902,33 @@ mod tests {
         );
         // Seen from underneath, the surface isn't there.
         assert!((under - sky).length() < 0.02, "{under} {sky}");
+    }
+
+    #[test]
+    fn a_wholly_clear_fuzzy_surface_leaves_no_trace_even_in_haze() {
+        use vybe_core::plane::PlaneKind;
+        use vybe_core::scene::Object;
+        let dir = Vec3::new(0.0, -0.1, -1.0).normalize();
+        let seen = |shell: bool| {
+            let mut floor = Object::plane(PlaneKind::Ground);
+            floor.material.material.ambience.value = 0.0;
+            let mut objects = vec![floor];
+            if shell {
+                let mut clear = Object::plane(PlaneKind::Water);
+                clear.position.y = 40.0;
+                let m = &mut clear.material.material;
+                m.flags = FLAG_FUZZY;
+                m.transparency.value = 1.0;
+                objects.push(clear);
+            }
+            let mut rs = with(objects);
+            rs.background.haze_amount = 0.5;
+            rs.background.sky_height = 1000.0;
+            let from = Vec3::new(0.0, 80.0, 0.0);
+            rs.trace(from, dir, &Settings::default(), 0, Vec3::ONE, Medium::AIR)
+        };
+        let (with_it, without) = (seen(true), seen(false));
+        assert!((with_it - without).length() < 1e-3, "{with_it} {without}");
     }
 
     #[test]

@@ -60,6 +60,16 @@ reflects as if solid; and at the end
 
     colour = behind + opacity × (surface − behind)
 
+The mix comes last: *surface* has already had its haze and fog for the distance to it, and
+*behind* only what its own ray picked up. So where the opacity is 0 nothing at all shows of the
+object (the cloud balls of *B3d Box anim*).
+
+A ray's distance (+0x68) is a running total: each hit adds its own length, and the straight-on
+ray behind a fuzzy surface starts from its parent's total (traced: it is the distance from the
+eye). So what's seen through such a surface is hazed as if it weren't there. The volume and
+additive cases copy the total too (read, not traced; vybe3d doesn't yet). Reflected and bent
+rays weren't traced; vybe3d starts them from 0.
+
 No tint, refraction or refraction index plays a part. The **opacity** is 1 − *t* on a flat
 object (the object's method at +0x17c says whether it has an inside; planes don't). On a
 solid it comes from how much of the object the ray crosses (@0x5e79e0). Take the points where
@@ -193,7 +203,7 @@ Sources 2 and 4 (the blends of `material.md`) mix the column-A and column-B resu
 by (point height / scene height)², source 4 by column C's value clamped to 0..1.
 
 ## Not decoded yet
-Light gels, soft shadows and blurred reflections, and the sky's
+Gels on spotlights (radial lights' are read, scene.md), soft shadows and blurred reflections, and the sky's
 moon and rings (`sky.md`).
 
 ## Solid volumes (@0x5e8610, material flag 0x200)

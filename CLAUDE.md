@@ -180,7 +180,7 @@ Every feature that is added, changed or removed comes with tests in the same cha
 - Material references are the lab's own picture of all 388 installed presets (`make bench
   ARGS="refs materials"`; docs/formats/preview.md).
 - Accuracy by `make bench` (score, docs/testing.md; not the older, lenient pixel figure): scenes
-  96.3 mean, 97.2 median (52 trusted; `Et eggs` is flagged, its Wine reference is the odd one out,
+  96.4 mean, 97.2 median (52 trusted; `Et eggs` is flagged, its Wine reference is the odd one out,
   docs/formats/scene.md), materials 99.5 (median 99.7), textures 100.0 (all 194). Texture
   references are the user's own Bryce's evaluator (`make bench ARGS="refs textures"`,
   re/texture-oracle): many CD thumbnails are older than their preset.
