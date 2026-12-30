@@ -512,6 +512,11 @@ impl RenderScene {
                     });
                     let g = sample.gradient.map(|c| c as f32);
                     sample.gradient = (u * g[0] + v * g[1]).to_array().map(f64::from);
+                } else if t.mapping == mapping::RANDOM {
+                    // The slope lies flat in the world, along Bryce's x and z, whatever
+                    // the texture's turn (@0x55f440).
+                    let [x, y, _] = sample.gradient;
+                    sample.gradient = [x, 0.0, -y];
                 } else {
                     sample.gradient = t.eval.texture().unturn(sample.gradient);
                     t.space.orient(&mut sample.gradient);
@@ -1137,5 +1142,61 @@ mod tests {
         ball.source = Source::Embedded;
         let faces = ball.mesh.indices.len() / 3;
         assert_eq!(build(ball).sources.len(), faces);
+    }
+
+    #[test]
+    fn a_random_mapped_bump_lies_flat_along_x_and_z() {
+        use vybe_core::mesh::Primitive;
+        // On a sphere: a plane reads this mapping as World Space.
+        let mut ball = Object::new("ball", Primitive::Sphere.mesh(), 10.0);
+        ball.source = Source::Primitive(Primitive::Sphere);
+        ball.material.material.bump.textures[0] = Some(TextureRef::Procedural(8));
+        let mut scene = Scene::default();
+        scene.add(ball);
+        let component = vybe_formats::texture::Component {
+            outputs: vybe_formats::texture::OUT_BUMP,
+            bump_setting: 4,
+            noise: vybe_formats::texture::Noise {
+                kernel: 6,
+                dims: 1,
+                detail: 2,
+                ..Default::default()
+            },
+            scales: [10.0; 3],
+            filter: vybe_formats::texture::Filter {
+                kind: 7,
+                a: 1.0,
+                ..Default::default()
+            },
+            // Not stored: the matrix comes from the scales.
+            stored_matrix: [f64::NAN; 9],
+            ..Default::default()
+        };
+        let texture = Texture {
+            mapping: mapping::RANDOM,
+            outputs: vybe_formats::texture::OUT_BUMP,
+            scale: [1.0; 3],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            components: vec![component],
+            ..Texture::default()
+        };
+        let render = RenderScene::new(
+            &scene,
+            &|_, _| Some(texture.clone()),
+            Arc::new(Tables::fallback()),
+        );
+        let slopes: Vec<[f64; 3]> = (0..20)
+            .map(|i| {
+                let p = Vec3::new((i as f32).sin(), 0.5, (i as f32).cos()).normalize() * 10.0;
+                render.sample_textures(&render.objects[0], p, p.normalize())[0]
+                    .1
+                    .gradient
+            })
+            .collect();
+        assert!(slopes.iter().all(|g| g[1] == 0.0), "{slopes:?}");
+        assert!(
+            slopes.iter().any(|g| g[0] != 0.0 || g[2] != 0.0),
+            "{slopes:?}"
+        );
     }
 }

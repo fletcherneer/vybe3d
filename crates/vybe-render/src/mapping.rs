@@ -131,7 +131,15 @@ impl MappingSpace {
             return None;
         }
         let u = (a * db[1] - b * da[1]) / det;
-        let v = (b * da[0] - a * db[0]) / det;
+        // Bryce's second direction is the object's up axis, not one lying on the surface
+        // (@0x55f440, traced on a sphere): it leans out of it by the latitude.
+        let upright = matches!(self.mapping, mode::SPHERICAL | mode::CYLINDRICAL)
+            || self.shape == Some(Primitive::Sphere);
+        let v = if upright {
+            Vec3::Y
+        } else {
+            (b * da[0] - a * db[0]) / det
+        };
         Some([u.try_normalize()?, v.try_normalize()?])
     }
 
@@ -336,6 +344,10 @@ impl PictureFrame {
                 }
                 slopes[i][axis] = (change / f64::from(2.0 * step[axis])) as f32;
             }
+        }
+        if self.kind == PictureWrap::Sphere {
+            // As for procedural textures: up the object, not up the surface.
+            slopes[1] = Vec3::Y;
         }
         slopes.map(Vec3::normalize_or_zero)
     }
@@ -561,15 +573,19 @@ mod tests {
         ] {
             let p = p.normalize();
             let [u, v] = space.tangents(p, p).unwrap();
-            // Round the sphere and up it, both along the surface.
-            assert!(
-                u.dot(p).abs() < 0.01 && v.dot(p).abs() < 0.01,
-                "{p}: {u} {v}"
-            );
-            assert!(u.y.abs() < 0.01 && v.y > 0.5, "{p}: {u} {v}");
+            // Round the sphere along its surface; "up" is the object's axis, as Bryce has
+            // it, even where that leans out of the surface.
+            assert!(u.dot(p).abs() < 0.01 && u.y.abs() < 0.01, "{p}: {u}");
+            assert_eq!(v, Vec3::Y, "{p}");
             let ahead = texture_point((p + u * 0.01).normalize(), &space, &by([1.0; 3]));
             let here = texture_point(p, &space, &by([1.0; 3]));
             assert!(ahead[0] > here[0], "{p}");
+        }
+        // Spherical and Cylindrical go up the axis on any shape.
+        for mapping in [mode::SPHERICAL, mode::CYLINDRICAL] {
+            let cube = MappingSpace::new(mapping, b).on(Some(Primitive::Cube), Vec3::ONE);
+            let p = Vec3::new(1.0, 0.3, 0.2);
+            assert_eq!(cube.tangents(p, Vec3::X).unwrap()[1], Vec3::Y);
         }
         // No direction at a pole, and none in the modes that use the slope as it is.
         assert!(space.tangents(Vec3::Y, Vec3::Y).is_none());

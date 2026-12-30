@@ -181,13 +181,14 @@ Every feature that is added, changed or removed comes with tests in the same cha
   ARGS="refs materials"`; docs/formats/preview.md).
 - Accuracy by `make bench` (score, docs/testing.md; not the older, lenient pixel figure): scenes
   94.6 mean, 96.7 median (52 trusted; `Et eggs` is flagged, its Wine reference is the odd one out,
-  docs/formats/scene.md), materials 99.2 (median 99.7), textures 100.0 (all 194). Texture
+  docs/formats/scene.md), materials 99.3 (median 99.7), textures 100.0 (all 194). Texture
   references are the user's own Bryce's evaluator (`make bench ARGS="refs textures"`,
   re/texture-oracle): many CD thumbnails are older than their preset.
 - The bench samples as Bryce does (`vybe_render::adaptive`, docs/formats/shading.md "Sampling");
   with exact sample points, differences in fine grain (bumps, noise) show at full strength.
 - Goal (the maintainer's): every case at 95 or better. Don't loosen the metric to get there.
-  29 cases are under 95. Known gaps: `Busy Marble`, `Pearl Wave`, `Space Base Map II` 91, scenes `Et eggs`, `VLX`, `torus ballet`, `Storm` 92, `sulfur planet` 90.
+  27 cases are under 95. Known gaps: `Busy Marble` (its colour depends on what Bryce evaluated
+  before, docs/formats/texture.md), `Eroded Gold` 90, `Space Base Map II` 91, scenes `Et eggs`, `VLX`, `torus ballet`, `Storm` 92, `sulfur planet` 90.
   Cylinders, cones and tori are still traced as meshes (spheres are exact).
 - Reverse engineer before fitting: trace Bryce under Wine (`winedbg`, breakpoints in the
   renderer) and compare values at the same points; that found every recent fix.

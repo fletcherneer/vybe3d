@@ -208,6 +208,13 @@ Below, *linear* is c0 → c1 → c2 over two halves of t, *spline* the same with
 - **Value** (A ≠ 7; A = 6 takes B's value): by m: 0/1 keep A, 2 mean, 3 product, 4 max, 5 min, 6 A + B − 0.5, 7 A − B (both clamped to 0..1), 17 overlay, 18 \|B − A\|, otherwise blend by the factor.
 - **Bump** (B ≥ 1): 6 takes B's gradient. Otherwise B = 2 first sets A's gradient to A's value, B = 3 sets B's gradient to B's value, and the two merge by m (@0x5a6ea0): 0/1 keep A, 2 mean, 3 product, 4 the side with the larger value, 5 the smaller, 6 sum clamped to −1…1, 7/18 A − B, 17 overlay, otherwise mix by the factor.
 
+**Slopes carried over between points.** In the finishing mode that colours from the slope (4),
+a texture whose components write none shows whatever its memory holds, and that isn't simply
+this point's normal. Traced on `Busy Marble` in the Materials Lab: the output slope stayed the
+same over several points and equalled the normal of an earlier one; the write seen was the
+bump merge (@0x5a6ea0). So the picture depends on the order Bryce evaluates points in. Not
+reproduced: vybe3d uses the current normal, and `Busy Marble` renders without its streaks.
+
 ### Finishing (@0x5a7e50, word 0x106)
 1: colour = final map(value) when the colour bit is set; the gradient becomes the value · 2: value = mean of the colour channels; the gradient comes from the colour (as a normal map) · 3: only that gradient · 4: colour from the gradient; value from the gradient's sum · 5: colour = final map(value). Any other mode with a non-zero final map mixes 25% of the mapped colour into the colour.
 

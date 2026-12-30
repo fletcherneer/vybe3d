@@ -156,9 +156,18 @@ Each channel with a texture source reads the texture in its column:
 - **Bump** (@0x561540): the normal becomes normalize(n − 20·bump·∇), with ∇ the texture's
   gradient. World space runs z the other way in vybe3d, so ∇'s z is mirrored with it.
   In Object and World Space ∇ is used as it is. In the other modes (@0x5b10c0) it is
-  ∇.x·T1 + ∇.y·T2, with T1 and T2 the unit directions on the surface in which u and v grow
-  (turned by the texture's rotation); ∇.z has no direction and is dropped. vybe3d measures T1
-  and T2 for Parametric, Parametric Scaled, Spherical and Cylindrical.
+  ∇.x·T1 + ∇.y·T2 (∇.z is dropped), T1 and T2 being set where the texture point is made
+  (@0x55f440):
+  - Parametric, Parametric Scaled: the shape's own directions of u and v.
+  - Spherical, Cylindrical: T1 goes round the object, T2 is **the object's up axis**.
+  - On a sphere every one of these has the up axis for T2, leaning out of the surface by the
+    latitude (traced: it fits Bryce's bumped normals on `Oily Gray Matter` and `Eroded Gold`
+    exactly, where a direction along the surface was 1 to 20 degrees out).
+  - Random: T1 and T2 are the world's x and z (Bryce's), whatever the surface and the
+    texture's rotation (`Nasty Green Slime` and `Pearl Wave` were 12 to 22 degrees out).
+
+  vybe3d finds T1, and T2 on other shapes, from how u and v change over the surface, turned by
+  the texture's rotation.
   Which side of a surface faces the viewer is judged without the bump (measured: `boo
   lean-waist` and `disco rock` have no black specks where bumps tip past a grazing view).
   Material flag 0x10 fades the bump with distance, by 2^(−1.4427·s·d·k): s the bump texture's
