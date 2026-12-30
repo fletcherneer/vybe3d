@@ -27,7 +27,9 @@ For a ray that hits an object, Bryce:
 5. **Transmits**, when transparency is on: asks for the transmitted tint and amount (@0x5e3630),
    bends the ray by Snell's law with the ratio of the refraction indices on the two sides
    (unless refraction is off or the ratio is 1), traces it, and adds its colour × weight the
-   same way.
+   same way. Past the critical angle (total internal reflection) the ray goes **straight on**,
+   not back (@0x5e6f40). Water with an index below 1 (0.59 in `CreatingObjects_Completed`)
+   does that at every grazing view: Bryce shows the ground under it, not the sky.
 6. Applies haze and fog along the ray (@0x594620, `sky.md`).
 
 A bump can tip the normal past the viewer. Then, and also when the mirrored ray would go

@@ -473,7 +473,7 @@ impl RenderScene {
                     } else {
                         dir
                     };
-                    // Total internal reflection sends the ray back to this side.
+                    // Which side the ray ends up on.
                     let side = if through.dot(outward) > 0.0 {
                         1.0
                     } else {
@@ -759,11 +759,13 @@ fn bent(d: Vec3, n: Vec3, base: Vec3, ratio: f32) -> Vec3 {
 /// `d` bent through a surface with normal `n` (facing back along `d`) at index ratio
 /// `ratio` = n₁/n₂; the mirror direction when the light can't get out (total internal
 /// reflection).
+/// The ray `d` bent at a surface with normal `n`. Past the critical angle Bryce doesn't
+/// reflect it but sends it straight on (@0x5e6f40).
 fn refract(d: Vec3, n: Vec3, ratio: f32) -> Vec3 {
     let cos_i = -n.dot(d);
     let k = 1.0 - ratio * ratio * (1.0 - cos_i * cos_i);
     if k < 0.0 {
-        return d + 2.0 * cos_i * n;
+        return d;
     }
     (d * ratio + n * (ratio * cos_i - k.sqrt())).normalize()
 }
@@ -1142,10 +1144,9 @@ mod tests {
         let t = refract(d, n, 1.0 / 1.5);
         let sin_t = t.x;
         assert!((sin_t - (0.5f32.sqrt() / 1.5)).abs() < 1e-5, "{t}");
-        // Out of glass at a steep angle: reflected.
+        // Out of glass past the critical angle: straight on, as Bryce does.
         let g = Vec3::new(0.9, -0.1, 0.0).normalize();
-        let r = refract(g, n, 1.5);
-        assert!(r.y > 0.0, "{r}");
+        assert_eq!(refract(g, n, 1.5), g);
     }
 
     #[test]
