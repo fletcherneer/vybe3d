@@ -227,19 +227,30 @@ impl RenderScene {
         if let Some(Hit { t, triangle, u, v }) = self.triangle_hit(origin, dir, limit) {
             let src = self.sources[triangle as usize];
             let obj = &self.objects[src.object as usize];
-            let [a, b, c] = src.vertices.map(|i| i as usize);
-            let m = &obj.mesh;
-            let normal = |i: usize| m.normals.get(i).copied().unwrap_or(Vec3::Y);
-            let local = normal(a) * (1.0 - u - v) + normal(b) * u + normal(c) * v;
             let point = origin + dir * t;
             let world = |p: Vec3| (obj.normal_matrix * p).normalize_or(Vec3::Y);
-            let pos = |i: usize| m.positions.get(i).copied().unwrap_or(Vec3::ZERO);
-            let geometric = world((pos(b) - pos(a)).cross(pos(c) - pos(a)));
+            let (geometric, shading) = match src.vertices {
+                // An exact sphere: its normal points out from the centre, on the surface and
+                // for shading alike.
+                None => {
+                    let n = world(obj.to_object.transform_point3(point));
+                    (n, n)
+                }
+                Some(vertices) => {
+                    let [a, b, c] = vertices.map(|i| i as usize);
+                    let m = &obj.mesh;
+                    let normal = |i: usize| m.normals.get(i).copied().unwrap_or(Vec3::Y);
+                    let local = normal(a) * (1.0 - u - v) + normal(b) * u + normal(c) * v;
+                    let pos = |i: usize| m.positions.get(i).copied().unwrap_or(Vec3::ZERO);
+                    let face = world((pos(b) - pos(a)).cross(pos(c) - pos(a)));
+                    (face, world(local))
+                }
+            };
             best = Some(SurfaceHit {
                 t,
                 point,
                 geometric,
-                shading: world(local),
+                shading,
                 material: &obj.material,
                 object: Some(obj),
             });

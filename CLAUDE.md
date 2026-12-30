@@ -68,7 +68,7 @@ crates/
   vybe-materials procedural texture evaluator (noise kernels/octaves, filters, colour maps, combination;
                docs/formats/texture.md). `Tables` come from the user's exe (`fallback()` without it).
                vybe-bench measures it against Bryce's own previews
-  vybe-render  CPU ray tracer (rayon; `adaptive` samples as Bryce does, for the bench) with Bryce's shading model (docs/formats/shading.md): bvh, surface
+  vybe-render  CPU ray tracer (rayon; `adaptive` samples as Bryce does, for the bench) with Bryce's shading model (docs/formats/shading.md): bvh (triangles and exact spheres), surface
                (material + flags + textured channels → Surface), shade (trace: lighting, shadows through
                transparent layers, reflection, refraction), volume (cloud/fire materials, marched through
                their object), scene (RenderScene from a vybe-core Scene),
@@ -180,15 +180,16 @@ Every feature that is added, changed or removed comes with tests in the same cha
 - Material references are the lab's own picture of all 388 installed presets (`make bench
   ARGS="refs materials"`; docs/formats/preview.md).
 - Accuracy by `make bench` (score, docs/testing.md; not the older, lenient pixel figure): scenes
-  94.5 mean, 96.7 median (52 trusted; `Et eggs` is flagged, its Wine reference is the odd one out,
-  docs/formats/scene.md), materials 97.2 (median 98.6), textures 100.0 (all 194). Texture
+  94.6 mean, 96.7 median (52 trusted; `Et eggs` is flagged, its Wine reference is the odd one out,
+  docs/formats/scene.md), materials 99.0 (median 99.7), textures 100.0 (all 194). Texture
   references are the user's own Bryce's evaluator (`make bench ARGS="refs textures"`,
   re/texture-oracle): many CD thumbnails are older than their preset.
 - The bench samples as Bryce does (`vybe_render::adaptive`, docs/formats/shading.md "Sampling");
   with exact sample points, differences in fine grain (bumps, noise) show at full strength.
 - Goal (the maintainer's): every case at 95 or better. Don't loosen the metric to get there.
-  Known gaps: fine bump grain (`Grassy Peaks II`, `Terrain Texture`), `Alien Cherries` 94,
-  `City Lights Map II`, `Busy Marble`, scenes `Et eggs`, `Storm` 92, `sulfur planet` 90 (cause not traced).
+  40 cases are under 95. Known gaps: `Busy Marble`, `Pearl Wave`, the `Terrain Editor` presets
+  (about 94), scenes `Et eggs`, `VLX`, `torus ballet`, `Storm` 92, `sulfur planet` 90.
+  Cylinders, cones and tori are still traced as meshes (spheres are exact).
 - Reverse engineer before fitting: trace Bryce under Wine (`winedbg`, breakpoints in the
   renderer) and compare values at the same points; that found every recent fix.
 - Not done: stars, 3DS/3DMF import, CI.

@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use glam::{Mat3, Mat4, Quat, Vec3};
+use glam::{Affine3A, Mat3, Mat4, Quat, Vec3};
 use vybe_core::material::ObjectMaterial;
 use vybe_core::mesh::Mesh;
 use vybe_core::mesh::Primitive;
@@ -17,7 +17,7 @@ use vybe_formats::sky::{Sky, SkyMode};
 use vybe_formats::texture::Texture;
 use vybe_materials::{Env, Sample, Tables, TextureEval, noise};
 
-use crate::bvh::{Bvh, Triangle};
+use crate::bvh::{Bvh, Shape, Sphere, Triangle};
 use crate::mapping::{
     MappingSpace, PictureFrame, bounds, is_world_mapping, mode as mapping, mode, normal_point,
     place, texture_point,
@@ -122,11 +122,12 @@ pub(crate) struct RenderObject {
     pub local_max: Vec3,
 }
 
-/// Where a triangle came from: its object and the mesh's vertex indices.
+/// Where a shape of the hierarchy came from: its object and, for a triangle, the mesh's vertex
+/// indices (`None` is the object's exact sphere).
 #[derive(Clone, Copy)]
 pub(crate) struct TriangleSource {
     pub object: u32,
-    pub vertices: [u32; 3],
+    pub vertices: Option<[u32; 3]>,
 }
 
 /// The sun and the sky's light, as the lighting routine reads them.
@@ -325,8 +326,25 @@ impl RenderScene {
                 .iter()
                 .map(|p| m.transform_point3(*p))
                 .collect();
-            let mut hole = Vec::new();
-            for t in o.mesh.indices.as_chunks::<3>().0 {
+            let mut hole: Vec<Shape> = Vec::new();
+            // Spheres are exact, not their mesh's facets (a cut one stops being a sphere).
+            let ball = matches!(o.source, Source::Primitive(Primitive::Sphere))
+                .then(|| Shape::Sphere(Sphere::new(Affine3A::from_mat4(m))));
+            if let Some(ball) = ball {
+                if o.cuts_ground {
+                    hole.push(ball);
+                }
+                triangles.push(ball);
+                sources.push(TriangleSource {
+                    object: index,
+                    vertices: None,
+                });
+            }
+            let facets = match ball {
+                Some(_) => &[][..],
+                None => o.mesh.indices.as_chunks::<3>().0,
+            };
+            for t in facets {
                 let &[a, b, c] = t;
                 let (Some(pa), Some(pb), Some(pc)) = (
                     world.get(a as usize),
@@ -336,12 +354,12 @@ impl RenderScene {
                     continue;
                 };
                 if o.cuts_ground {
-                    hole.push(Triangle::new(*pa, *pb, *pc));
+                    hole.push(Triangle::new(*pa, *pb, *pc).into());
                 }
-                triangles.push(Triangle::new(*pa, *pb, *pc));
+                triangles.push(Triangle::new(*pa, *pb, *pc).into());
                 sources.push(TriangleSource {
                     object: index,
-                    vertices: [a, b, c],
+                    vertices: Some([a, b, c]),
                 });
             }
             if !hole.is_empty() {
@@ -1100,5 +1118,24 @@ mod tests {
         assert!(origin.iter().all(|c| c.abs() < 1e-6), "{origin:?}");
         let across = at(Vec3::new(90.0, 200.0, -400.0));
         assert!((across[0] - 1.0).abs() < 1e-6, "{across:?}");
+    }
+
+    #[test]
+    fn a_sphere_primitive_is_exact_and_a_cut_one_keeps_its_mesh() {
+        use vybe_core::mesh::Primitive;
+        let mut ball = vybe_core::scene::Object::new("ball", Primitive::Sphere.mesh(), 10.0);
+        ball.source = Source::Primitive(Primitive::Sphere);
+        ball.position.y = 20.0;
+        let build = |ball: vybe_core::scene::Object| {
+            let mut scene = Scene::default();
+            scene.add(ball);
+            let tables = std::sync::Arc::new(vybe_materials::Tables::fallback());
+            RenderScene::new(&scene, &|_, _| None, tables)
+        };
+        assert_eq!(build(ball.clone()).sources.len(), 1);
+        // What a boolean leaves is no longer a sphere: it's the mesh it was made into.
+        ball.source = Source::Embedded;
+        let faces = ball.mesh.indices.len() / 3;
+        assert_eq!(build(ball).sources.len(), faces);
     }
 }

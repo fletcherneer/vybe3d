@@ -3,6 +3,14 @@
 How Bryce 3D turns a material into a colour where a ray meets a surface. Implemented in
 `crates/vybe-render` (`surface.rs`, `shade.rs`). Addresses are in `Bryce 3D.exe`.
 
+## Spheres are exact
+Bryce's sphere is a true ball, not a mesh: hit points read in the Materials Lab lie on its
+radius (`preview.md`). vybe3d traced a 48 × 24 mesh, up to 0.018 Bryce units inside it. On
+`Foliage II` the textures, normals and lit colours at Bryce's own points matched all along; the
+shift of where they were read was the whole difference, and it showed on every fine texture.
+An ellipsoid is the same ball in the object's space. The other round primitives are still
+meshes here; whether that shows hasn't been measured.
+
 ## The per-ray routine (@0x5e3f40)
 For a ray that hits an object, Bryce:
 1. **Copies the material into a surface record** (@0x5678a0): the channels' own colours and

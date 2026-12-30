@@ -1,6 +1,7 @@
-//! A bounding volume hierarchy over world-space triangles, for finding what a ray hits.
+//! A bounding volume hierarchy over world-space triangles and spheres, for finding what a ray
+//! hits.
 
-use glam::Vec3;
+use glam::{Affine3A, Mat3, Vec3};
 
 /// How far outside a triangle, in barycentric terms, still counts as on it: rounding can
 /// otherwise let a ray slip between two triangles along the edge they share.
@@ -55,11 +56,86 @@ impl Triangle {
     }
 }
 
-/// Where a ray met a triangle.
+/// An exact ball, squashed, sheared and turned as its object is: the unit sphere of the
+/// object's space. Bryce's spheres aren't facets, and fine textures show the difference.
+#[derive(Debug, Clone, Copy)]
+pub struct Sphere {
+    to_unit: Affine3A,
+    min: Vec3,
+    max: Vec3,
+}
+
+impl Sphere {
+    /// The unit sphere placed in the world by `place`, which must be invertible.
+    pub fn new(place: Affine3A) -> Self {
+        // An ellipsoid reaches as far along each axis as that row of its matrix is long.
+        let rows = Mat3::from(place.matrix3).transpose();
+        let half = Vec3::new(
+            rows.x_axis.length(),
+            rows.y_axis.length(),
+            rows.z_axis.length(),
+        );
+        let centre = Vec3::from(place.translation);
+        Self {
+            to_unit: place.inverse(),
+            min: centre - half,
+            max: centre + half,
+        }
+    }
+
+    /// Distance along the ray to the nearer crossing ahead of it, if within `t_max`.
+    fn hit(&self, origin: Vec3, dir: Vec3, t_max: f32) -> Option<f32> {
+        let o = self.to_unit.transform_point3(origin);
+        let d = self.to_unit.transform_vector3(dir);
+        let a = d.length_squared();
+        // b² - ac written so that it doesn't cancel for a small ball far away.
+        let disc = a - o.cross(d).length_squared();
+        if a <= 0.0 || disc < 0.0 {
+            return None;
+        }
+        let (mid, half) = (-o.dot(d) / a, disc.sqrt() / a);
+        [mid - half, mid + half]
+            .into_iter()
+            .find(|t| *t > 0.0)
+            .filter(|t| *t < t_max)
+    }
+}
+
+/// Something a ray can hit.
+#[derive(Debug, Clone, Copy)]
+pub enum Shape {
+    Triangle(Triangle),
+    Sphere(Sphere),
+}
+
+impl From<Triangle> for Shape {
+    fn from(t: Triangle) -> Self {
+        Self::Triangle(t)
+    }
+}
+
+impl Shape {
+    fn bounds(&self) -> (Vec3, Vec3) {
+        match self {
+            Self::Triangle(t) => t.bounds(),
+            Self::Sphere(s) => (s.min, s.max),
+        }
+    }
+
+    /// Distance and, on a triangle, the barycentric (u, v) of the hit.
+    fn hit(&self, origin: Vec3, dir: Vec3, t_max: f32) -> Option<(f32, f32, f32)> {
+        match self {
+            Self::Triangle(t) => t.hit(origin, dir, t_max),
+            Self::Sphere(s) => s.hit(origin, dir, t_max).map(|t| (t, 0.0, 0.0)),
+        }
+    }
+}
+
+/// Where a ray met a shape.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Hit {
     pub t: f32,
-    /// Index of the triangle, as passed to [`Bvh::build`].
+    /// Index of the shape, as passed to [`Bvh::build`].
     pub triangle: u32,
     pub u: f32,
     pub v: f32,
@@ -71,25 +147,26 @@ struct Node {
     max: Vec3,
     /// Leaf: first entry in `order`; inner node: index of the left child (the right follows it).
     first: u32,
-    /// Triangles in a leaf, 0 for an inner node.
+    /// Shapes in a leaf, 0 for an inner node.
     count: u32,
 }
 
-/// Triangles per leaf, at most.
+/// Shapes per leaf, at most.
 const LEAF_SIZE: usize = 4;
 
 pub struct Bvh {
-    triangles: Vec<Triangle>,
+    shapes: Vec<Shape>,
     nodes: Vec<Node>,
     order: Vec<u32>,
 }
 
 impl Bvh {
-    pub fn build(triangles: Vec<Triangle>) -> Self {
-        let bounds: Vec<(Vec3, Vec3)> = triangles.iter().map(Triangle::bounds).collect();
+    pub fn build<S: Into<Shape>>(shapes: impl IntoIterator<Item = S>) -> Self {
+        let shapes: Vec<Shape> = shapes.into_iter().map(Into::into).collect();
+        let bounds: Vec<(Vec3, Vec3)> = shapes.iter().map(Shape::bounds).collect();
         let centres: Vec<Vec3> = bounds.iter().map(|(a, b)| (*a + *b) * 0.5).collect();
-        let mut order: Vec<u32> = (0..triangles.len() as u32).collect();
-        let mut nodes = Vec::with_capacity(triangles.len() * 2 / LEAF_SIZE + 1);
+        let mut order: Vec<u32> = (0..shapes.len() as u32).collect();
+        let mut nodes = Vec::with_capacity(shapes.len() * 2 / LEAF_SIZE + 1);
         nodes.push(Node {
             min: Vec3::ZERO,
             max: Vec3::ZERO,
@@ -143,19 +220,19 @@ impl Bvh {
             stack.push((left + 1, start + mid, end));
         }
         Self {
-            triangles,
+            shapes,
             nodes,
             order,
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.triangles.is_empty()
+        self.shapes.is_empty()
     }
 
-    /// The nearest triangle the ray hits closer than `t_max`.
+    /// The nearest shape the ray hits closer than `t_max`.
     pub fn intersect(&self, origin: Vec3, dir: Vec3, t_max: f32) -> Option<Hit> {
-        if self.triangles.is_empty() {
+        if self.shapes.is_empty() {
             return None;
         }
         let inv = dir.recip();
@@ -172,7 +249,7 @@ impl Bvh {
             if node.count > 0 {
                 let first = node.first as usize;
                 for &i in &self.order[first..first + node.count as usize] {
-                    if let Some((t, u, v)) = self.triangles[i as usize].hit(origin, dir, limit) {
+                    if let Some((t, u, v)) = self.shapes[i as usize].hit(origin, dir, limit) {
                         limit = t;
                         best = Some(Hit {
                             t,
@@ -274,7 +351,7 @@ mod tests {
 
     #[test]
     fn an_empty_tree_hits_nothing() {
-        let bvh = Bvh::build(Vec::new());
+        let bvh = Bvh::build(Vec::<Triangle>::new());
         assert!(bvh.is_empty());
         assert!(bvh.intersect(Vec3::ZERO, Vec3::Z, f32::MAX).is_none());
     }
@@ -284,5 +361,44 @@ mod tests {
         let p = Vec3::new(0.0, 0.0, 1.0);
         let bvh = Bvh::build(vec![Triangle::new(p, p, p); 10]);
         assert!(bvh.intersect(Vec3::ZERO, Vec3::Z, f32::MAX).is_none());
+    }
+
+    #[test]
+    fn a_sphere_is_round_between_any_facets() {
+        // A ball of radius 10 centred 50 down the z axis.
+        let ball = Sphere::new(Affine3A::from_scale_rotation_translation(
+            Vec3::splat(10.0),
+            glam::Quat::IDENTITY,
+            Vec3::new(0.0, 0.0, 50.0),
+        ));
+        let bvh = Bvh::build([Shape::Sphere(ball)]);
+        for x in [0.0, 1.234, 7.77, 9.999] {
+            let hit = bvh.intersect(Vec3::X * x, Vec3::Z, f32::MAX).unwrap();
+            let expected = 50.0 - (100.0f32 - x * x).sqrt();
+            assert!((hit.t - expected).abs() < 1e-3, "{x}: {}", hit.t);
+        }
+        assert!(bvh.intersect(Vec3::X * 10.001, Vec3::Z, f32::MAX).is_none());
+        // From inside, the far side; behind the ray or past the limit, nothing.
+        let inside = bvh.intersect(Vec3::Z * 50.0, Vec3::Z, f32::MAX).unwrap();
+        assert!((inside.t - 10.0).abs() < 1e-4);
+        assert!(bvh.intersect(Vec3::ZERO, -Vec3::Z, f32::MAX).is_none());
+        assert!(bvh.intersect(Vec3::ZERO, Vec3::Z, 39.0).is_none());
+    }
+
+    #[test]
+    fn a_squashed_and_turned_sphere_is_hit_and_bounded() {
+        // Radii 4, 1, 2, then turned a quarter about y: 2 along x, 4 along z.
+        let ball = Sphere::new(Affine3A::from_scale_rotation_translation(
+            Vec3::new(4.0, 1.0, 2.0),
+            glam::Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+            Vec3::ZERO,
+        ));
+        let (lo, hi) = (ball.min, ball.max);
+        assert!(lo.distance(Vec3::new(-2.0, -1.0, -4.0)) < 1e-4, "{lo}");
+        assert!(hi.distance(Vec3::new(2.0, 1.0, 4.0)) < 1e-4, "{hi}");
+        let bvh = Bvh::build([Shape::Sphere(ball)]);
+        let hit = |from: Vec3| bvh.intersect(from, -from.normalize(), f32::MAX).unwrap().t;
+        assert!((hit(Vec3::X * 20.0) - 18.0).abs() < 1e-4);
+        assert!((hit(Vec3::Z * 20.0) - 16.0).abs() < 1e-4);
     }
 }
