@@ -431,13 +431,17 @@ impl RenderScene {
         let front = h.point + outward * eps;
         let behind = h.point - outward * clearance(&h);
         c += self.light(&s, [front, behind], outward, n, view, settings);
-        let u = n.dot(view).abs();
+        // A bump can tip the normal past the viewer: what's mirrored or bent then goes by
+        // the surface's own normal (@0x5e3f40).
+        let base = face_viewer(h.shading, h.shading, view);
+        let facing = if n.dot(view) < 0.0 { base } else { n };
+        let u = facing.dot(view).abs();
         if depth < settings.max_depth {
             if settings.reflections {
                 let (tint, amount) = s.reflection_at(u);
                 let w = tint * amount;
                 if (w * weight).element_sum() / 3.0 > MIN_WEIGHT {
-                    let r = dir - 2.0 * n.dot(dir) * n;
+                    let r = mirrored(dir, facing, base);
                     let from = h.point + outward * eps;
                     c += w * self.trace(from, r, settings, depth + 1, w * weight, medium);
                 }
@@ -465,7 +469,7 @@ impl RenderScene {
                     };
                     let ratio = medium.index / next.index;
                     let through = if settings.refraction && ratio != 1.0 {
-                        refract(dir, n, ratio)
+                        bent(dir, facing, base, ratio)
                     } else {
                         dir
                     };
@@ -731,6 +735,25 @@ fn opacity_over(chord: f32, own: f32, t: f32) -> f32 {
 
 fn is_volume(m: &Material) -> bool {
     m.flags & MARCHED != 0
+}
+
+/// Where `d` is mirrored to off the bumped normal `n` of a surface whose own normal (towards
+/// the viewer) is `base`. A bump that would send it under the surface is left out.
+fn mirrored(d: Vec3, n: Vec3, base: Vec3) -> Vec3 {
+    let off = |n: Vec3| d - 2.0 * n.dot(d) * n;
+    let r = off(n);
+    if r.dot(base) < 0.0 { off(base) } else { r }
+}
+
+/// The same for the ray bent into (or out of) the surface: a bump that would bring it back
+/// out on the viewer's side is left out.
+fn bent(d: Vec3, n: Vec3, base: Vec3, ratio: f32) -> Vec3 {
+    let through = refract(d, n, ratio);
+    if through.dot(base) > 0.0 {
+        refract(d, base, ratio)
+    } else {
+        through
+    }
 }
 
 /// `d` bent through a surface with normal `n` (facing back along `d`) at index ratio
@@ -1189,5 +1212,31 @@ mod tests {
             (with - expected).length() < 0.01 * without.length(),
             "{with} {expected}"
         );
+    }
+
+    #[test]
+    fn a_bump_never_sends_the_mirrored_ray_under_the_surface() {
+        let base = Vec3::Y;
+        let d = Vec3::new(1.0, -0.2, 0.0).normalize();
+        let flat = Vec3::new(d.x, -d.y, 0.0);
+        // A gentle bump tips the mirror; a steep one would send it below, so it's ignored.
+        let gentle = Vec3::new(-0.1, 1.0, 0.0).normalize();
+        assert!(mirrored(d, gentle, base).distance(flat) > 0.1);
+        assert!(mirrored(d, gentle, base).y > 0.0);
+        let steep = Vec3::new(0.6, 0.8, 0.0);
+        assert!((d - 2.0 * steep.dot(d) * steep).y < 0.0);
+        assert!((mirrored(d, steep, base) - flat).length() < 1e-6);
+    }
+
+    #[test]
+    fn a_bump_never_bends_the_ray_back_to_the_viewers_side() {
+        let base = Vec3::Y;
+        // A grazing ray into glass, bumped so far that it would leave again.
+        let d = Vec3::new(1.0, -0.1, 0.0).normalize();
+        let steep = Vec3::new(-0.6, -0.8, 0.0);
+        assert!(refract(d, steep, 1.0 / 1.5).y > 0.0);
+        assert_eq!(bent(d, steep, base, 1.0 / 1.5), refract(d, base, 1.0 / 1.5));
+        // Without a bump nothing changes.
+        assert_eq!(bent(d, base, base, 1.0 / 1.5), refract(d, base, 1.0 / 1.5));
     }
 }

@@ -30,6 +30,14 @@ For a ray that hits an object, Bryce:
    same way.
 6. Applies haze and fog along the ray (@0x594620, `sky.md`).
 
+A bump can tip the normal past the viewer. Then, and also when the mirrored ray would go
+under the surface or the bent ray would come back out, Bryce puts the surface's own normal
+(turned to the viewer) in place of the bumped one, for the ray and for the strength asked
+with it. Two render flags switch this on (0x10 mirroring, 0x20 bending); they were on in the
+Materials Lab (0x23bf) and in the three tutorial scenes read (0x3bf, 0x63bf, 0x23bf). Traced on
+the water of `CreatingObjects_Completed`: its mirrored rays are the flat mirror wherever the
+bumped normal faces away.
+
 So the three terms simply add: a glass sphere with diffusion still shows its diffuse colour
 under the transmitted light. Bryce clamps the final colour per channel.
 
