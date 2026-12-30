@@ -213,7 +213,7 @@ impl RenderScene {
         Matter { color, alpha }
     }
 
-    /// What the sun and the visible lamps bring to a point in a light volume: the colour they tint it
+    /// What the sun and the lamps bring to a point in a light volume: the colour they tint it
     /// (one after another, as Bryce does) and how brightly it shows.
     fn lit(&self, p: Vec3, settings: &Settings) -> (Vec3, f32) {
         let l = &self.lighting;
@@ -226,7 +226,7 @@ impl RenderScene {
             SUN_BEAM,
         );
         let lamps = self.lights.iter().filter_map(|light| {
-            let (dir, color, intensity, distance) = light.beam_at(p)?;
+            let (dir, color, intensity, distance) = light.at(p)?;
             Some((
                 dir,
                 color,
@@ -247,9 +247,9 @@ impl RenderScene {
             if settings.shadows && shadows {
                 let (shade, through) = self.shadow(p, dir, distance, settings);
                 amount = through;
-                if through > 0.0 {
-                    tint *= shade;
-                }
+                // A blocked lamp turns the sample black, though another lamp may still
+                // make it show: the dark between beams (traced on `VLX`).
+                tint *= if through > 0.0 { shade } else { Vec3::ZERO };
             }
             lit += intensity * amount * share;
         }
@@ -420,10 +420,10 @@ mod tests {
     }
 
     #[test]
-    fn light_volumes_show_the_lamps_and_cast_no_shadow() {
+    fn light_volumes_show_every_lamp_that_is_on_and_cast_no_shadow() {
         use glam::Mat4;
         use vybe_core::scene::{Dimming, Light, LightKind};
-        let scene = |beams: bool| {
+        let scene = |on: bool| {
             let mut o = Object::new("haze", Primitive::Sphere.mesh(), 10.0);
             o.source = Source::Primitive(Primitive::Sphere);
             o.position = Vec3::ZERO;
@@ -439,10 +439,11 @@ mod tests {
                 color: [1.0, 0.0, 0.0],
                 intensity: 20.0,
                 matrix: Mat4::IDENTITY,
-                visible: true,
+                visible: on,
                 dimming: Dimming::Linear,
                 casts_shadows: true,
-                glow: beams.then(Box::default),
+                // Not a visible lamp: there's no ball to see, but it lights the volume.
+                glow: None,
             });
             RenderScene::new(
                 &scene,
@@ -456,7 +457,7 @@ mod tests {
             s.matter(&s.objects[0], entry, -Vec3::Z, 20.0, &settings, true)
         };
         let (lit, unlit) = (march(&scene(true)), march(&scene(false)));
-        // The red lamp tints and brightens the haze; a lamp that isn't visible doesn't.
+        // The red lamp tints and brightens the haze; switched off it doesn't.
         assert!(lit.color.x > unlit.color.x + 0.1, "{}", lit.color);
         assert_eq!((lit.color.y, lit.color.z), (0.0, 0.0));
         assert!(lit.alpha > unlit.alpha, "{} {}", lit.alpha, unlit.alpha);
@@ -469,6 +470,53 @@ mod tests {
         assert!(inside.x > 0.0, "{inside}");
         let outside = s.around(Vec3::new(0.0, 0.0, 50.0), -Vec3::Z, &settings, black);
         assert_eq!(outside, black);
+    }
+
+    #[test]
+    fn a_blocked_lamp_turns_a_light_volume_black() {
+        use glam::Mat4;
+        use vybe_core::scene::{Dimming, Light, LightKind};
+        let lamp = |x: f32| Light {
+            name: "lamp".into(),
+            kind: LightKind::Point,
+            color: [1.0; 3],
+            intensity: 20.0,
+            matrix: Mat4::from_translation(Vec3::new(x, 0.0, 0.0)),
+            visible: true,
+            dimming: Dimming::None,
+            casts_shadows: true,
+            glow: None,
+        };
+        let march = |walled: bool| {
+            let mut o = Object::new("haze", Primitive::Sphere.mesh(), 10.0);
+            o.source = Source::Primitive(Primitive::Sphere);
+            o.position = Vec3::ZERO;
+            o.material.material.flags |= FLAG_BEAMS;
+            o.material.material.volume_density.value = 0.0;
+            let mut scene = Scene::default();
+            scene.add(o);
+            if walled {
+                // Between the haze and the lamp on the right only.
+                let mut wall = Object::new("wall", Primitive::Cube.mesh(), 40.0);
+                wall.position = Vec3::new(80.0, 0.0, 0.0);
+                scene.add(wall);
+            }
+            scene.default_ground = false;
+            scene.lights.extend([lamp(-200.0), lamp(200.0)]);
+            let rs = RenderScene::new(
+                &scene,
+                &|_, _| None,
+                std::sync::Arc::new(vybe_materials::Tables::fallback()),
+            );
+            let haze = &rs.objects[0];
+            let entry = Vec3::new(0.0, 0.0, 10.0);
+            rs.matter(haze, entry, -Vec3::Z, 20.0, &Settings::default(), true)
+        };
+        let (open, walled) = (march(false), march(true));
+        assert!(open.color.x > 0.1, "{}", open.color);
+        // The other lamp still makes it show, as black.
+        assert_eq!(walled.color, Vec3::ZERO);
+        assert!(walled.alpha > 0.1, "{}", walled.alpha);
     }
 
     #[test]

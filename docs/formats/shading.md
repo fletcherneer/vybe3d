@@ -274,9 +274,11 @@ shadow strength. The sum, at most 1, takes *a*'s place, and the step adds
 1 − (1 − sum)^(10·step). The colour is the diffuse colour multiplied by every light's colour in
 turn. A light volume casts no shadow.
 
-Two things differ from a plain reading of the code and are measured against the CD scene `VLX`:
-only visible lights (flag 0x200) make beams, and their beams dim as 1/(*d* + 1) even with the
-squared-falloff flag, which the same lamp does obey on surfaces. With them the render error goes
-from 53.9 to about 19; following the flags literally gives 74. vybe3d leaves out step 3. All
+Every light that is switched on (flag 0x100) counts, visible or not, the sun included, and
+each dims with distance as its own flags say. Traced on the CD scene `VLX`, sample by sample:
+its hidden second lamp makes the whole volume show, and the visible one's intensity falls
+with the square. A light that is blocked still multiplies the colour, by black: in `VLX` the
+dark between the beams is matter the second lamp makes opaque and the blocked first one makes
+black. vybe3d leaves out step 3. All
 three kinds of volume are sampled at Bryce's own places (below); spacing clouds evenly and
 finely instead loses the bands that fire and cloud presets count on. Light volumes (below) are the 0x400 mode. 

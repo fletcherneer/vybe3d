@@ -172,8 +172,6 @@ pub struct RenderScene {
 pub(crate) struct RenderLight {
     dimming: Dimming,
     pub(crate) casts_shadows: bool,
-    /// Shows beams in light volumes.
-    beams: bool,
     position: Vec3,
     color: Vec3,
     intensity: f32,
@@ -193,7 +191,6 @@ impl RenderLight {
             intensity: l.intensity,
             dimming: l.dimming,
             casts_shadows: l.casts_shadows,
-            beams: l.glow.is_some(),
             spot: match l.kind {
                 LightKind::Point => None,
                 LightKind::Spot { falloff } => Some((l.matrix.inverse(), falloff)),
@@ -205,21 +202,10 @@ impl RenderLight {
     /// after the spotlight's cone and distance falloff ([`Dimming`], @0x5e2680),
     /// and the distance. `None` where it doesn't shine.
     pub(crate) fn at(&self, p: Vec3) -> Option<(Vec3, Vec3, f32, f32)> {
-        self.shine(p, self.dimming)
+        self.shine(p)
     }
 
-    /// The same for a point in a light volume: only visible lamps show there, and their beams
-    /// dim linearly even where their light on surfaces falls off with the square (measured
-    /// against Bryce's render, `docs/formats/shading.md` "Volumes").
-    pub(crate) fn beam_at(&self, p: Vec3) -> Option<(Vec3, Vec3, f32, f32)> {
-        let dimming = match self.dimming {
-            Dimming::None => Dimming::None,
-            _ => Dimming::Linear,
-        };
-        self.beams.then(|| self.shine(p, dimming)).flatten()
-    }
-
-    fn shine(&self, p: Vec3, dimming: Dimming) -> Option<(Vec3, Vec3, f32, f32)> {
+    fn shine(&self, p: Vec3) -> Option<(Vec3, Vec3, f32, f32)> {
         let mut intensity = self.intensity;
         if let Some((to_local, falloff)) = self.spot {
             let q = to_local.transform_point3(p);
@@ -240,7 +226,7 @@ impl RenderLight {
         if distance <= 0.0 || intensity == 0.0 {
             return None;
         }
-        let left = dimming.at(distance / BRYCE_UNIT);
+        let left = self.dimming.at(distance / BRYCE_UNIT);
         Some((to / distance, self.color, intensity * left, distance))
     }
 }
@@ -826,21 +812,6 @@ mod tests {
             casts_shadows: true,
             glow: None,
         }
-    }
-
-    #[test]
-    fn only_visible_lamps_make_beams_and_those_dim_linearly() {
-        let mut l = light(LightKind::Point, Mat4::IDENTITY);
-        l.dimming = Dimming::Squared;
-        let below = Vec3::new(0.0, -3.0 * BRYCE_UNIT, 0.0);
-        let hidden = RenderLight::new(&l);
-        assert!(hidden.beam_at(below).is_none());
-        l.glow = Some(Box::default());
-        let shown = RenderLight::new(&l);
-        let on_surface = shown.at(below).unwrap().2;
-        let in_beam = shown.beam_at(below).unwrap().2;
-        assert!((on_surface - 10.0 / 16.0).abs() < 1e-4, "{on_surface}");
-        assert!((in_beam - 10.0 / 4.0).abs() < 1e-4, "{in_beam}");
     }
 
     #[test]
