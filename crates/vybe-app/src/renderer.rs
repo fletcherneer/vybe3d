@@ -26,6 +26,8 @@ const OBJECT_STRIDE: u64 = 512;
 
 /// Added to the wrap code of a mirrored picture (scene.wgsl).
 const PICTURE_MIRRORED: u32 = 16;
+/// Added when the picture covers only the near half of a sphere (scene.wgsl).
+const PICTURE_HALF: u32 = 32;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
@@ -170,7 +172,13 @@ fn object_uniform(d: &Draw) -> ObjectUniform {
             } else {
                 0
             };
-            [c.x, c.y, c.z, (p.frame.kind as u32 + mirrored) as f32]
+            let half = if p.frame.half { PICTURE_HALF } else { 0 };
+            [
+                c.x,
+                c.y,
+                c.z,
+                (p.frame.kind as u32 + mirrored + half) as f32,
+            ]
         }),
         picture_half: d.picture.as_ref().map_or([0.0; 4], |p| {
             let h = p.frame.inverse_half;
@@ -1261,6 +1269,38 @@ mod tests {
                 0.0
             ]
         );
+        // An Object Front picture covers only the front of a sphere: the shader is told.
+        let front = PictureFrame::new(
+            10,
+            [0.0; 3],
+            [0.0; 3],
+            Some(vybe_core::mesh::Primitive::Sphere),
+            (-glam::Vec3::ONE, glam::Vec3::ONE),
+            glam::Vec3::ONE,
+            false,
+        );
+        let mut picture = DrawPicture {
+            image: Arc::new(Preview {
+                width: 1,
+                height: 1,
+                rgb: vec![[0; 3]],
+                mask: vec![0],
+            }),
+            frame: front,
+            diffuse: true,
+            ambient: false,
+            transparency: false,
+        };
+        let code = |picture: &DrawPicture| {
+            object_uniform(&Draw {
+                picture: Some(picture.clone()),
+                ..plain_draw()
+            })
+            .picture_center[3]
+        };
+        assert_eq!(code(&picture), (4 + PICTURE_HALF) as f32);
+        picture.frame.half = false;
+        assert_eq!(code(&picture), 4.0);
     }
 
     fn plain_draw() -> Draw {

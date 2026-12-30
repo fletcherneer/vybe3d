@@ -329,6 +329,8 @@ fn mesh_vs(v: VIn) -> MeshOut {
 
 // Added to the wrap code when the picture is mirrored.
 const PICTURE_MIRRORED: u32 = 16u;
+// Added when the picture covers only the near half of a sphere (PictureFrame::half).
+const PICTURE_HALF: u32 = 32u;
 
 // Where object-space point p falls on the picture, u rightwards and v upwards, in images.
 // The same as PictureFrame::uv in vybe-render's mapping.rs.
@@ -336,6 +338,10 @@ fn picture_uv(p: vec3<f32>) -> vec2<f32> {
     let n = (p - obj.picture_center.xyz) * obj.picture_half.xyz;
     let code = u32(obj.picture_center.w + 0.5);
     let kind = code % PICTURE_MIRRORED;
+    let far = select(n.z < 0.0, n.y < 0.0, kind == 5u);
+    if (code >= PICTURE_HALF && far) {
+        return vec2<f32>(obj.picture_half.w, obj.picture.w) * obj.picture.xy - 0.5;
+    }
     let around = fract(atan2(n.x, n.z) / 6.2831853 + 0.75);
     // Kept inside the top and bottom edges (PICTURE_EDGE).
     let edge = 1.0 / 512.0;
@@ -359,7 +365,7 @@ fn picture_uv(p: vec3<f32>) -> vec2<f32> {
         uv = vec2<f32>(n.x, -n.z) * 0.5;
     }
     let at = (uv + vec2<f32>(obj.picture_half.w, obj.picture.w)) * obj.picture.xy;
-    if (code < PICTURE_MIRRORED) {
+    if ((code / PICTURE_MIRRORED) % 2u == 0u) {
         return at;
     }
     // Every other image turned over: 0 up to 1 and back (vybe_formats::texture::mirror).

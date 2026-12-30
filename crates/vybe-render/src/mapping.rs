@@ -181,6 +181,9 @@ pub struct PictureFrame {
     pub world: bool,
     /// Every other image is turned over.
     pub mirrored: bool,
+    /// An Object Top or Front picture on a sphere covers only the half towards it (upper,
+    /// front): the other half reads the single point the texture is moved by (@0x55f440).
+    pub half: bool,
 }
 
 /// Parametric pictures wrap the shape's surface; other mappings project from one side. The
@@ -249,6 +252,7 @@ impl PictureFrame {
             repeats,
             world,
             mirrored: false,
+            half: false,
         };
         if plane || is_world_mapping(mapping) {
             let kind = if plane || mapping == mode::WORLD_TOP {
@@ -286,10 +290,21 @@ impl PictureFrame {
                     repeats,
                     world: false,
                     mirrored: false,
+                    half: false,
                 }
             }
-            mode::OBJECT_TOP => projected(PictureWrap::Top, half.recip(), [0.5; 2], false),
-            mode::OBJECT_FRONT => projected(PictureWrap::Front, half.recip(), [0.5; 2], false),
+            mode::OBJECT_TOP | mode::OBJECT_FRONT => {
+                let kind = if mapping == mode::OBJECT_TOP {
+                    PictureWrap::Top
+                } else {
+                    PictureWrap::Front
+                };
+                Self {
+                    center: (min + max) * 0.5,
+                    half: shape == Some(Primitive::Sphere),
+                    ..projected(kind, half.recip(), [0.5; 2], false)
+                }
+            }
             // Object Space lays pictures on from above.
             _ => projected(PictureWrap::Top, half.recip(), [0.0; 2], false),
         }
@@ -334,6 +349,16 @@ impl PictureFrame {
         } else {
             (local - self.center) * self.inverse_half
         };
+        // The far half from the picture: below for Top, behind (Bryce's +z) for Front.
+        let far = match self.kind {
+            PictureWrap::Top => n.y < 0.0,
+            _ => n.z < 0.0,
+        };
+        if self.half && far {
+            // What `offset` holds, less the centring a projection adds.
+            let at = [0, 1].map(|i| f64::from(self.offset[i] * self.repeats[i] - 0.5));
+            return (at[0], at[1]);
+        }
         let (u, v) = match self.kind {
             PictureWrap::Front => (n.x * 0.5 + self.offset[0], n.y * 0.5 + self.offset[1]),
             PictureWrap::Top => (n.x * 0.5 + self.offset[0], -n.z * 0.5 + self.offset[1]),
@@ -677,5 +702,40 @@ mod tests {
         assert!(plain.tangents(p, p)[0].distance(Vec3::X) < 1e-3);
         assert!(turned.tangents(p, p)[0].distance(Vec3::NEG_X) < 1e-3);
         assert!(turned.tangents(p, p)[1].distance(Vec3::Y) < 1e-3);
+    }
+
+    #[test]
+    fn front_and_top_pictures_cover_only_that_half_of_a_sphere() {
+        let bounds = (Vec3::splat(-1.0), Vec3::splat(1.0));
+        let frame = |mapping, shape, shift| {
+            PictureFrame::new(
+                mapping,
+                [0.0; 3],
+                shift,
+                shape,
+                bounds,
+                Vec3::splat(20.0),
+                false,
+            )
+        };
+        let ball = Some(Primitive::Sphere);
+        // Bryce's front is vybe3d's +z.
+        let (front, back) = (Vec3::new(0.9, 0.2, 0.4), Vec3::new(0.9, 0.2, -0.4));
+        let f = frame(mode::OBJECT_FRONT, ball, [0.0; 3]);
+        assert!((f.uv(front, front).0 - 0.95).abs() < 1e-6);
+        assert_eq!(f.uv(back, back), (0.0, 0.0));
+        // The point it reads there moves with the texture.
+        let moved = frame(mode::OBJECT_FRONT, ball, [0.25, 0.5, 0.0]);
+        let (u, v) = moved.uv(back, back);
+        assert!((u - 0.25).abs() < 1e-6 && (v - 0.5).abs() < 1e-6, "{u} {v}");
+        // Top: the lower half.
+        let t = frame(mode::OBJECT_TOP, ball, [0.0; 3]);
+        let (above, below) = (Vec3::new(0.2, 0.4, 0.2), Vec3::new(0.2, -0.4, 0.2));
+        assert!(t.uv(above, above) != (0.0, 0.0));
+        assert_eq!(t.uv(below, below), (0.0, 0.0));
+        // Other shapes are covered all round, and so is a sphere in Object Space.
+        let cube = frame(mode::OBJECT_FRONT, Some(Primitive::Cube), [0.0; 3]);
+        assert!((cube.uv(back, back).0 - 0.95).abs() < 1e-6);
+        assert!(frame(mode::OBJECT, ball, [0.0; 3]).uv(below, below) != (0.0, 0.0));
     }
 }

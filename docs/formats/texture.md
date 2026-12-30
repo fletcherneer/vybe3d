@@ -288,7 +288,14 @@ times each way, moved by the base block's offset at 0x12c. Parametric and the ot
 (2, 3, 5, 6) wrap by shape: round spheres, cylinders, cones and the rest once around the y axis,
 starting a quarter turn from atan2(x, z) (Earth's continents), v from bottom to top; flat shapes
 from above. World Space projects along z with v turned over; Object Space from above; Object Top
-and Front span the object once. The layout on cube faces, and keeping v just inside the top and
+and Front span the object once.
+
+**Object Top and Front on a sphere cover half of it** (@0x55f440, modes 9 and 10). A point past
+the threshold (below it for Top; for Front, on Bryce's +z side of it) is not projected: the
+texture is read at (offset x, offset y, 1), skipping scale and mirroring. The threshold is the
+middle of the bounds for a sphere and their far edge for every other shape, so only spheres
+show it: the white crescent on the `Terrain Editor` presets (their gradient's top corner,
+traced). vybe3d does this for pictures; procedural textures don't have modes 9 and 10 yet. The layout on cube faces, and keeping v just inside the top and
 bottom edges, are vybe3d's own choices. Still off: where the beach ball's shell sits.
 
 ## Enumerations (from the editor UI resources in `prog/Data/dteditors.dat`, `menu` resources)
