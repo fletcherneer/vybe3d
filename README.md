@@ -56,8 +56,8 @@ What works today:
   Bryce's shading, appearing in tiles from the middle outwards: highlights, reflections, glass that bends light, see-through shadows and
   textured channels. Cloud, fire and smoke materials fill their object, solid-volume materials
   cut shapes out of it (the live view shows both as plain solids), and light-beam materials show shafts of light from the sun and lamps. Esc goes back to the live view. Tested against Bryce's own material previews
-  and close to most of them. Radial lights and spotlights from Bryce scenes light the render
-  (vybe3d can't add lights itself yet). Cloud layers use the sky's own cloud textures, and cast shadows where the sky says to. The sky, haze
+  and close to most of them. Radial lights and spotlights from Bryce scenes light the render,
+  textured gels on radial lights included (vybe3d can't add lights itself yet). Cloud layers use the sky's own cloud textures, and cast shadows where the sky says to. The sky, haze
   and fog follow Bryce's formulas, with its moon (using the
   picture from your CD) and the rings around the sun and moon. Stars, soft shadows and blurred
   reflections aren't done yet

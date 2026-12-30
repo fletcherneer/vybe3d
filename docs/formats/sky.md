@@ -210,12 +210,12 @@ agree for `Storm` at its saved time (other scenes not checked).
 
 1. v₂ = the texture at (u/2, w/2, H), v₃ = at (u, w, H/2) (without the 360.3 shift).
 2. colour = lerp(shade, lit, clamp(f² + v₂ − ½)), then lerp(body, that, clamp(2v₃ − 0.6)).
+   A texture with a bump output then lights the sheet: colour × clamp(1 + 2 n·s, 0.125, 1.5),
+   n the bump gradient of the v₃ read, taken as it is in the texture's space, and s towards
+   the sun. `old canyon`'s does (traced: its gradients match ours).
 3. colour × (1 − 0.15d − ½f).
 4. Thin cloud near the sun shines: lerp(colour, lit, clamp((1 − d)·f²)).
 5. It goes over what's behind by min(d, 1).
-
-Bryce also dims the colour by the texture's bump slope when the texture has a bump output; not
-implemented (`Storm`'s low cloud texture has none).
 
 ## The light on objects (@0x58ef90)
 The same routine that works out the sky's colours leaves on the sun object the light that

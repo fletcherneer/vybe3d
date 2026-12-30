@@ -117,9 +117,12 @@ Bits of the flags word at 0x110 say what an object does within its group: 0x08 p
 the group's positive members, and intersect members limit them to what's inside any one of them
 (Et eggs' shell pieces are a terrain intersected with seven scattered spheres); neutral
 members are left alone, and negative and intersect members aren't drawn. Positive members
-merge: a surface inside a fellow positive member isn't there (vybe3d drops only members that are
-wholly inside a sphere, cube or cylinder; partly overlapping ones are left as they are; the cones inside *syncro velo*'s
-glass sphere don't show in Bryce's render). Objects outside any
+merge: a surface inside a fellow positive member isn't there. That matters where the other
+member is see-through, so vybe3d merges with see-through spheres, cubes and cylinders: it drops
+a member wholly inside one, and trims the inside part off primitives that stick out (terrains
+and meshes are left whole). Evidence: the cones inside *syncro velo*'s glass sphere don't show
+in Bryce's render, nor does the floor inside *City Desert Dusk Landing*'s domes, and no ray
+Bryce lights lands on the middle of the panes through them. Objects outside any
 group never cut each other, and a loose negative or intersect object is just not drawn
 (`Kairock` has a positive cube and a negative terrain side by side; Bryce's render shows the
 cube whole). An infinite plane's Object Space textures are read at (point − plane position) / (20 × its
@@ -204,10 +207,18 @@ A sphere (radial) light is 0x340 bytes. A cone light (spotlight, writer @0x53c03
 1 and `ConL_eFallOff` (f64, object +0xb60) at 0x340. The CD's square lights (`C3dCubeLight`) have
 colour and intensity 0.
 
+A square light is a cube in its own space (±0.5, like the cube). Where it is a positive member of
+a group, its surface is part of the group's solid and Bryce draws it with its material (the
+additive panes around the domes of *City Desert Dusk Landing*). On its own it isn't seen (the
+64-unit one there, and *Techno City*'s four: Bryce never lights a ray on it).
+
 How they light a point (the light's vtable slot +0x1b4, used by the lighting routine
 @0x5e2680, see shading.md):
 - **Radial** (@0x59cf60): colour × the light object's own diffuse colour (or a texture sampled
-  around it when its material has flag 0x40, a gel), intensity as stored.
+  around it when its material has flag 0x40, a gel), intensity as stored. The gel is the material's
+  diffuse colour on a unit sphere in the light's own space, at the direction of the point being
+  lit; it draws the spokes on the ground inside *City Desert Dusk Landing*'s domes. vybe3d reads
+  gels on radial lights with a procedural texture.
 - **Spotlight** (@0x539bc0): the point is taken into the light's own space, where the cone has
   its apex at y = 1 and a base of radius 1 at y = −1 (so the object's scale shapes the cone).
   Above the apex, or more than atan(½) off the axis (cosine 0.894427), there's no light.
@@ -219,8 +230,8 @@ How they light a point (the light's vtable slot +0x1b4, used by the lighting rou
   Flag 0x800 turns the light's shadows off (the
 tests of bits 0x400, 0x800 and 0x80000000 in the lighting loops, e.g. @0x5e9f20).
 
-vybe3d renders radial lights and spotlights this way (gels, visible lights and square lights
-not yet).
+vybe3d renders radial lights and spotlights this way (gels, visible lights and light from square
+lights not yet).
 
 ### Animation tracks (`Obj_e*`, `Cam_e*`, …)
 Object channels (switch @0x571f30, names @0x629dc0): 0 unused, 1 `Obj_ePathT`, 2 `Obj_ePosition`,
@@ -257,7 +268,7 @@ A camera is an object (its matrices place it; it looks along its own +z axis) fo
 | 0x280 | u32 | – | version (1) |
 | 0x284 | 3 × f64 | `Cam_eCraOrient` | orientation angles (radians) |
 | 0x29c / 0x2a0 | u32 | – | two flags |
-| 0x2cc | f64 | `Cam_eBank` | bank |
+| 0x2cc | f64 | `Cam_eBank` | bank. The camera's matrices already hold it: vybe3d takes its roll from the up axis (−0.02 rad in `old canyon`, a tilt of up to 7 px) |
 | 0x2d4 | f64 | `Cam_eFOV` | field of view, radians (1.047 = 60° by default) |
 | 0x2dc / 0x2e4 | f64 | – | unknown (1.0 in every camera seen) |
 | 0x2ec / 0x2f4 | f64 | `Cam_ePanX` / `Cam_ePanY` | pan |

@@ -60,7 +60,7 @@ crates/
                Mesh, CD asset scan), assets (AssetCache: shared mesh cache, `safe_join`, library-relative
                Sources), br3 (Bryce scene → Scene + Camera: z flips (Bryce is left-handed), ×10 units,
                shear → Object.skew, diagonal FOV → vertical, `default_ground` off; terrains, meshes,
-               slabs as planes and point/spot lights come across, negative and intersecting objects cut their
+               slabs as planes, point/spot lights (with their gels) and grouped square lights come across, negative and intersecting objects cut their
                group's positive ones via csg (a cut face with a different material is its own object,
                linked as `file#id/cutter`); hidden objects and switched-off lights stay hidden, linked
                cameras are placed from their parent or path; the rest is skipped and listed; `read_model` gives one model
@@ -180,14 +180,14 @@ Every feature that is added, changed or removed comes with tests in the same cha
 - Material references are the lab's own picture of all 388 installed presets (`make bench
   ARGS="refs materials"`; docs/formats/preview.md).
 - Accuracy by `make bench` (score, docs/testing.md; not the older, lenient pixel figure): scenes
-  95.9 mean, 97.2 median (52 trusted; `Et eggs` is flagged, its Wine reference is the odd one out,
+  96.3 mean, 97.2 median (52 trusted; `Et eggs` is flagged, its Wine reference is the odd one out,
   docs/formats/scene.md), materials 99.5 (median 99.7), textures 100.0 (all 194). Texture
   references are the user's own Bryce's evaluator (`make bench ARGS="refs textures"`,
   re/texture-oracle): many CD thumbnails are older than their preset.
 - The bench samples as Bryce does (`vybe_render::adaptive`, docs/formats/shading.md "Sampling");
   with exact sample points, differences in fine grain (bumps, noise) show at full strength.
 - Goal (the maintainer's): every case at 95 or better. Don't loosen the metric to get there.
-  20 cases are under 95. Known gaps: `Busy Marble` (its colour depends on what Bryce evaluated
+  19 cases are under 95. Known gaps: `Busy Marble` (its colour depends on what Bryce evaluated
   before, docs/formats/texture.md), `Space Base Map II` 91, scenes `Et eggs`, `Storm` 92, `sulfur planet` 90.
   Cylinders, cones and tori are still traced as meshes (spheres are exact).
 - Reverse engineer before fitting: trace Bryce under Wine (`winedbg`, breakpoints in the

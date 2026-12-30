@@ -537,7 +537,7 @@ impl RenderScene {
         let l = &self.lighting;
         let sun = (l.sun_dir, l.sun_color, l.sun_intensity, f32::MAX, true);
         std::iter::once(sun).chain(self.lights.iter().filter_map(move |light| {
-            let (dir, color, intensity, distance) = light.at(p)?;
+            let (dir, color, intensity, distance) = self.lamp(light, p)?;
             Some((dir, color, intensity, distance, light.casts_shadows))
         }))
     }

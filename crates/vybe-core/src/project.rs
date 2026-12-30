@@ -44,7 +44,7 @@ const FORMAT: &str = "vybe3d project";
 /// 3 added infinite planes (`"kind": "plane"` sources), which older readers can't show.
 /// 4 added object skew (shear from scene files), `ground: false` and lights, which older
 /// readers would drop.
-const VERSION: u32 = 9;
+const VERSION: u32 = 10;
 
 const MANIFEST: &str = "manifest.json";
 const SCENE: &str = "scene.json";
@@ -104,6 +104,9 @@ struct LightDoc {
     /// A "visible light": the material the lamp's ball wears.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     glow: Option<Box<Material>>,
+    /// Version 10: a radial light's gel. Its textures are kept like an object's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gel: Option<Box<MaterialDoc>>,
 }
 
 impl From<&Light> for LightDoc {
@@ -127,6 +130,14 @@ impl From<&Light> for LightDoc {
             },
             shadows: l.casts_shadows,
             glow: l.glow.clone(),
+            gel: l.gel.as_deref().map(|m| {
+                let mut doc = MaterialDoc::from(m);
+                match &m.origin {
+                    Some(path) => doc.scene = Some(path.clone()),
+                    None => doc.textures = m.textures.clone(),
+                }
+                Box::new(doc)
+            }),
         }
     }
 }
@@ -163,6 +174,7 @@ impl LightDoc {
             dimming,
             casts_shadows: self.shadows,
             glow: self.glow,
+            gel: self.gel.map(|d| Box::new(ObjectMaterial::from(*d))),
         })
     }
 }
@@ -199,6 +211,9 @@ struct ObjectDoc {
     /// The object opens a hole in the ground.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     cuts_ground: bool,
+    /// Version 10: the primitive an embedded mesh was cut from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cut_from: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -375,6 +390,13 @@ pub struct CameraDoc {
     /// Version 4: lens shift; absent means none.
     #[serde(default, skip_serializing_if = "no_shift")]
     pub shift: [f32; 2],
+    /// Version 4: radians of roll; absent means level.
+    #[serde(default, skip_serializing_if = "level")]
+    pub roll: f32,
+}
+
+fn level(roll: &f32) -> bool {
+    *roll == 0.0
 }
 
 fn no_shift(s: &[f32; 2]) -> bool {
@@ -418,8 +440,13 @@ pub trait Assets {
 pub fn attach_scene_textures(scene: &mut Scene, assets: &mut dyn Assets) -> Vec<String> {
     let mut read: HashMap<String, Option<SceneTextures>> = HashMap::new();
     let mut missing = Vec::new();
-    for o in &mut scene.objects {
-        let Some(path) = o.material.origin.clone() else {
+    let materials = scene
+        .objects
+        .iter_mut()
+        .map(|o| &mut o.material)
+        .chain(scene.lights.iter_mut().filter_map(|l| l.gel.as_deref_mut()));
+    for material in materials {
+        let Some(path) = material.origin.clone() else {
             continue;
         };
         let found = read.entry(path.clone()).or_insert_with(|| {
@@ -430,7 +457,7 @@ pub fn attach_scene_textures(scene: &mut Scene, assets: &mut dyn Assets) -> Vec<
             found
         });
         if let Some(t) = found {
-            t.attach(&mut o.material);
+            t.attach(material);
         }
     }
     if let Some(sky) = &mut scene.sky
@@ -577,6 +604,7 @@ fn write_zip<W: Write + Seek>(w: W, project: &Project<'_>) -> Result<W> {
             visible: o.visible,
             locked: o.locked,
             cuts_ground: o.cuts_ground,
+            cut_from: o.cut_from.map(|p| p.name().into()),
             group: o.group.as_ref().map(|g| GroupDoc {
                 id: g.id,
                 name: g.name.clone(),
@@ -741,6 +769,7 @@ fn read_zip<R: Read + Seek>(r: R, assets: &mut dyn Assets) -> Result<Loaded> {
         o.visible = d.visible;
         o.locked = d.locked;
         o.cuts_ground = d.cuts_ground;
+        o.cut_from = d.cut_from.as_deref().and_then(Primitive::from_name);
         o.group = d.group.map(|g| Group {
             id: g.id,
             name: g.name,
@@ -1179,6 +1208,7 @@ mod tests {
         a.material.preview_color = Some([0.8, 0.6, 0.1]);
         a.locked = true;
         a.cuts_ground = true;
+        a.cut_from = Some(Primitive::Cube);
         let mut b = Object::new("Tree", Primitive::Cone.mesh(), 10.0);
         b.id = ObjectId(8);
         b.source = Source::Library("cd/OBJ Models/oldtree.obj".into());
@@ -1228,6 +1258,7 @@ mod tests {
                 target: [1.0, 2.0, 3.0],
                 fov_deg: 50.0,
                 shift: [0.0; 2],
+                roll: 0.0,
             }),
             thumbnail: thumb,
         };
@@ -1285,8 +1316,8 @@ mod tests {
                 (b.position, b.rotation, b.scale)
             );
             assert_eq!(
-                (&a.material, a.visible, a.locked, a.cuts_ground),
-                (&b.material, b.visible, b.locked, b.cuts_ground)
+                (&a.material, a.visible, a.locked, a.cuts_ground, a.cut_from),
+                (&b.material, b.visible, b.locked, b.cuts_ground, b.cut_from)
             );
         }
         // Embedded geometry survives exactly, and one stored mesh serves both users.
@@ -1355,6 +1386,7 @@ mod tests {
                 flags: 0x2004,
                 ..Default::default()
             })),
+            gel: None,
         };
         let point = Light {
             name: "Radial".into(),
@@ -1363,6 +1395,14 @@ mod tests {
             dimming: Dimming::Squared,
             casts_shadows: false,
             glow: None,
+            gel: Some(Box::new(ObjectMaterial {
+                material: Material {
+                    flags: 0x40,
+                    ..Default::default()
+                },
+                textures: vec![(3, Default::default())],
+                ..Default::default()
+            })),
             ..spot.clone()
         };
         sc.lights = vec![spot, point];
@@ -1542,7 +1582,7 @@ mod tests {
         assert_eq!(ball["material"]["preset"]["id"], 3);
         let m: Manifest =
             serde_json::from_slice(&read_entry(&mut zip, MANIFEST, MAX_JSON).unwrap()).unwrap();
-        assert_eq!(m.version, 9);
+        assert_eq!(m.version, 10);
     }
 
     #[test]

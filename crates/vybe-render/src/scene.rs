@@ -2,6 +2,7 @@
 //! one [`Bvh`], their materials and textures, the infinite planes (the ground among them), the
 //! sun and the sky.
 
+use crate::surface::{Surface, Textures};
 use std::sync::Arc;
 
 use glam::{Affine3A, Mat3, Mat4, Quat, Vec3};
@@ -163,6 +164,8 @@ pub struct RenderScene {
     pub lighting: Lighting,
     /// Lights besides the sun.
     pub(crate) lights: Vec<RenderLight>,
+    /// The balls the lights' gels are read on ([`RenderLight::gel`]); rays never meet them.
+    gels: Vec<RenderObject>,
     pub background: Background,
     tables: Arc<Tables>,
 }
@@ -177,6 +180,8 @@ pub(crate) struct RenderLight {
     intensity: f32,
     /// A spotlight: world to the light's own space, and its falloff towards the edge.
     spot: Option<(Mat4, f32)>,
+    /// Which of the scene's gels colours it.
+    gel: Option<usize>,
 }
 
 /// A spotlight's cone in its own space: apex at y = 1, base of radius 1 at y = −1, so its edge
@@ -195,6 +200,7 @@ impl RenderLight {
                 LightKind::Point => None,
                 LightKind::Spot { falloff } => Some((l.matrix.inverse(), falloff)),
             },
+            gel: None,
         }
     }
 
@@ -229,6 +235,39 @@ impl RenderLight {
         let left = self.dimming.at(distance / BRYCE_UNIT);
         Some((to / distance, self.color, intensity * left, distance))
     }
+}
+
+/// The ball a light's gel is read on: a unit sphere in the light's own space wearing its
+/// material. `None` for a light without one.
+fn gel_ball(l: &Light, lookup: TextureLookup) -> Option<RenderObject> {
+    let gel = l.gel.as_ref()?;
+    if !l.matrix.is_finite() || l.matrix.determinant().abs() < 1e-20 {
+        return None;
+    }
+    let (lo, hi) = (Vec3::NEG_ONE, Vec3::ONE);
+    let scale = l.matrix.to_scale_rotation_translation().0;
+    let textures = object_textures(
+        gel,
+        (lo, hi),
+        false,
+        (Some(Primitive::Sphere), scale),
+        lookup,
+    );
+    Some(RenderObject {
+        mesh: Primitive::Sphere.mesh(),
+        to_object: l.matrix.inverse(),
+        normal_matrix: Mat3::from_mat4(l.matrix.inverse().transpose()),
+        textures,
+        pictures: object_pictures(gel),
+        plane: false,
+        lamp: false,
+        cuts_ground: false,
+        shape: Some(Primitive::Sphere),
+        scale,
+        material: gel.material.clone(),
+        local_min: lo,
+        local_max: hi,
+    })
 }
 
 /// Finds the procedural texture `id` an object's material refers to (in its preset's library).
@@ -359,23 +398,14 @@ impl RenderScene {
                     &o.material,
                     (local_min, local_max),
                     false,
-                    (
-                        match o.source {
-                            Source::Primitive(p) => Some(p),
-                            _ => None,
-                        },
-                        o.scale,
-                    ),
+                    (o.primitive(), o.scale),
                     texture,
                 ),
                 pictures: object_pictures(&o.material),
                 plane: false,
                 lamp,
                 cuts_ground: o.cuts_ground,
-                shape: match o.source {
-                    Source::Primitive(p) => Some(p),
-                    _ => None,
-                },
+                shape: o.primitive(),
                 scale: o.scale,
                 material: o.material.material.clone(),
                 local_min,
@@ -389,6 +419,20 @@ impl RenderScene {
             },
             ..Default::default()
         };
+        let mut gels = Vec::new();
+        let lights = scene
+            .lights
+            .iter()
+            .filter(|l| l.visible)
+            .map(|l| {
+                let mut lit = RenderLight::new(l);
+                if let Some(gel) = gel_ball(l, texture) {
+                    lit.gel = Some(gels.len());
+                    gels.push(gel);
+                }
+                lit
+            })
+            .collect();
         Self {
             bvh: Bvh::build(triangles),
             sources,
@@ -402,12 +446,8 @@ impl RenderScene {
             planes,
             holes,
             lighting: Lighting::new(scene.sky.as_ref()),
-            lights: scene
-                .lights
-                .iter()
-                .filter(|l| l.visible)
-                .map(RenderLight::new)
-                .collect(),
+            lights,
+            gels,
             background: scene
                 .sky
                 .as_ref()
@@ -454,6 +494,29 @@ impl RenderScene {
             }
             crossings % 2 == 1
         })
+    }
+
+    /// [`RenderLight::at`], coloured by the light's gel: the diffuse colour of its material
+    /// where the ball around the light faces `p` (@0x59cf60).
+    pub(crate) fn lamp(&self, light: &RenderLight, p: Vec3) -> Option<(Vec3, Vec3, f32, f32)> {
+        let (dir, mut color, intensity, distance) = light.at(p)?;
+        if let Some(ball) = light.gel.and_then(|i| self.gels.get(i)) {
+            let from = ball.to_object.transform_point3(p).normalize_or(Vec3::Y);
+            let on_ball = ball.to_object.inverse().transform_point3(from);
+            let samples = self.sample_textures(ball, on_ball, -dir);
+            let lookup = |r: TextureRef| -> Option<Sample> {
+                samples.iter().find(|(t, _)| *t == r).map(|(_, s)| *s)
+            };
+            let (surface, _) = Surface::textured(
+                &ball.material,
+                &Textures {
+                    sample: &lookup,
+                    height: ball.height_at(from),
+                },
+            );
+            color *= surface.diffuse;
+        }
+        Some((dir, color, intensity, distance))
     }
 
     /// Every texture `object`'s material uses, evaluated at world point `p` with normal `n`.
@@ -811,7 +874,52 @@ mod tests {
             dimming: Dimming::Linear,
             casts_shadows: true,
             glow: None,
+            gel: None,
         }
+    }
+
+    #[test]
+    fn a_gel_colours_the_light_by_what_its_material_shows_there() {
+        let mut material = Material {
+            flags: 0x40,
+            ..Material::default()
+        };
+        material.diffuse_color.source = vybe_formats::material::Source::Column(0);
+        material.diffuse_color.textures[0] = Some(TextureRef::Picture(4));
+        let red = Picture {
+            texture: vybe_formats::picture::PictureTexture {
+                name: String::new(),
+                mapping: 0,
+                mirrored: false,
+                scale: [1.0; 3],
+                offset: [0.0; 3],
+                image: 0,
+            },
+            image: Arc::new(Preview {
+                width: 1,
+                height: 1,
+                rgb: vec![[255, 0, 0]],
+                mask: vec![255],
+            }),
+        };
+        let mut l = light(LightKind::Point, Mat4::from_scale(Vec3::splat(3.0)));
+        let mut scene = Scene::default();
+        let shone = |scene: &Scene| {
+            let built = RenderScene::new(scene, &|_, _| None, Arc::new(Tables::fallback()));
+            built.lamp(&built.lights[0], Vec3::X * 20.0).unwrap()
+        };
+        scene.lights = vec![l.clone()];
+        let bare = shone(&scene);
+        l.gel = Some(Box::new(ObjectMaterial {
+            material,
+            pictures: vec![(4, red)],
+            ..ObjectMaterial::default()
+        }));
+        scene.lights = vec![l];
+        let gelled = shone(&scene);
+        assert_eq!(gelled.1, bare.1 * Vec3::X);
+        // Only the colour changes: it shines as brightly, from the same place.
+        assert_eq!((gelled.0, gelled.2, gelled.3), (bare.0, bare.2, bare.3));
     }
 
     #[test]

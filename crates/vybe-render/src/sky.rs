@@ -153,7 +153,8 @@ struct CloudColors {
 }
 
 /// A colour the sun's height pulls towards, at its full strength when the sun is on the
-/// horizon: this lightness, and how fast the pull fades as the sun leaves it.
+/// horizon: this lightness, and how fast the pull fades as the sun leaves it (halvings per unit of
+/// the sun's height).
 const DUSK_LIGHTNESS: f64 = 0.51;
 const DUSK_FALLOFF: f32 = 14.426_95;
 /// How much of that pull the shade colour takes.
@@ -162,6 +163,10 @@ const SHADE_PULL: f32 = 0.75;
 /// `NIGHT_BODY` once it is well set.
 const BODY_GAIN: f32 = 3.0;
 const NIGHT_BODY: f32 = 0.625;
+/// How strongly the low sheet's bumps light and darken it, and between which factors.
+const CLOUD_BUMP: f32 = 2.0;
+const CLOUD_BUMP_MIN: f32 = 0.125;
+const CLOUD_BUMP_MAX: f32 = 1.5;
 /// The high sheet goes over from the sun's colour to the moon's as the sun sets this far.
 const MOONRISE: f32 = 0.25;
 
@@ -172,7 +177,7 @@ impl CloudColors {
         // A hue that turns from red through yellow as the sun rises (and from violet below).
         let hue = f64::from((255.0 + 150.0 * e) as i32 % 255) / 255.0;
         let dusk = v(hls(hue, DUSK_LIGHTNESS, 1.0));
-        let pull = (-DUSK_FALLOFF * e.abs()).exp();
+        let pull = (-DUSK_FALLOFF * e.abs()).exp2();
         let gain = if e > -(1.0 - NIGHT_BODY) / BODY_GAIN {
             1.0 + BODY_GAIN * e
         } else {
@@ -288,6 +293,14 @@ impl Clouds {
         ]
     }
 
+    /// How the low sheet's bumps light it: `gradient` (in the texture's space, which is
+    /// Bryce's) against the sun. 1 for a texture without bumps.
+    fn bump_shade(&self, gradient: [f64; 3]) -> f32 {
+        let [x, y, z] = gradient.map(|v| v as f32);
+        let lit = Vec3::new(x, y, -z).dot(self.sun_dir);
+        (1.0 + CLOUD_BUMP * lit).clamp(CLOUD_BUMP_MIN, CLOUD_BUMP_MAX)
+    }
+
     fn value(&self, texture: &TextureEval, p: [f64; 3]) -> f64 {
         texture.sample(&self.tables, p, &Env::default()).value
     }
@@ -357,10 +370,13 @@ impl Clouds {
             let glare = toward * toward;
             // Two more reads of the texture break the colour up.
             let edge = self.value(texture, [0.5 * u, 0.5 * w, slice]) as f32;
-            let body = self.value(texture, [u, w, 0.5 * slice]) as f32;
+            // The last read, whose bumps light the sheet.
+            let last = texture.sample(&self.tables, [u, w, 0.5 * slice], &Env::default());
+            let body = last.value as f32;
             let lit = (glare + edge - 0.5).clamp(0.0, 1.0);
             let mut color = colors.shade.lerp(colors.lit, lit);
             color = colors.body.lerp(color, (2.0 * body - 0.6).clamp(0.0, 1.0));
+            color *= self.bump_shade(last.gradient);
             color *= 1.0 - STRATUS_DARKENING * thick - 0.5 * toward;
             // Thin cloud near the sun shines with it.
             color = color.lerp(colors.lit, ((1.0 - thick) * glare).clamp(0.0, 1.0));
@@ -791,6 +807,47 @@ mod tests {
                 .clouds
                 .is_none()
         );
+    }
+
+    #[test]
+    fn the_sunset_tint_halves_as_the_sun_climbs() {
+        // A sun 1 / 14.43 up has half the pull of one on the horizon.
+        let colors = |height: f32| {
+            let mut sky = SceneSky::new(None, Sky::default(), None);
+            sky.sky.cumulus_color = Rgb([0.0; 3]);
+            sky.sun.direction = [
+                f64::from((1.0 - height * height).sqrt()),
+                height.into(),
+                0.0,
+            ];
+            CloudColors::new(&sky, Vec3::ONE)
+        };
+        let height = 1.0 / DUSK_FALLOFF;
+        let hue = f64::from((255.0 + 150.0 * height) as i32 % 255) / 255.0;
+        let dusk = v(hls(hue, DUSK_LIGHTNESS, 1.0));
+        let body = colors(height).body / (1.0 + BODY_GAIN * height);
+        assert!((body - dusk * 0.5).length() < 1e-4, "{body} {dusk}");
+    }
+
+    #[test]
+    fn a_cloud_texture_with_bumps_is_lit_by_the_sun() {
+        let mut sky = SceneSky::new(None, Sky::default(), None);
+        sky.sky.set(flag::CLOUDS, true);
+        sky.sky.set(flag::STRATUS, true);
+        sky.clouds[1] = Some(Texture {
+            components: vec![Default::default()],
+            ..Texture::default()
+        });
+        // Bryce's z runs the other way, so this sun is at its −0.8.
+        sky.sun.direction = [0.0, 0.6, -0.8];
+        let tables = Arc::new(Tables::fallback());
+        let mut clouds = Clouds::new(&sky, Vec3::ONE, &tables).unwrap();
+        clouds.sun_dir = Vec3::new(0.0, 0.6, 0.8);
+        assert_eq!(clouds.bump_shade([0.0; 3]), 1.0, "no bumps");
+        assert!((clouds.bump_shade([0.0, 0.1, 0.0]) - 1.12).abs() < 1e-6);
+        assert!((clouds.bump_shade([0.0, 0.0, 0.1]) - 0.84).abs() < 1e-6);
+        assert_eq!(clouds.bump_shade([0.0, 9.0, 0.0]), CLOUD_BUMP_MAX);
+        assert_eq!(clouds.bump_shade([0.0, -9.0, 0.0]), CLOUD_BUMP_MIN);
     }
 
     #[test]

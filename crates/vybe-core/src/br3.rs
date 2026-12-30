@@ -69,8 +69,18 @@ impl Opened {
                 o.source = Source::Library(format!("{rel}#{id}{cutter}"));
             }
         }
-        for o in &mut self.scene.objects {
-            let m = &mut o.material;
+        let materials = self
+            .scene
+            .objects
+            .iter_mut()
+            .map(|o| &mut o.material)
+            .chain(
+                self.scene
+                    .lights
+                    .iter_mut()
+                    .filter_map(|l| l.gel.as_deref_mut()),
+            );
+        for m in materials {
             if !m.textures.is_empty() || !m.pictures.is_empty() {
                 m.origin = Some(rel.clone());
             }
@@ -163,6 +173,22 @@ const INTERSECT: u32 = 0x20;
 /// The same word's bit for an object that isn't drawn (its children still are).
 const HIDDEN: u32 = 0x01;
 
+/// Whether a light's material colours its light by direction: it has textures, one of them
+/// procedural in its diffuse channel.
+fn is_gel(m: &vybe_formats::material::Material) -> bool {
+    m.flags & GEL_TEXTURED != 0
+        && m.diffuse_color
+            .textures
+            .iter()
+            .any(|t| matches!(t, Some(TextureRef::Procedural(_))))
+}
+
+/// The material flag that turns its textures on.
+const GEL_TEXTURED: u32 = 0x40;
+
+/// The light class that's drawn as a solid, `square light` in Bryce.
+const SQUARE_LIGHT: &str = "C3dCubeLight";
+
 /// An object with its place in the world, and what its group's negative and intersecting
 /// members cut from it.
 #[derive(Clone)]
@@ -172,6 +198,8 @@ struct Part<'a> {
     cuts: Vec<(Op, Part<'a>)>,
     /// The other positive members of its group that could swallow it, with their places.
     merged: Vec<(&'a bryce::Object, Matrix)>,
+    /// A positive member of a group, so part of its solid.
+    positive_member: bool,
 }
 
 /// Whether all of `obj` is inside `container`, a sphere, cube or cylinder. Only those are
@@ -217,6 +245,7 @@ fn parts(b: &bryce::Scene) -> Vec<Part<'_>> {
             world,
             cuts: Vec::new(),
             merged: Vec::new(),
+            positive_member: false,
         }];
         out.extend(group(&o.children, &bryce::compose(&o.placement, parent)));
         out
@@ -245,6 +274,7 @@ fn parts(b: &bryce::Scene) -> Vec<Part<'_>> {
             .into_iter()
             .map(|(cut, mut p)| {
                 if cut {
+                    p.positive_member = p.object.flags2 & POSITIVE != 0;
                     p.cuts.extend(cutters.iter().cloned());
                     let others = containers.iter().filter(|(o, _)| o.id != p.object.id);
                     p.merged.extend(others.copied());
@@ -291,8 +321,9 @@ impl<'a> Part<'a> {
             return (None, Vec::new());
         }
         if self.cuts.is_empty() {
-            return (Some(obj), Vec::new());
+            return (self.merge_away(obj), Vec::new());
         }
+        obj.cut_from = obj.primitive();
         let to_base = obj.matrix().inverse();
         let cutters: Vec<_> = self
             .cuts
@@ -314,7 +345,7 @@ impl<'a> Part<'a> {
         }
         let wanted: Vec<bool> = cutters.iter().map(|(_, o, _)| apart(o)).collect();
         let result = csg::cut_apart(&obj.mesh, &cuts, &wanted);
-        let faces = result
+        let faces: Vec<_> = result
             .faces
             .into_iter()
             .map(|(i, mesh)| {
@@ -325,11 +356,41 @@ impl<'a> Part<'a> {
                 (*source, face)
             })
             .collect();
-        let base = result.base.map(|mesh| {
+        let base = result.base.and_then(|mesh| {
             obj.mesh = mesh;
-            obj
+            self.merge_away(obj)
         });
+        let faces = faces
+            .into_iter()
+            .filter_map(|(source, face)| Some((source, self.merge_away(face)?)))
+            .collect();
         (base, faces)
+    }
+
+    /// `obj` without the parts inside the see-through positive members it merges with. Terrains
+    /// and imported meshes are left whole, as cutting them takes too long.
+    fn merge_away(&self, mut obj: Object) -> Option<Object> {
+        if matches!(self.object.kind, Kind::Terrain | Kind::Mesh) {
+            return Some(obj);
+        }
+        let to_base = obj.matrix().inverse();
+        let (lo, hi) = obj.bounds();
+        let cuts: Vec<_> = self
+            .merged
+            .iter()
+            .filter_map(|(o, m)| shape(o, m))
+            .filter(|c| {
+                let (a, b) = c.bounds();
+                lo.cmplt(b).all() && a.cmplt(hi).all()
+            })
+            .map(|c| (Op::Subtract, c.mesh.clone(), to_base * c.matrix()))
+            .collect();
+        if !cuts.is_empty() {
+            obj.cut_from = obj.primitive();
+            obj.mesh = csg::trim(&obj.mesh, &cuts)?;
+            obj.source = crate::scene::Source::Embedded;
+        }
+        Some(obj)
     }
 }
 
@@ -337,6 +398,7 @@ impl<'a> Part<'a> {
 fn shape(o: &bryce::Object, m: &Matrix) -> Option<Object> {
     let primitive = match &o.kind {
         Kind::Cube => Primitive::Cube,
+        Kind::Light(c) if c == SQUARE_LIGHT => Primitive::Cube,
         Kind::Sphere => Primitive::Sphere,
         Kind::Cone => Primitive::Cone,
         Kind::Cylinder => Primitive::Cylinder,
@@ -375,7 +437,7 @@ fn shape(o: &bryce::Object, m: &Matrix) -> Option<Object> {
         }
     };
     place(&mut obj, m);
-    if o.kind == Kind::Cube {
+    if primitive == Primitive::Cube {
         obj.scale *= CUBE_SIZE;
     }
     Some(obj)
@@ -519,7 +581,7 @@ fn convert(b: &bryce::Scene, parts: Vec<Part>, mut scene: Scene) -> Opened {
             | Kind::Pyramid
             | Kind::Disc
             | Kind::Square => {}
-            Kind::Light(class) => {
+            Kind::Light(class) if class != SQUARE_LIGHT => {
                 let kind = match (class.as_str(), &o.light) {
                     ("C3dSphereLight", Some(_)) => LightKind::Point,
                     ("C3dConeLight", Some(l)) => LightKind::Spot {
@@ -532,13 +594,21 @@ fn convert(b: &bryce::Scene, parts: Vec<Part>, mut scene: Scene) -> Opened {
                 };
                 let l = o.light.as_ref().expect("matched above");
                 // Bryce tints the light by its object's diffuse colour (when it has no gel).
+                // A radial light with a textured material shines the texture instead (a gel).
+                let gel = (kind == LightKind::Point)
+                    .then(|| material(b, o))
+                    .flatten()
+                    .filter(|m| is_gel(&m.material))
+                    .map(Box::new);
                 let tint = b
                     .material(o.material.unwrap_or(0))
+                    .filter(|_| gel.is_none())
                     .map_or([1.0; 3], |m| m.diffuse_color.color.0);
                 scene.lights.push(Light {
                     name: o.name.clone(),
                     kind,
                     color: std::array::from_fn(|i| l.color.0[i] * tint[i]),
+                    gel,
                     intensity: l.intensity as f32,
                     matrix: world_matrix(&m),
                     visible: o.flags2 & vybe_formats::sky::LIGHT_ON != 0,
@@ -551,6 +621,17 @@ fn convert(b: &bryce::Scene, parts: Vec<Part>, mut scene: Scene) -> Opened {
                 });
                 continue;
             }
+            // A square light in a group is part of the group's solid, and drawn as a cube in
+            // its own material; on its own it isn't seen. The CD's give no light (colour and
+            // intensity 0); one that would isn't lit from yet.
+            Kind::Light(_) => {
+                if o.light.as_ref().is_some_and(|l| l.intensity > 0.0) {
+                    skipped.push((o.name.clone(), "square lights give no light yet"));
+                }
+                if !part.positive_member {
+                    continue;
+                }
+            }
             Kind::Other(_) => {
                 skipped.push((o.name.clone(), "unknown kind of object"));
                 continue;
@@ -558,7 +639,12 @@ fn convert(b: &bryce::Scene, parts: Vec<Part>, mut scene: Scene) -> Opened {
         };
         let (base, faces) = part.cut_apart(&|c| wears_its_own(b, o, c));
         // Shapes with geometry of their own are read back from the file by id.
-        let own = !part.cuts.is_empty() || matches!(o.kind, Kind::Terrain | Kind::Mesh);
+        // (A reshaped torus is embedded too, but is kept in the project as it is.)
+        let merged = !part.merged.is_empty()
+            && base
+                .as_ref()
+                .is_some_and(|b| b.source == crate::scene::Source::Embedded);
+        let own = merged || !part.cuts.is_empty() || matches!(o.kind, Kind::Terrain | Kind::Mesh);
         let base = base.map(|obj| (o, obj, own.then_some((o.id, None))));
         let faces = faces
             .into_iter()
@@ -874,7 +960,17 @@ pub fn camera(c: &bryce::Camera, aspect: f32) -> Camera {
     let vertical = 2.0 * (half_width / aspect).atan();
     // Pan moves the picture by that fraction of its width to the right and of its height down.
     let shift = Vec2::new(-2.0 * c.pan[0] as f32, 2.0 * c.pan[1] as f32);
+    // The bank shows in the camera's up axis: how far that leans from upright, seen along the
+    // view. Looking straight up or down there's no upright to lean from.
+    let right = forward.cross(Vec3::Y).normalize_or_zero();
+    let up = point(c.up());
+    let roll = up.dot(right).atan2(up.dot(right.cross(forward)));
     Camera {
+        roll: if right != Vec3::ZERO && roll.is_finite() {
+            roll
+        } else {
+            0.0
+        },
         shift: if shift.is_finite() { shift } else { Vec2::ZERO },
         yaw,
         pitch: pitch.clamp(Camera::MIN_PITCH, Camera::MAX_PITCH),
@@ -889,6 +985,7 @@ pub fn camera(c: &bryce::Camera, aspect: f32) -> Camera {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use glam::Vec3Swizzles;
 
     fn close(a: Mat3, b: Mat3) -> bool {
         (a - b).to_cols_array().iter().all(|d| d.abs() < 1e-4)
@@ -1153,6 +1250,17 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn a_banked_camera_keeps_its_roll() {
+        let mut b = bryce_camera([0.0, 10.0, -20.0], Vec3::Z, 1.0);
+        assert!(camera(&b, 4.0 / 3.0).roll.abs() < 1e-6);
+        // Bryce's bank of −0.02: the camera's own space is turned before it is placed.
+        let (s, c) = 0.02f64.sin_cos();
+        b.body.origin = [[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0], [0.0; 3]];
+        let roll = camera(&b, 4.0 / 3.0).roll;
+        assert!((roll + 0.02).abs() < 1e-4, "{roll}");
     }
 
     #[test]
@@ -1599,5 +1707,87 @@ mod tests {
         // Seen through glass the cube inside is gone; inside something solid it's left be.
         assert_eq!(shapes(1.0), 1);
         assert_eq!(shapes(0.0), 2);
+    }
+
+    #[test]
+    fn a_member_partly_inside_see_through_glass_loses_that_part() {
+        // A thin pane through a glass ball, its corners sticking out.
+        let pane = |transparency: f32| {
+            let mut glass = member(Kind::Sphere, POSITIVE, [1.0; 3], [0.0; 3]);
+            (glass.id, glass.material) = (1, Some(9));
+            let mut pane = member(Kind::Cube, POSITIVE, [2.0, 0.1, 2.0], [0.0; 3]);
+            pane.id = 2;
+            let mut group = member(Kind::Group, 0, [1.0; 3], [0.0; 3]);
+            group.children = vec![glass, pane];
+            let mut doc = document(vec![group]);
+            let mut mat = vybe_formats::material::Material::default();
+            mat.transparency.value = transparency;
+            doc.materials = vec![(9, mat)];
+            open(&doc).scene.objects.remove(1)
+        };
+        let (whole, cut) = (pane(0.0), pane(1.0));
+        assert!(matches!(whole.source, Source::Primitive(_)));
+        assert_eq!(cut.source, Source::Embedded);
+        // Its textures still wrap it as the cube it was.
+        assert_eq!(cut.primitive(), Some(Primitive::Cube));
+        // Nothing of it is left at the middle, and the corners stay.
+        let nearest = |o: &Object| {
+            let m = o.matrix();
+            o.mesh
+                .positions
+                .iter()
+                .map(|p| m.transform_point3(*p).xz().length())
+                .fold(f32::MAX, f32::min)
+        };
+        assert!(nearest(&cut) > 0.9 * UNIT, "{}", nearest(&cut));
+        assert_eq!(cut.bounds(), whole.bounds());
+    }
+
+    #[test]
+    fn a_radial_light_with_a_textured_material_has_a_gel() {
+        let lit = |flags: u32| {
+            let mut lamp = member(Kind::Light("C3dSphereLight".into()), 0, [1.0; 3], [0.0; 3]);
+            lamp.material = Some(9);
+            lamp.light = Some(bryce::LightBlock {
+                color: vybe_formats::Rgb([1.0, 1.0, 1.0]),
+                intensity: 2.0,
+                cone_falloff: None,
+            });
+            let mut doc = document(vec![lamp]);
+            let mut mat = vybe_formats::material::Material {
+                flags,
+                ..Default::default()
+            };
+            mat.diffuse_color.color = vybe_formats::Rgb([0.0, 1.0, 0.0]);
+            mat.diffuse_color.textures[0] = Some(TextureRef::Procedural(3));
+            doc.materials = vec![(9, mat)];
+            doc.textures = vec![(3, Default::default())];
+            open(&doc).scene.lights.remove(0)
+        };
+        // With its textures on, the texture colours the light, not the material's colour.
+        let gelled = lit(GEL_TEXTURED);
+        assert_eq!(gelled.color, [1.0; 3]);
+        assert!(gelled.gel.is_some_and(|g| g.texture(3).is_some()));
+        let plain = lit(0);
+        assert_eq!(plain.color, [0.0, 1.0, 0.0]);
+        assert!(plain.gel.is_none());
+    }
+
+    #[test]
+    fn a_square_light_is_only_seen_as_part_of_a_group() {
+        let light = member(
+            Kind::Light(SQUARE_LIGHT.into()),
+            POSITIVE,
+            [2.0; 3],
+            [0.0; 3],
+        );
+        let alone = open(&document(vec![light.clone()]));
+        assert!(alone.scene.objects.is_empty() && alone.scene.lights.is_empty());
+        assert!(alone.skipped.is_empty(), "{:?}", alone.skipped);
+        let mut group = member(Kind::Group, 0, [1.0; 3], [0.0; 3]);
+        group.children = vec![light];
+        let grouped = open(&document(vec![group]));
+        assert_eq!(grouped.scene.objects.len(), 1);
+        assert!((grouped.scene.objects[0].bounds().1.x - UNIT).abs() < 1e-3);
     }
 }

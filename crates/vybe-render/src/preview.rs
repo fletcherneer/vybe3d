@@ -90,6 +90,7 @@ pub fn build(
         target: Vec3::new(0.0, EYE_HEIGHT * BRYCE_UNIT, 0.0),
         fov_deg: FOV_DEG,
         shift: Default::default(),
+        roll: 0.0,
     };
     let ground = Material {
         diffuse_color: ColorChannel {

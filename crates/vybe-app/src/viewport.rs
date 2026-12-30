@@ -141,10 +141,7 @@ impl Grab {
 fn draw_picture(o: &vybe_core::scene::Object) -> Option<renderer::DrawPicture> {
     let u = o.material.picture_use()?;
     let t = &u.picture.texture;
-    let shape = match o.source {
-        vybe_core::scene::Source::Primitive(p) => Some(p),
-        _ => None,
-    };
+    let shape = o.primitive();
     let frame = PictureFrame::new(
         t.mapping,
         t.scale,
@@ -235,7 +232,7 @@ impl App {
         let aim = fwd + right * (c.shift.x * tan * aspect) + up * (c.shift.y * tan);
         let view_proj = Mat4::from_translation(-c.shift.extend(0.0))
             * proj::perspective_infinite_reverse(c.fov_deg.to_radians(), aspect, NEAR_PLANE)
-            * look_at_mat4(pos, c.target, Vec3::Y);
+            * look_at_mat4(pos, c.target, up);
         let v4 = |v: Vec3, w: f32| [v.x, v.y, v.z, w];
         let sd = self.sun_dir();
         let mut g = renderer::Globals {

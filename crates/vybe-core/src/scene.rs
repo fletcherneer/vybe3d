@@ -184,6 +184,8 @@ pub struct Object {
     /// Bryce's "negative" against the ground: the ray tracer opens the ground where this
     /// object is, and shows only what of it lies below, as the walls of the hole.
     pub cuts_ground: bool,
+    /// The primitive an embedded mesh was cut from: textures still wrap it as one.
+    pub cut_from: Option<Primitive>,
 }
 
 /// What the parts of one model share.
@@ -208,10 +210,19 @@ impl PartialEq for Object {
             && self.locked == o.locked
             && self.group == o.group
             && self.cuts_ground == o.cuts_ground
+            && self.cut_from == o.cut_from
     }
 }
 
 impl Object {
+    /// The primitive the object is, or was cut from.
+    pub fn primitive(&self) -> Option<Primitive> {
+        match self.source {
+            Source::Primitive(p) => Some(p),
+            _ => self.cut_from,
+        }
+    }
+
     pub fn new(name: impl Into<String>, mesh: Arc<Mesh>, size: f32) -> Self {
         let material = ObjectMaterial::for_mesh(&mesh.colors);
         let mut o = Self {
@@ -228,6 +239,7 @@ impl Object {
             locked: false,
             group: None,
             cuts_ground: false,
+            cut_from: None,
         };
         o.drop_to_ground();
         o
@@ -257,6 +269,7 @@ impl Object {
             locked: false,
             group: None,
             cuts_ground: false,
+            cut_from: None,
         }
     }
 
@@ -366,6 +379,9 @@ pub struct Light {
     /// Bryce's "visible light": the lamp is also a ball in the picture, wearing this material
     /// (a glowing surface or a volume), and its beams show in light volumes.
     pub glow: Option<Box<Material>>,
+    /// A radial light's gel: a textured material whose diffuse colour, read on a ball around
+    /// the light, is what it shines in each direction, in place of [`Light::color`]'s tint.
+    pub gel: Option<Box<ObjectMaterial>>,
 }
 
 /// How a light weakens over a distance of `d` Bryce units.
@@ -898,6 +914,7 @@ mod tests {
             dimming: Dimming::Linear,
             casts_shadows: true,
             glow: None,
+            gel: None,
         };
         assert!(lamp.shape().is_none(), "not a visible light");
         lamp.glow = Some(Box::default());

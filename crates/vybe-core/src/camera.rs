@@ -18,6 +18,9 @@ pub struct Camera {
     /// device coordinates (2 = the whole width or height), so verticals stay parallel. Bryce's
     /// camera pan.
     pub shift: Vec2,
+    /// Radians the camera leans to the right around its view, so the picture turns the other
+    /// way. Bryce's camera bank.
+    pub roll: f32,
 }
 
 impl Default for Camera {
@@ -29,6 +32,7 @@ impl Default for Camera {
             target: Vec3::new(0.0, 8.0, 0.0),
             fov_deg: 55.0,
             shift: Vec2::ZERO,
+            roll: 0.0,
         }
     }
 }
@@ -75,8 +79,9 @@ impl Camera {
     /// Slides the target over the ground: `right` across the view and `forward` away from the
     /// camera, level whatever its tilt, in world units.
     pub fn pan(&mut self, right: f32, forward: f32) {
-        let (_, r, _) = self.basis();
-        // Right is always level, so this is the way the camera faces, flattened.
+        // Level right, whatever the roll: so this is the way the camera faces, flattened.
+        let (sy, cy) = self.yaw.sin_cos();
+        let r = Vec3::new(cy, 0.0, -sy);
         self.target += r * right + Vec3::Y.cross(r) * forward;
     }
 
@@ -97,7 +102,9 @@ impl Camera {
     pub fn basis(&self) -> (Vec3, Vec3, Vec3) {
         let fwd = (self.target - self.position()).normalize_or(Vec3::NEG_Z);
         let right = fwd.cross(Vec3::Y).normalize_or(Vec3::X);
-        (fwd, right, right.cross(fwd))
+        let up = right.cross(fwd);
+        let (s, c) = self.roll.sin_cos();
+        (fwd, right * c - up * s, up * c + right * s)
     }
 
     /// World-space ray (origin, unit direction) through a point of the image, given in
@@ -113,8 +120,9 @@ impl Camera {
 
     /// Aims at the centre of the box `lo..hi` from far enough away to see all of it.
     pub fn frame_bounds(&mut self, lo: Vec3, hi: Vec3) {
-        // Centred: a shifted window could miss what's being framed.
+        // Centred and level: a shifted or tilted window could miss what's being framed.
         self.shift = Vec2::ZERO;
+        self.roll = 0.0;
         self.target = (lo + hi) * 0.5;
         let r = ((hi - lo).length() * 0.5).max(1.0);
         let fit = r / (self.fov_deg.to_radians() * 0.5).sin() * Self::FRAME_MARGIN;
@@ -128,6 +136,7 @@ impl Camera {
             self.yaw = (-dir.x).atan2(-dir.z);
         }
         self.pitch = 0.0;
+        self.roll = 0.0;
     }
 
     /// Where new objects go: under the view's centre, on the ground.
@@ -143,6 +152,7 @@ impl Camera {
             target: self.target.to_array(),
             fov_deg: self.fov_deg,
             shift: self.shift.to_array(),
+            roll: self.roll,
         }
     }
 
@@ -157,6 +167,7 @@ impl Camera {
             target: Vec3::from_array(c.target.map(|v| finite(v, 0.0))),
             fov_deg: finite(c.fov_deg, d.fov_deg).clamp(Self::MIN_FOV, Self::MAX_FOV),
             shift: Vec2::from_array(c.shift.map(|v| finite(v, 0.0))),
+            roll: finite(c.roll, 0.0),
         }
     }
 }
@@ -193,6 +204,29 @@ mod tests {
         let mut framed = c;
         framed.frame_bounds(Vec3::ZERO, Vec3::ONE);
         assert_eq!(framed.shift, Vec2::ZERO);
+    }
+
+    #[test]
+    fn a_rolled_camera_leans_around_its_view() {
+        let level = Camera::default();
+        let c = Camera { roll: 0.1, ..level };
+        let ((f, r, u), (lf, lr, lu)) = (c.basis(), level.basis());
+        assert_eq!(f, lf);
+        // Its up leans to the right, its right dips, and the three stay square.
+        assert!(u.dot(lr) > 0.09 && r.dot(lu) < -0.09, "{u} {r}");
+        assert!(r.dot(u).abs() < 1e-6 && (r.length() - 1.0).abs() < 1e-6);
+        // So what was level on the right of the picture now shows higher up.
+        assert!(c.ray(0.5, 0.0, 1.0).1.y < level.ray(0.5, 0.0, 1.0).1.y);
+        // Sliding over the ground stays level.
+        let mut moved = c;
+        moved.pan(10.0, 0.0);
+        assert_eq!(moved.target.y, c.target.y);
+        // Projects keep it, older ones have none, and framing levels the camera.
+        assert_eq!(Camera::from_doc(&c.to_doc()).roll, 0.1);
+        assert_eq!(Camera::from_doc(&level.to_doc()).roll, 0.0);
+        let mut framed = c;
+        framed.frame_bounds(Vec3::ZERO, Vec3::ONE);
+        assert_eq!(framed.roll, 0.0);
     }
 
     #[test]
@@ -239,6 +273,7 @@ mod tests {
             target: Vec3::new(1.0, 2.0, 3.0),
             fov_deg: 40.0,
             shift: Vec2::new(0.25, -0.5),
+            roll: -0.02,
         };
         assert_eq!(Camera::from_doc(&c.to_doc()), c);
         let bad = CameraDoc {
@@ -248,6 +283,7 @@ mod tests {
             target: [f32::NAN, 1.0, 2.0],
             fov_deg: 1.0,
             shift: [f32::NAN, 0.5],
+            roll: f32::NAN,
         };
         let c = Camera::from_doc(&bad);
         assert_eq!(c.yaw, Camera::default().yaw);
@@ -256,6 +292,7 @@ mod tests {
         assert_eq!(c.target, Vec3::new(0.0, 1.0, 2.0));
         assert_eq!(c.fov_deg, Camera::MIN_FOV);
         assert_eq!(c.shift, Vec2::new(0.0, 0.5));
+        assert_eq!(c.roll, 0.0);
     }
 
     #[test]

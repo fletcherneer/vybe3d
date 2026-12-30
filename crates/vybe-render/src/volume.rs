@@ -226,7 +226,7 @@ impl RenderScene {
             SUN_BEAM,
         );
         let lamps = self.lights.iter().filter_map(|light| {
-            let (dir, color, intensity, distance) = light.at(p)?;
+            let (dir, color, intensity, distance) = self.lamp(light, p)?;
             Some((
                 dir,
                 color,
@@ -444,6 +444,7 @@ mod tests {
                 casts_shadows: true,
                 // Not a visible lamp: there's no ball to see, but it lights the volume.
                 glow: None,
+                gel: None,
             });
             RenderScene::new(
                 &scene,
@@ -486,6 +487,7 @@ mod tests {
             dimming: Dimming::None,
             casts_shadows: true,
             glow: None,
+            gel: None,
         };
         let march = |walled: bool| {
             let mut o = Object::new("haze", Primitive::Sphere.mesh(), 10.0);
