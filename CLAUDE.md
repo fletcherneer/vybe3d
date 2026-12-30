@@ -188,7 +188,7 @@ Every feature that is added, changed or removed comes with tests in the same cha
   with exact sample points, differences in fine grain (bumps, noise) show at full strength.
 - Goal (the maintainer's): every case at 95 or better. Don't loosen the metric to get there.
   Known gaps: fine bump grain (`Grassy Peaks II`, `Terrain Texture`), `Alien Cherries` 94,
-  `City Lights Map II`, `Busy Marble`, scenes `Et eggs`, `Storm` 92, `sulfur planet` 90 (glints on its bumpy cloud plane).
+  `City Lights Map II`, `Busy Marble`, scenes `Et eggs`, `Storm` 92, `sulfur planet` 90 (cause not traced).
 - Reverse engineer before fitting: trace Bryce under Wine (`winedbg`, breakpoints in the
   renderer) and compare values at the same points; that found every recent fix.
 - Not done: stars, 3DS/3DMF import, CI.

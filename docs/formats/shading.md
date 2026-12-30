@@ -104,11 +104,10 @@ intensity *I* at the point, unit vector **l** towards it:
   surface): the shadow test gives a colour **S** and amount *s* (1 = unblocked). With *k* the
   shadow strength, the light becomes *I*·(*s* + (1 − *k*)(1 − *s*)) and **L**·(**S** +
   (1 − *k*)(1 − **S**)). *k* = 0 skips the test; at *k* = 1 the shadow is complete.
-  The routine reads 1 − *k* from its scene record and skips the test when that is 1. It is the
-  sky's stored value (0x1a0) as it stands, so *k* = 1 − stored, for the sun and lamps alike.
-  Evidence: read this way 33 of the 53 compared CD scenes (stored 0.1) get Bryce's shadows, and
-  `statue` (stored 0) shows both its spotlights' shadows; read the other way, the median render
-  error is worse (19.9 against 19.4).
+  A plane lit through itself is not shadowed by itself as well (traced on `sulfur planet`'s
+  cloud plane, lit from above and seen from below: the sun arrives times the transparency
+  only). Open: whether closed shapes do the same. Applying it to them moves material previews
+  both ways (about a dozen up to 0.9 better, five up to 1.0 worse), so it needs a trace.
 - **Diffuse** = **D** · diffusion · *c*.
 - **Specular**, per colour channel *i*: with the mirror of **l**, r = 2*c*n − l, and the view
   vector v, *e*ᵢ = 255·(1 − haloᵢ) and the term is max(r·v, 0)^*e*ᵢ. It is multiplied by the

@@ -415,7 +415,15 @@ impl RenderScene {
         } else {
             Vec3::ZERO
         };
-        c += self.light(&s, h.point + outward * eps, n, view, settings);
+        // A plane lit through itself isn't shadowed by itself too: its shadow test starts on
+        // the far side. (Traced for planes only.)
+        let front = h.point + outward * eps;
+        let behind = if h.object.is_some_and(|o| o.plane) {
+            h.point - outward * clearance(&h)
+        } else {
+            front
+        };
+        c += self.light(&s, [front, behind], outward, n, view, settings);
         let u = n.dot(view).abs();
         if depth < settings.max_depth {
             if settings.reflections {
@@ -479,11 +487,14 @@ impl RenderScene {
     }
 
     /// Bryce's lighting at a point (@0x5e2680): the sun and the other lights, then ambient and
-    /// sky light. `n` faces the viewer, `v` points to it; `p` is already lifted off the surface.
+    /// sky light. `n` faces the viewer, `v` points to it. The shadow test starts at `p`, the
+    /// hit point lifted off the surface towards the viewer (`outward`), or at `behind` for a
+    /// light on the other side.
     pub(crate) fn light(
         &self,
         s: &Surface,
-        p: Vec3,
+        [p, behind]: [Vec3; 2],
+        outward: Vec3,
         n: Vec3,
         v: Vec3,
         settings: &Settings,
@@ -496,7 +507,8 @@ impl RenderScene {
                     shadows: settings.shadows && shadows,
                     ..*settings
                 };
-                c += self.light_from(s, p, n, v, &settings, dir, color, intensity, distance);
+                let from = if outward.dot(dir) < 0.0 { behind } else { p };
+                c += self.light_from(s, from, n, v, &settings, dir, color, intensity, distance);
             }
         }
         c += l.ambient * s.ambient * s.ambience;
@@ -1104,5 +1116,27 @@ mod tests {
         let g = Vec3::new(0.9, -0.1, 0.0).normalize();
         let r = refract(g, n, 1.5);
         assert!(r.y > 0.0, "{r}");
+    }
+
+    #[test]
+    fn a_plane_does_not_shadow_the_light_coming_through_it() {
+        // A half-clear sheet seen from below with the light above it.
+        let mut sheet = vybe_core::scene::Object::plane(vybe_core::plane::PlaneKind::Cloud);
+        sheet.position.y = 50.0;
+        sheet.material.material.transparency.value = 0.5;
+        let mut scene = vybe_core::scene::Scene::default();
+        scene.add(sheet);
+        let tables = std::sync::Arc::new(vybe_materials::Tables::fallback());
+        let rs = RenderScene::new(&scene, &|_, _| None, tables);
+        let seen = |shadows: bool| {
+            let settings = Settings {
+                shadows,
+                ..Settings::default()
+            };
+            rs.primary(Vec3::Y * 10.0, Vec3::Y, &settings)
+        };
+        assert!(rs.lighting.sun_dir.y > 0.0);
+        let (with, without) = (seen(true), seen(false));
+        assert!((with - without).length() < 1e-5, "{with} {without}");
     }
 }

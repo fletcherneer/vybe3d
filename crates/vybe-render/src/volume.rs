@@ -194,7 +194,7 @@ impl RenderScene {
                     // Lit as something opaque: Bryce zeroes transparency and reflection.
                     let mut lit = surface(&samples);
                     lit.transparency = 0.0;
-                    self.light(&lit, p, n, -dir, settings)
+                    self.light(&lit, [p, p], n, n, -dir, settings)
                 } else {
                     Vec3::ZERO
                 };
