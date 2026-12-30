@@ -706,6 +706,123 @@ fn place_linked_cameras(
     cameras.retain(|c| c.body.flags & Camera::ON_PATH == 0 || placed.contains(&c.body.id));
 }
 
+/// An object's placement in the file can lag behind its animation: Bryce shows a track's key at
+/// the saved time instead (traced on the CD scene `torus ballet`). Only tracks of two keys or
+/// more count; a lone key is often far from what Bryce draws.
+fn apply_saved_time_keys(
+    file: &CcmfFile,
+    resources: &[Resource],
+    objects: &mut [Object],
+    now: f64,
+) -> Result<()> {
+    let tracks: HashMap<u32, &Resource> = resources
+        .iter()
+        .filter(|r| r.type_name.starts_with("Obj_e"))
+        .map(|r| (r.id, r))
+        .collect();
+    let mut stack: Vec<&mut Object> = objects.iter_mut().collect();
+    while let Some(o) = stack.pop() {
+        let key = |channel: usize| -> Result<Option<[f64; 4]>> {
+            let Some(r) = tracks.get(&o.tracks[channel]) else {
+                return Ok(None);
+            };
+            let width = if channel == ORIENT_TRACK { 4 } else { 3 };
+            Ok(key_at(&file.resource_data(r)?, now, width))
+        };
+        let (position, orientation, scale) =
+            (key(POSITION_TRACK)?, key(ORIENT_TRACK)?, key(SCALE_TRACK)?);
+        if let Some(p) = position
+            && o.flags & Camera::ON_PATH == 0
+        {
+            o.placement[3] = [p[0], p[1], p[2]];
+        }
+        reshape(&mut o.placement, orientation, scale);
+        stack.extend(o.children.iter_mut());
+    }
+    Ok(())
+}
+
+/// The value of a track's key at `now`, when the track has at least two keys and one of them is
+/// at that time. `width` is the number of values in a key.
+fn key_at(data: &[u8], now: f64, width: usize) -> Option<[f64; 4]> {
+    let p = Payload::new("animation track", data, TRACK_KEYS).ok()?;
+    let count = p.u32(TRACK_KEY_COUNT) as usize;
+    let size = (data.len() - TRACK_KEYS).checked_div(count)?;
+    if count < 2 || size < KEY_VALUE + 8 * width {
+        return None;
+    }
+    let at = (0..count)
+        .map(|k| TRACK_KEYS + k * size)
+        .find(|&at| (p.f64(at) - now).abs() < SAME_TIME)?;
+    let mut value = [0.0; 4];
+    for (i, v) in value.iter_mut().take(width).enumerate() {
+        *v = p.f64(at + KEY_VALUE + 8 * i);
+    }
+    value.iter().all(|v| v.is_finite()).then_some(value)
+}
+
+/// Turns and scales `m`'s axes as the keys say. A sheared or mirrored placement is left alone:
+/// a quaternion and three scales couldn't put it back together.
+fn reshape(m: &mut Matrix, orientation: Option<[f64; 4]>, scale: Option<[f64; 4]>) {
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let [x, y, z, _] = *m;
+    let length = [x, y, z].map(|r| dot(r, r).sqrt());
+    let square = [(x, y, 0, 1), (x, z, 0, 2), (y, z, 1, 2)]
+        .iter()
+        .all(|&(a, b, i, j)| dot(a, b).abs() <= SHEARED * length[i] * length[j]);
+    let cross = [
+        x[1] * y[2] - x[2] * y[1],
+        x[2] * y[0] - x[0] * y[2],
+        x[0] * y[1] - x[1] * y[0],
+    ];
+    if !square || dot(cross, z) <= 0.0 {
+        return;
+    }
+    let turned = orientation.and_then(|q| {
+        let n = q.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let [x, y, z, w] = q.map(|v| v / n);
+        (n > 0.0).then_some([
+            [
+                1.0 - 2.0 * (y * y + z * z),
+                2.0 * (x * y - w * z),
+                2.0 * (x * z + w * y),
+            ],
+            [
+                2.0 * (x * y + w * z),
+                1.0 - 2.0 * (x * x + z * z),
+                2.0 * (y * z - w * x),
+            ],
+            [
+                2.0 * (x * z - w * y),
+                2.0 * (y * z + w * x),
+                1.0 - 2.0 * (x * x + y * y),
+            ],
+        ])
+    });
+    for i in 0..3 {
+        let axis = match turned {
+            Some(t) => t[i],
+            None => m[i].map(|v| v / length[i]),
+        };
+        let size = scale.map_or(length[i], |s| s[i].abs());
+        m[i] = axis.map(|v| v * size);
+    }
+}
+
+/// Animation track channels in an object's `tracks`.
+const POSITION_TRACK: usize = 2;
+const ORIENT_TRACK: usize = 3;
+const SCALE_TRACK: usize = 4;
+/// A track's payload: the key count, the first key, and a key's value within it. A key starts
+/// with its time.
+const TRACK_KEY_COUNT: usize = 0x8;
+const TRACK_KEYS: usize = 0x94;
+const KEY_VALUE: usize = 0x2c;
+/// Seconds within which a key is at the saved time (stored as an f32).
+const SAME_TIME: f64 = 1e-3;
+/// Axes whose cosine is beyond this are sheared.
+const SHEARED: f64 = 1e-4;
+
 /// The saved time and the animation's length, from the document settings.
 fn decode_document_times(d: &[u8]) -> Option<[f32; 2]> {
     let float = |o: usize| {
@@ -786,6 +903,9 @@ fn read_resources(file: &CcmfFile, resources: &[Resource]) -> Result<Scene> {
         .transpose()?;
     let size = settings.as_deref().and_then(decode_document_size);
     let times = settings.as_deref().and_then(decode_document_times);
+    if let Some([now, _]) = times {
+        apply_saved_time_keys(file, resources, &mut objects, f64::from(now))?;
+    }
     place_linked_cameras(&mut cameras, &mut objects, times);
     let mut pictures = Vec::new();
     for r in resources.iter().filter(|r| r.type_name == "CPictTexture") {
@@ -979,6 +1099,72 @@ fn read_object(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A track with keys of `(time, value)`, little-endian.
+    fn track(keys: &[(f64, &[f64])]) -> Vec<u8> {
+        const SIZE: usize = 0x50;
+        let mut d = vec![0; TRACK_KEYS + keys.len() * SIZE];
+        d[0] = 1;
+        d[TRACK_KEY_COUNT..TRACK_KEY_COUNT + 4].copy_from_slice(&(keys.len() as u32).to_le_bytes());
+        for (k, (time, value)) in keys.iter().enumerate() {
+            let at = TRACK_KEYS + k * SIZE;
+            d[at..at + 8].copy_from_slice(&time.to_le_bytes());
+            for (i, v) in value.iter().enumerate() {
+                let o = at + KEY_VALUE + 8 * i;
+                d[o..o + 8].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        d
+    }
+
+    #[test]
+    fn the_key_at_the_saved_time_is_read_when_there_are_two_or_more() {
+        let two = track(&[(0.0, &[1.0, 2.0, 3.0]), (10.0, &[4.0, 5.0, 6.0])]);
+        assert_eq!(key_at(&two, 10.0, 3), Some([4.0, 5.0, 6.0, 0.0]));
+        // Between keys, or a lone key: the placement stands.
+        assert_eq!(key_at(&two, 5.0, 3), None);
+        assert_eq!(key_at(&track(&[(0.0, &[1.0, 2.0, 3.0])]), 0.0, 3), None);
+        // Damaged: cut short, no keys, a silly count, not a number.
+        assert_eq!(key_at(&two[..TRACK_KEYS - 1], 10.0, 3), None);
+        assert_eq!(key_at(&track(&[]), 0.0, 3), None);
+        let mut huge = two.clone();
+        huge[TRACK_KEY_COUNT..TRACK_KEY_COUNT + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(key_at(&huge, 10.0, 3), None);
+        let nan = track(&[(0.0, &[0.0; 3]), (1.0, &[f64::NAN, 0.0, 0.0])]);
+        assert_eq!(key_at(&nan, 1.0, 3), None);
+    }
+
+    #[test]
+    fn keys_turn_and_scale_a_placement_but_not_a_sheared_one() {
+        let start: Matrix = [
+            [2.0, 0.0, 0.0],
+            [0.0, 2.0, 0.0],
+            [0.0, 0.0, 2.0],
+            [7.0, 0.0, 0.0],
+        ];
+        // A quarter turn about x takes the y axis to z (Bryce's axes, row by row).
+        let half = std::f64::consts::FRAC_PI_4;
+        let quarter = [half.sin(), 0.0, 0.0, half.cos()];
+        let mut m = start;
+        reshape(&mut m, Some(quarter), None);
+        assert!(
+            approx(m[1], [0.0, 0.0, -2.0]) || approx(m[1], [0.0, 0.0, 2.0]),
+            "{m:?}"
+        );
+        assert!(approx(m[0], [2.0, 0.0, 0.0]));
+        assert_eq!(m[3], start[3]);
+        reshape(&mut m, None, Some([1.0, 3.0, 4.0, 0.0]));
+        assert!(approx(m[0], [1.0, 0.0, 0.0]), "{m:?}");
+        let mut sheared = start;
+        sheared[1] = [1.0, 2.0, 0.0];
+        let before = sheared;
+        reshape(&mut sheared, Some(quarter), None);
+        assert_eq!(sheared, before);
+        // A quaternion of nothing turns nothing.
+        let mut m = start;
+        reshape(&mut m, Some([0.0; 4]), None);
+        assert_eq!(m, start);
+    }
 
     fn approx(a: [f64; 3], b: [f64; 3]) -> bool {
         a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-9)

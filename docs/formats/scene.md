@@ -236,8 +236,17 @@ Object channels (switch @0x571f30, names @0x629dc0): 0 unused, 1 `Obj_ePathT`, 2
 
 A key holds its time in seconds (f64 at +0), an interpolation code (u32 at +8, 2 in every key
 seen), the value (at +0x2c; three doubles for position, scale, shear and origin; orientation
-looks like a quaternion) and, in position keys, an f32 −1.0 at +0x50. A still render only needs the placement
-matrix, which already holds the current values.
+is a quaternion x, y, z, w) and, in position keys, an f32 −1.0 at +0x50. Its rotation's rows
+(the images of the object's axes) are (1−2(y²+z²), 2(xy−wz), 2(xz+wy)), (2(xy+wz),
+1−2(x²+z²), 2(yz−wx)), (2(xz−wy), 2(yz+wx), 1−2(x²+y²)).
+
+The placement matrix usually holds the values at the saved time, but not always. In *torus
+ballet* (saved at 10.04 s) the first torus is about 3° from its orientation key at that time,
+and Bryce draws the key: its traced hit points fit a torus of radii 3 and 1 turned as the key
+says, and no torus turned as the placement says. vybe3d therefore takes the position,
+orientation and scale from a key at the saved time, for tracks of two keys or more. A track of
+one key is left alone: several are far from what Bryce draws (a scale of 64 in *old canyon*).
+Values between two keys aren't interpolated.
 
 ## Cameras: `C3dBaseCamera`
 A camera is an object (its matrices place it; it looks along its own +z axis) followed by a
